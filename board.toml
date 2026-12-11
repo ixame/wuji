@@ -65,7 +65,7 @@ dtb_node = [
 
 [payload]
 volume = "WUJIESP"
-size_mib = 192
+size_mib = 64
 loader = "firmware"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
 timeout = 10
