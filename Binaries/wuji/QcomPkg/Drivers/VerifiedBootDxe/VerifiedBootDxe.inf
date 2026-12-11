@@ -1,0 +1,14 @@
+# Auto-generated from TB324ZC stock uefi_a.img
+[Defines]
+  INF_VERSION    = 0x0001001B
+  BASE_NAME      = VerifiedBootDxe
+  FILE_GUID      = FD975FB5-92C3-40B3-B05C-9C434326AB64
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = EfiEntry
+
+[Binaries.AARCH64]
+   PE32|VerifiedBootDxe.efi|*
+
+[Depex]
+  TRUE
