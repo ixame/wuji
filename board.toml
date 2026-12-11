@@ -41,6 +41,7 @@ packages = [
 ]
 
 [firmware.defines]
+ENABLE_SECUREBOOT = "0"
 DEVICE_MODEL = "wuji"
 MEMORY_PROTECTION = "TRUE"
 SHIP_MODE = "FALSE"
