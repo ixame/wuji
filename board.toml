@@ -4,7 +4,7 @@ schema_version = 2
 name = "wuji"
 soc = "SM8850"
 soc_source = "sm8850"
-os_profile = "ipados-17.7.11-21H461"
+os_profile = "ipados-27.0.1-24A446"
 description = "Lenovo Legion Y700 AI Infinite 5G (TB324ZC, wuji, qcom,canoe, SM8850-AC)"
 kit = "wuji"
 
@@ -12,9 +12,17 @@ kit = "wuji"
 include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer"]
 
 [kernel]
-defconfig = "wuji_defconfig"
+defconfig = "wuji_ipados27_defconfig"
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8850.config", "os:configs/ipados.config"]
-patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+patch_series = ["arch:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "build-fileset-release-reference.py --tree . --lto",
+]
 
 [device_tree]
 source = "device:dts/wuji.dts"
@@ -61,16 +69,18 @@ size_mib = 192
 loader = "firmware"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
 timeout = 10
-kernel_args = ["-v", "serial=3", "cpus=1"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "cpus=1"]
 
 [package]
 unixnu = "../UniXNU"
 
 [package.defconfig]
-"ipados-17.7.11-21H461" = "wuji_defconfig"
+"ipados-27.0.1-24A446" = "wuji_ipados27_defconfig"
+"ipados-17.7.11-21H461" = "wuji_ipados17_defconfig"
 
 [payload.adt]
-chip_id = "207"
+# iPad17,3 (J820AP) for iPadOS 27.0.1
+chip_id = "33090"
 unique_chip_id = "required"
 
 [adt.product.string]
@@ -79,3 +89,21 @@ artwork-display-gamut = "sRGB"
 
 [adt.defaults.u32]
 sleep-disabled = 1
+
+# Secondary fallback profile: iPadOS 17.7.11 (arm64, no PAC required)
+[os_overrides."ipados-17.7.11-21H461".kernel]
+defconfig = "wuji_ipados17_defconfig"
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-software-aes-bindings.py",
+  "build-mockfs-fixture.py",
+  "build-libpthread-kernel.py",
+]
+
+[os_overrides."ipados-17.7.11-21H461".payload.adt]
+chip_id = "207"

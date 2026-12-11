@@ -1,4 +1,4 @@
-# Lenovo Legion Y700 AI Infinite 5G (TB324ZC / wuji, SM8850-AC) initial bring-up defconfig
+# Lenovo Legion Y700 AI Infinite 5G (TB324ZC / wuji, SM8850-AC) — iPadOS 27 (arm64e) bring-up
 CONFIG_XNU_SOURCE_CORECRYPTO14=y
 CONFIG_XNU_SOURCE_PTHREAD=y
 CONFIG_XNU_ARM_DT_PLATFORM=y
