@@ -69,7 +69,8 @@ size_mib = 64
 loader = "firmware"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
 timeout = 3
-kernel_args = ["-v", "serial=3", "debug=0x14e", "cpus=1"]
+panic_screen = true
+kernel_args = ["-v", "serial=3", "debug=0x14e", "cpus=1", "boot-progress=1"]
 
 [package]
 unixnu = "../UniXNU"
