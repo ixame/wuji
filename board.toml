@@ -68,7 +68,7 @@ volume = "WUJIESP"
 size_mib = 64
 loader = "firmware"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
-timeout = 10
+timeout = 3
 kernel_args = ["-v", "serial=3", "debug=0x14e", "cpus=1"]
 
 [package]
