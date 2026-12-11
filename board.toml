@@ -9,12 +9,12 @@ description = "Lenovo Legion Y700 AI Infinite 5G (TB324ZC, wuji, qcom,canoe, SM8
 kit = "wuji"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer"]
 
 [kernel]
 defconfig = "wuji_ipados27_defconfig"
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8850.config", "os:configs/ipados.config"]
-patch_series = ["arch:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+patch_series = ["arch:patches/xnu/series", "device:patches/xnu-12377/pre-os-series", "os:patches/xnu/series", "device:patches/xnu/series"]
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
@@ -107,3 +107,6 @@ archives = [
 
 [os_overrides."ipados-17.7.11-21H461".payload.adt]
 chip_id = "207"
+
+[os_overrides."ipados-17.7.11-21H461".components]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer"]
