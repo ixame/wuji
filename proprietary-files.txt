@@ -1,2 +1,25 @@
-# Required firmware inputs: relative path | source | SHA-256 | consumer
-# Fill each entry from this board's firmware package.
+# Proprietary firmware inputs for Lenovo Legion Y700 AI Infinite 5G (TB324ZC / wuji, SM8850-AC)
+# Format: relative path | source | SHA-256 (fill after pull) | consumer
+#
+# UEFI brings up display, memory map, and AP boot using open-source Silicium/Mu DXEs
+# (no proprietary UEFI DXEs required after stripping crashing SPMI/PmicDxe blobs).
+#
+# Adreno 840v2 GPU / GMU firmware (chipid 0x44050a01, GMU 0x08020100, HFI 0x20070001)
+# Extract from the tablet while booted into ColorOS / Android (with adb root or TWRP/recovery),
+# or extract from vendor_dlkm / odm images in the ColorOS17_TB324ZC ROM dump:
+#   adb pull /vendor/firmware/gen80200_sqe.fw device/gpufw/
+#   adb pull /vendor/firmware/gen80200_gmu.bin device/gpufw/
+#   adb pull /vendor/firmware/gen80200_aqe.fw device/gpufw/
+#   adb pull /odm/firmware/gen80200_zap.mbn device/gpufw/
+#
+# Fallback redistributable reference (AQE SHA-256 identical; GMU/SQE compatible with HFI):
+#   linux-firmware/qcom/gen80200_sqe.fw, gen80200_gmu.bin, gen80200_aqe.fw
+
+firmware/gpufw/gen80200_sqe.fw | /vendor/firmware/gen80200_sqe.fw | pending | NativeAdreno (GPU CP/SQE)
+firmware/gpufw/gen80200_gmu.bin | /vendor/firmware/gen80200_gmu.bin | pending | NativeAdreno (GMU/HFI)
+firmware/gpufw/gen80200_aqe.fw | /vendor/firmware/gen80200_aqe.fw | pending | NativeAdreno (AQE)
+firmware/gpufw/gen80200_zap.mbn | /odm/firmware/gen80200_zap.mbn | pending | NativeAdreno (TZ GPU ZAP)
+
+# Optional for later bring-up (Goodix gt9976n_thp touch & ADSP audio/sensors):
+# firmware/touch/goodix_gt9976n_fw.bin | /vendor/firmware/goodix/gt9976n* | pending | NativeHidInput
+# firmware/adsp/adsp.mbn | /vendor/firmware_mnt/image/adsp* | pending | NativeADSP

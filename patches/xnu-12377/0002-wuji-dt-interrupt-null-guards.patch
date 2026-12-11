@@ -1,0 +1,26 @@
+diff --git a/iokit/Kernel/IODeviceTreeSupport.cpp b/iokit/Kernel/IODeviceTreeSupport.cpp
+index ee5edb3..16ca64d 100644
+--- a/iokit/Kernel/IODeviceTreeSupport.cpp
++++ b/iokit/Kernel/IODeviceTreeSupport.cpp
+@@ -606,6 +606,11 @@ static void
+ IODTGetICellCounts( IORegistryEntry * regEntry,
+     UInt32 * iCellCount, UInt32 * aCellCount)
+ {
++	if (regEntry == NULL) {
++		*iCellCount = 0;
++		*aCellCount = 0;
++		return;
++	}
+ 	if (!GetUInt32( regEntry, gIODTInterruptCellKey, iCellCount)) {
+ 		unexpected( *iCellCount = 1 );
+ 	}
+@@ -630,6 +635,9 @@ IODTMapOneInterrupt( IORegistryEntry * regEntry, UInt32 * intSpec, UInt32 index,
+ 	bool                        cmp, ok = false;
+ 
+ 	parent = IODTFindInterruptParent( regEntry, index );
++	if (parent == NULL) {
++		return 0;
++	}
+ 	IODTGetICellCounts( parent, &icells, &acells );
+ 	addrCmp = NULL;
+ 	if (acells) {

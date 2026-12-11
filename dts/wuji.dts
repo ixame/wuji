@@ -5,15 +5,15 @@
     model = "Lenovo Legion Y700 AI Infinite 5G (TB324ZC / wuji)";
     compatible = "lenovo,wuji", "qcom,canoe", "qcom,sm8850";
 
-    // High DRAM window (low 0x80000000..0xFFFFFFFF contains hyp/PIL/TZ/UEFI/splash)
-    // Exact RAM SKU size to be confirmed from live device /proc/meminfo & UEFI DDRInfo.
+    // Verified live TB324ZC (2026-12-11): 16 GB RAM SKU (MemTotal 15,584,684 kB),
+    // PAC active at EL1/EL0 (paca + pacg). High bank 0x8C0000000 + 5 GiB safe window.
     memory@0 {
         device_type = "memory";
         reg = <0x8c 0x00000000 0x1 0x40000000>;
     };
 
     // Verified from TB324ZC xbl_config_a.img (/soc/memorymap/memory@FC800000 Display_Reserved)
-    // Panel: Tianma RM693A0 AMOLED DSC CMD 1600x2560 120/165Hz
+    // Panel: Tianma RM693A0 AMOLED DSC CMD 1600x2560 (30/60/120/144/165Hz, 32bpp GOP)
     reserved-memory {
         #address-cells = <2>;
         #size-cells = <2>;
@@ -26,7 +26,7 @@
     };
 };
 
-// Stage 1 bring-up: start with boot core first, expand to 8 Oryon cores after PSCI verification.
+// All 8 SM8850-AC Oryon cores (6x Performance Aff2=0 + 2x Prime 4.74 GHz Aff2=1)
 &cpu0 { status = "okay"; };
 &cpu1 { status = "okay"; };
 &cpu2 { status = "okay"; };
@@ -35,3 +35,15 @@
 &cpu5 { status = "okay"; };
 &cpu6 { status = "okay"; };
 &cpu7 { status = "okay"; };
+
+// Native UFS storage (TB324ZC verified from vendor_dtb_8.dtb: ufshc@1d84000, ufsphy@1d80000, apps_smmu SID 0x60)
+&apps_smmu { status = "okay"; };
+&ufs { status = "okay"; };
+&ufsphy { status = "okay"; };
+
+// --- Verified TB324ZC Hardware Facts (from live ADB + vendor_dtb_8.dtb + dtbo_wuji_35.dts) ---
+// GPU: Adreno 840v2 (qcom,kgsl-3d0@3d00000, chipid=0x44050a01, ubwc-mode=6, min-access-length=0x20)
+// GMU: qcom,gmu@3d37000 (HFI IRQ SPI 0x130, GMU IRQ SPI 0x131, freq table 475/575/700/750 MHz)
+// Touch: Goodix gt9976n_thp (vendor=0x27c6, product=0x0200 touch / 0x0210 stylus, SPI 30 MHz)
+// Buttons: vol_up = TLMM GPIO 101 (0x65, active-low); power/vol_down = PMK8850 PON (pmic_pwrkey / pmic_resin)
+// Display: qcom,mdss_dsi_wuji_rm693a0_tianma_dsc_cmd (1600x2560, 360 dpi, 165Hz)

@@ -1,0 +1,185 @@
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index f5bae27..8b52085 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -746,6 +746,143 @@ register_serial_functions(struct pe_serial_functions *fns)
+ 	fns->next = gPESF;
+ 	gPESF = fns;
+ }
++/*****************************************************************************/
++
++/*
++ * wuji: framebuffer console for Lenovo Legion Y700 AI Infinite 5G (TB324ZC).
++ * kprintf/printf output is drawn onto the panel framebuffer left scanning out
++ * by ABL (Display_Reserved @ 0xFC800000, 1600x2560, stride 6400, 32 bpp).
++ * Scale 2x gives 100 cols x 80 rows of crisp readable text on the 8.4" OLED.
++ */
++
++extern unsigned char iso_font[256 * 16];
++
++#define WUJI_FBCON_BASE   0xFC800000ULL
++#define WUJI_FBCON_SIZE   0x02B00000ULL
++#define WUJI_FBCON_WIDTH  1600u
++#define WUJI_FBCON_HEIGHT 2560u
++#define WUJI_FBCON_STRIDE 6400u
++#define WUJI_FBCON_SCALE  2u
++
++#define WUJI_FBCON_FG     0xFFFFFFFFu
++#define WUJI_FBCON_BG     0xFF000000u
++
++static volatile uint32_t *wuji_fbcon_base;
++static uint32_t wuji_fbcon_cols, wuji_fbcon_rows;
++static uint32_t wuji_fbcon_col, wuji_fbcon_row;
++
++static void
++wuji_fbcon_clear_row(uint32_t row)
++{
++	uint32_t first = row * 16u * WUJI_FBCON_SCALE;
++	uint32_t last = first + 16u * WUJI_FBCON_SCALE;
++
++	if (last > WUJI_FBCON_HEIGHT) {
++		last = WUJI_FBCON_HEIGHT;
++	}
++	for (uint32_t y = first; y < last; y++) {
++		volatile uint32_t *line = wuji_fbcon_base + y * (WUJI_FBCON_STRIDE / 4u);
++		for (uint32_t x = 0; x < WUJI_FBCON_WIDTH; x++) {
++			line[x] = WUJI_FBCON_BG;
++		}
++	}
++}
++
++static void
++wuji_fbcon_newline(void)
++{
++	wuji_fbcon_col = 0;
++	wuji_fbcon_row = (wuji_fbcon_row + 1u) % wuji_fbcon_rows;
++	wuji_fbcon_clear_row(wuji_fbcon_row);
++	wuji_fbcon_clear_row((wuji_fbcon_row + 1u) % wuji_fbcon_rows);
++}
++
++static void
++wuji_fbcon_init(void)
++{
++	if (wuji_fbcon_base == NULL) {
++		return;
++	}
++	wuji_fbcon_cols = WUJI_FBCON_WIDTH / (8u * WUJI_FBCON_SCALE);
++	wuji_fbcon_rows = WUJI_FBCON_HEIGHT / (16u * WUJI_FBCON_SCALE);
++	wuji_fbcon_col = wuji_fbcon_row = 0;
++	for (uint32_t r = 0; r < wuji_fbcon_rows; r++) {
++		wuji_fbcon_clear_row(r);
++	}
++}
++
++static unsigned int
++wuji_fbcon_transmit_ready(void)
++{
++	return 1;
++}
++
++static void
++wuji_fbcon_transmit_data(uint8_t c)
++{
++	if (wuji_fbcon_base == NULL) {
++		return;
++	}
++	if (c == '\r') {
++		wuji_fbcon_col = 0;
++		return;
++	}
++	if (c == '\n') {
++		wuji_fbcon_newline();
++		return;
++	}
++	if (wuji_fbcon_col >= wuji_fbcon_cols) {
++		wuji_fbcon_newline();
++	}
++	const unsigned char *glyph = iso_font + (unsigned char)c * 16;
++	uint32_t x0 = wuji_fbcon_col * 8u * WUJI_FBCON_SCALE;
++	uint32_t y0 = wuji_fbcon_row * 16u * WUJI_FBCON_SCALE;
++	for (uint32_t gy = 0; gy < 16u; gy++) {
++		for (uint32_t sy = 0; sy < WUJI_FBCON_SCALE; sy++) {
++			volatile uint32_t *line = wuji_fbcon_base +
++			    (y0 + gy * WUJI_FBCON_SCALE + sy) * (WUJI_FBCON_STRIDE / 4u) + x0;
++			for (uint32_t gx = 0; gx < 8u; gx++) {
++				uint32_t px = (glyph[gy] & (1u << gx)) ? WUJI_FBCON_FG : WUJI_FBCON_BG;
++				for (uint32_t sx = 0; sx < WUJI_FBCON_SCALE; sx++) {
++					line[gx * WUJI_FBCON_SCALE + sx] = px;
++				}
++			}
++		}
++	}
++	wuji_fbcon_col++;
++}
++
++static unsigned int
++wuji_fbcon_receive_ready(void)
++{
++	return 0;
++}
++
++static uint8_t
++wuji_fbcon_receive_data(void)
++{
++	return 0;
++}
++
++static struct pe_serial_functions wuji_fbcon_serial_functions = {
++	.init = wuji_fbcon_init,
++	.transmit_ready = wuji_fbcon_transmit_ready,
++	.transmit_data = wuji_fbcon_transmit_data,
++	.receive_ready = wuji_fbcon_receive_ready,
++	.receive_data = wuji_fbcon_receive_data,
++	.device = SERIAL_WUJI_FBCON,
++};
++
++static void
++wuji_fbcon_probe(void)
++{
++	wuji_fbcon_base = (volatile uint32_t *)
++	    ml_io_map_wcomb((vm_offset_t)WUJI_FBCON_BASE, (vm_size_t)WUJI_FBCON_SIZE);
++	if (wuji_fbcon_base != NULL) {
++		register_serial_functions(&wuji_fbcon_serial_functions);
++	}
++}
++
+ 
+ #if HIBERNATION
+ /**
+@@ -819,11 +956,12 @@ serial_init(void)
+ 		return gPESF != NULL;
+ 	}
+ 
++	wuji_fbcon_probe();
++
+ 	soc_base = pe_arm_get_soc_base_phys();
+ 
+ 	if (soc_base == 0) {
+-		uart_initted = true;
+-		return 0;
++		goto init_registered;
+ 	}
+ 
+ 	PE_parse_boot_argn("disable-uart-irq", &disable_uart_irq, sizeof(disable_uart_irq));
+@@ -960,6 +1098,7 @@ serial_init(void)
+ 	}
+ #endif /* APPLE_UART */
+ 
++init_registered:
+ 	fns = gPESF;
+ 	while (fns != NULL) {
+ 		serial_do_transmit = 1;
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+index 404b50b..bf79fbd 100644
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -47,7 +47,8 @@ typedef enum serial_device {
+ 	SERIAL_DOCKCHANNEL=0x2,
+ 	SERIAL_PI3_UART=0x4,
+ 	SERIAL_VMAPPLE_UART=0x8,
+-	SERIAL_DCC_UART=0x10
++	SERIAL_DCC_UART=0x10,
++	SERIAL_WUJI_FBCON=0x20
+ } serial_device_t;
+ 
+ kern_return_t serial_irq_enable(serial_device_t device);

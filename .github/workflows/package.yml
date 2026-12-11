@@ -1,81 +1,104 @@
 name: package
 
-# The example's copy of the packaging action (docs/porting/packaging.md). Replace the
-# firmware repository below with this board's; the device name appears in the artifact
-# paths. The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
-# baked into the images, so the run's artifacts belong to one device alone: download
-# them, then delete the run. Run it in a fork of the device repository.
+# Builds UniXNU boot images (boot.img, payload.img, kernel.macho) for Lenovo Legion Y700 AI Infinite 5G (TB324ZC / wuji)
+# on GitHub's arm64 macOS runner (macos-26). Default target is iPadOS 27.0.1 (24A446, arm64e).
+#
+# Prerequisites in your GitHub account:
+#   1. Push both UniXNU-wuji (this repo) and uefi-wuji (or pass inputs.uefi_repo) under your GitHub user/org.
+#   2. Set repository secret UNIXNU_UNIQUE_CHIP_ID to 8-16 hex digits (device platform seed, e.g. 0000000000000001 or TB324ZC ECID).
+#   3. Actions -> package -> Run workflow -> download wuji-ipados-27-images -> delete the run when done.
 
 on:
   workflow_dispatch:
     inputs:
       os:
-        description: "OS profile of the images"
+        description: "OS profile to build (27 = iPadOS 27.0.1 arm64e, 17 = iPadOS 17.7.11 arm64)"
         type: choice
-        options: ["17", "26", "27"]
-        default: "17"
+        options: ["27", "17"]
+        default: "27"
+      uefi_repo:
+        description: "Firmware repo (owner/repo). Leave blank to use <your-username>/uefi-wuji."
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}
+  group: package-${{ github.ref }}-${{ inputs.os }}
   cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
 
 jobs:
   package:
     runs-on: macos-26
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out UniXNU-wuji
+        uses: actions/checkout@v4
         with:
           path: device
           submodules: recursive
-      - uses: actions/checkout@v4
+
+      - name: Check out UniXNU
+        uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
           path: UniXNU
           submodules: recursive
-      - uses: actions/checkout@v4
+
+      - name: Check out uefi-wuji
+        uses: actions/checkout@v4
         with:
-          repository: REPLACE/uefi-example   # this board's firmware checkout
-          path: uefi-example
-          submodules: recursive   # the firmware volume builds from the checkout's submodules
-      - name: tools
+          repository: ${{ inputs.uefi_repo != '' && inputs.uefi_repo || format('{0}/uefi-wuji', github.repository_owner) }}
+          path: uefi-wuji
+          submodules: recursive
+
+      - name: Install build tools
         run: |
-          brew install dtc llvm lld cmake mtools blacktop/tap/ipsw
-          # Fail fast, naming the tool, before forty minutes of build.
+          brew install dtc llvm lld cmake mtools nasm acpica blacktop/tap/ipsw
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
           ok=1
-          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
-                   mformat mcopy ipsw; do
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool                    mformat mcopy nasm iasl ipsw; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
-          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            [ -f "/opt/homebrew/opt/llvm/bin/$t" ] || [ -f "/opt/homebrew/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
+          for t in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -f "/opt/homebrew/opt/llvm/bin/$t" ] || [ -f "/opt/homebrew/opt/lld/bin/$t" ] || { echo "missing LLVM/LLD tool: $t"; ok=0; }
           done
           [ "$ok" = 1 ]
-      - name: platform seed
+
+      - name: Validate platform seed secret
         env:
           seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
         run: |
-          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8}$ ]]; then
-            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8,16}$ ]]; then
+            echo "Set repository secret UNIXNU_UNIQUE_CHIP_ID to 8-16 hex digits (e.g. 0000000000000001)." >&2
             exit 1
           fi
-      - name: package
+
+      - name: Build UniXNU package
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-example
-      - name: images
+        run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-wuji
+
+      - name: Upload images
         uses: actions/upload-artifact@v4
         with:
-          name: images-${{ inputs.os }}
-          retention-days: 1
+          name: wuji-ipados-${{ inputs.os }}-images
+          retention-days: 7
           if-no-files-found: error
           path: |
-            UniXNU/out/example/*/*/boot/boot.img
-            UniXNU/out/example/*/*/payload/payload.img
-            UniXNU/out/example/*/*/kernel/kernel.macho
-            UniXNU/out/example/*/*/package.manifest.json
+            UniXNU/out/wuji/*/*/boot/boot.img
+            UniXNU/out/wuji/*/*/payload/payload.img
+            UniXNU/out/wuji/*/*/kernel/kernel.macho
+            UniXNU/out/wuji/*/*/package.manifest.json

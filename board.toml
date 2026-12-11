@@ -14,7 +14,7 @@ include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffe
 [kernel]
 defconfig = "wuji_ipados27_defconfig"
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8850.config", "os:configs/ipados.config"]
-patch_series = ["arch:patches/xnu/series", "device:patches/xnu-12377/pre-os-series", "os:patches/xnu/series", "device:patches/xnu/series"]
+patch_series = ["arch:patches/xnu/series", "device:patches/xnu-12377/pre-os-series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",

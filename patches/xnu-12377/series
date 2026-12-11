@@ -1,0 +1,4 @@
+arm64-sleep-hook.patch
+0001-wuji-fbcon-console.patch
+0002-wuji-dt-interrupt-null-guards.patch
+0003-wuji-smp-oryon-aff2.patch

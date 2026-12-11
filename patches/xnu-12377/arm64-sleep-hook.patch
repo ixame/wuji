@@ -1,0 +1,13 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 53f9ce5..467a593 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -110,6 +110,8 @@ extern void typhoon_return_from_wfi(void);
+ extern void arm64_retention_wfi(void);
+ #endif
+ 
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
++
+ // wfi - wfi mode
+ //  0 : disabled
+ //  1 : normal
