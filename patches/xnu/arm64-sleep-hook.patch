@@ -1,0 +1,15 @@
+Provide arm64_platform_sleep_hook definition for static ArmCpu kernel link.
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 1111111..2222222 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -114,6 +114,8 @@ sysreg_restore_t sysreg_restore __attribute__((section("__DATA, __const"))) = {
+ 	.tcr_el1 = TCR_EL1_BOOT,
+ };
+ 
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
++
+ // wfi - wfi mode
+ //  0 : disabled
+ //  1 : normal
