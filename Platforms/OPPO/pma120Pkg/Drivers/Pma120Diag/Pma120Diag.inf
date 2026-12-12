@@ -1,0 +1,31 @@
+## @file Pma120Diag.inf
+#  pma120 diagnostic DXE driver v2: splash-framebuffer heartbeat animation.
+#  Depex TRUE so it runs at the start of DXE dispatch regardless of display state.
+#  Copyright (c) 2026, X9U iOS Port Project. All rights reserved.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = Pma120Diag
+  FILE_GUID                      = E08F4E41-1E40-47FD-BF78-5E5E84128B1A
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 2.0
+  ENTRY_POINT                    = Pma120DiagEntry
+
+[Sources]
+  Pma120Diag.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  DebugLib
+  UefiLib
+  CacheMaintenanceLib
+
+[Depex]
+  TRUE
