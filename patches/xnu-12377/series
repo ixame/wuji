@@ -3,3 +3,4 @@ arm64-sleep-hook.patch
 0002-wuji-dt-interrupt-null-guards.patch
 0003-wuji-smp-oryon-aff2.patch
 0004-wuji-kernel-stack-shift.patch
+0005-wuji-virtual-timer-only.patch

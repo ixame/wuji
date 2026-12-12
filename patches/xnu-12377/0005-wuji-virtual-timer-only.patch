@@ -1,0 +1,15 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 07143d5..6ae8c08 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2709,7 +2709,10 @@ _enable_virtual_timer(void)
+ 
+ 	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
+ 	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
++#if 0
++	/* Qualcomm Gunyah EL2 traps EL1 writes to CNTP_CTL_EL0 as UNDEF; keep physical timer untouched. */
+ 	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
++#endif
+ #if HAS_APPLE_GENERIC_TIMER
+ 	__builtin_arm_wsr64("S3_1_C15_C13_4", CNTP_CTL_EL0_IMASKED);
+ #endif
