@@ -12,10 +12,10 @@ index 60d8aa6..9574f5c 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
 new file mode 100644
-index 0000000..6885071
+index 0000000..4354b14
 --- /dev/null
 +++ b/bsd/dev/wuji_ufs.c
-@@ -0,0 +1,1494 @@
+@@ -0,0 +1,1492 @@
 +/*
 + * WUJI SM8850 UFS ROOT (read-only block device on pinned SHNGROOT APFS image)
 + *
@@ -551,8 +551,6 @@ index 0000000..6885071
 +	return 0;
 +}
 +
-+/*
-+ * The pinned image holds whole disk images, so a window starts with a GPT whose
 +static int
 +wuji_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
 +{
