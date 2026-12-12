@@ -58,6 +58,7 @@ jobs:
           repository: ${{ inputs.uefi_repo != '' && inputs.uefi_repo || format('{0}/uefi-wuji', github.repository_owner) }}
           path: uefi-wuji
           submodules: recursive
+          token: ${{ secrets.UEFI_REPO_TOKEN || github.token }}
 
       - name: Install build tools
         run: |
