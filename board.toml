@@ -56,6 +56,7 @@ SHIP_MODE = "FALSE"
 BUILDID_STRING = "wuji-bringup"
 
 [bootimg]
+dtb = "kits/wuji/wuji.dtb"
 dtb_node = [
   { path = "/reserved-memory/splash_region", props = [
     { name = "label", type = "s", value = "cont_splash_region" },
@@ -90,6 +91,10 @@ artwork-display-gamut = "sRGB"
 
 [adt.defaults.u32]
 sleep-disabled = 1
+vmm-present = 1
+
+[adt.chosen.u32]
+kernel-ctrr-to-be-enabled = 0
 
 # Secondary fallback profile: iPadOS 17.7.11 (arm64, no PAC required)
 [os_overrides."ipados-17.7.11-21H461".kernel]
