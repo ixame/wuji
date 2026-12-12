@@ -12,10 +12,10 @@ index 60d8aa6..9574f5c 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
 new file mode 100644
-index 0000000..4354b14
+index 0000000..5dd06aa
 --- /dev/null
 +++ b/bsd/dev/wuji_ufs.c
-@@ -0,0 +1,1492 @@
+@@ -0,0 +1,1493 @@
 +/*
 + * WUJI SM8850 UFS ROOT (read-only block device on pinned SHNGROOT APFS image)
 + *
@@ -127,6 +127,7 @@ index 0000000..4354b14
 +
 +
 +static struct {
++	boolean_t       probed;
 +	boolean_t   ready;
 +	volatile uint8_t *hc;
 +	uint8_t    *ctrl;          /* 16 KiB + 128 KiB DMA descriptor bank */
