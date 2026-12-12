@@ -119,3 +119,6 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot",
 
 [os_overrides."ipados-17.7.11-21H461".payload]
 size_mib = 64
+
+[os_overrides."ipados-27.0.1-24A446"]
+remove = ["kernel.prelink.regression_policy"]
