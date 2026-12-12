@@ -1,0 +1,12 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 01ab93b..efce739 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -312,6 +312,7 @@ SECURITY_READ_ONLY_LATE(static unsigned long) segSizeKCDATA;
+ SECURITY_READ_ONLY_LATE(static boolean_t) use_contiguous_hint = TRUE;
+ 
+ SECURITY_READ_ONLY_LATE(int) PAGE_SHIFT_CONST;
++SECURITY_READ_ONLY_LATE(int) __attribute__((used)) unixnu_kernel_stack_shift = 15;
+ 
+ SECURITY_READ_ONLY_LATE(vm_offset_t) end_kern;
+ SECURITY_READ_ONLY_LATE(vm_offset_t) etext;
