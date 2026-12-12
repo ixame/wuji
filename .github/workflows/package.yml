@@ -17,7 +17,7 @@ on:
         options: ["27", "17"]
         default: "27"
       uefi_repo:
-        description: "Firmware repo (owner/repo). Leave blank to use <your-username>/uefi-wuji."
+        description: "Optional external firmware repo (owner/repo). Leave blank to use the uefi-wuji branch in this repo."
         type: string
         required: false
         default: ""
@@ -52,10 +52,19 @@ jobs:
           path: UniXNU
           submodules: recursive
 
-      - name: Check out uefi-wuji
+      - name: Check out uefi-wuji (same-repo branch)
+        if: inputs.uefi_repo == ''
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.uefi_repo != '' && inputs.uefi_repo || format('{0}/uefi-wuji', github.repository_owner) }}
+          ref: uefi-wuji
+          path: uefi-wuji
+          submodules: recursive
+
+      - name: Check out external uefi-wuji repo
+        if: inputs.uefi_repo != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.uefi_repo }}
           path: uefi-wuji
           submodules: recursive
           token: ${{ secrets.UEFI_REPO_TOKEN || github.token }}
