@@ -65,7 +65,7 @@ dtb_node = [
 
 [payload]
 volume = "WUJIESP"
-size_mib = 64
+size_mib = 128
 loader = "firmware"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
 timeout = 3
@@ -111,3 +111,6 @@ chip_id = "207"
 
 [os_overrides."ipados-17.7.11-21H461".components]
 include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer"]
+
+[os_overrides."ipados-17.7.11-21H461".payload]
+size_mib = 64
