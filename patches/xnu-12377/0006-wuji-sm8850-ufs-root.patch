@@ -1,0 +1,1678 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 60d8aa6..9574f5c 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -103,6 +103,7 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
++bsd/dev/wuji_ufs.c				standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+new file mode 100644
+index 0000000..aefdb2c
+--- /dev/null
++++ b/bsd/dev/wuji_ufs.c
+@@ -0,0 +1,1491 @@
++/*
++ * WUJI SM8850 UFS ROOT (read-only block device on pinned SHNGROOT APFS image)
++ *
++ * Adapted from UniXNU-pudding SM8850 UFSHCI + SMMU SID 0x60 bypass driver.
++ * Reads /data/unixnu/ipados27-root.img (126 pinned f2fs extents on sda14 userdata)
++ * and publishes /dev/wujiufs0 (OS APFS) and /dev/wujiufs1 (SystemOS APFS).
++ * Root on it with boot-arg rd=wujiufs0.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/buf_internal.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio_internal.h>
++#include <miscfs/devfs/devfs.h>
++#include <machine/machine_routines.h>
++#include <machine/atomic.h>
++#include <kern/locks.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
++#include <kern/clock.h>
++
++struct wuji_ufs_extent {
++	uint64_t file_block;
++	uint64_t part_block;
++	uint64_t blocks;
++};
++
++#include "wuji_ufs_extents.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t paddr, vm_size_t size);
++extern uint64_t kvtophys(vm_offset_t va);
++
++static inline void
++wuji_fbcon_mark(const char *s)
++{
++	kprintf("%s", s);
++}
++
++
++/* SM8850 (canoe) UFS host controller, from the live device tree. */
++#define WUJI_UFS_HC_PA       0x1D84000ULL
++#define WUJI_UFS_HC_SIZE     0x3000
++
++/* SM8850 apps SMMU (live DT: apps-smmu@15000000, reg 0x100000) and the UFS
++ * stream id.  The
++ * bootloader points that stream at a table of its own, so our descriptor bank
++ * is not translated until we take a context bank over as a bypass. */
++#define WUJI_UFS_SMMU_PA     0x15000000ULL
++#define WUJI_UFS_SMMU_SIZE   0x100000
++#define WUJI_UFS_STREAM      0x60
++
++/* The bootloader's request list is handed over as a 16 KiB DMA region. */
++#define WUJI_UFS_FW_LIST_BYTES 16384
++
++#define UFS_CAP                 0x00
++#define UFS_VER                 0x08
++#define UFS_IS                  0x20
++#define UFS_IE                  0x24
++#define UFS_HCS                 0x30
++#define UFS_HCE                 0x34
++#define UFS_UTRLBA              0x50
++#define UFS_UTRLBAU             0x54
++#define UFS_UTRLDBR             0x58
++#define UFS_UTRLRSR             0x60
++#define UFS_UICCMD              0x90
++
++#define UFS_IS_UCCS             (1U << 10)
++#define UFS_IS_UHXS             (1U << 5)
++
++#define UFS_HCS_DP              (1U << 0)
++#define UFS_HCS_UCRDY           (1U << 1)
++#define UFS_CAP_64ADDR          (1U << 24)
++
++/* One 4 KiB UFS logical block. */
++#define WUJI_UFS_BLOCK       4096ULL
++#define WUJI_USERDATA_EXPECTED_FIRST 5661992ULL
++#define WUJI_USERDATA_EXPECTED_LAST 123871226ULL
++
++/* Android userdata's on-media GPT type GUID, in GPT byte order. */
++static const uint8_t wuji_userdata_type_guid[16] = {
++	0xe6, 0xe7, 0x81, 0x1b, 0x0d, 0xf5, 0x9b, 0x41,
++	0xa7, 0x39, 0x2a, 0xee, 0xf8, 0xda, 0x33, 0x35,
++};
++
++/* Request list: [0,4096) UTRD (one slot), [4096,5120) command UPIU,
++ * [5120,5632) response UPIU, [6144, 6144+PRDT) PRDT, [8192,...) data. */
++#define UTRD_OFF                0
++#define UCD_OFF                 4096
++#define RSP_OFF                 512
++#define PRDT_OFF                1024
++#define DATA_OFF                8192
++#define DATA_BYTES              (128 * 1024)
++#define CTRL_BYTES              DATA_OFF + DATA_BYTES
++
++/* Fail closed until the live userdata GPT entry is validated. */
++static uint64_t wuji_userdata_first;
++static uint64_t wuji_userdata_blocks;
++static boolean_t wuji_userdata_first_valid;
++static uint64_t wuji_ufs_device_blocks;
++static boolean_t wuji_ufs_device_blocks_valid;
++
++
++static struct {
++	boolean_t   ready;
++	volatile uint8_t *hc;
++	uint8_t    *ctrl;          /* 16 KiB + 128 KiB DMA descriptor bank */
++	uint64_t    ctrl_pa;
++	uint8_t    *data;          /* ctrl + DATA_OFF */
++	uint64_t    data_pa;
++	uint8_t    *bounce;        /* 128 KiB kernel-side staging */
++	uint32_t    dma_blocks;    /* 4 KiB blocks one command may move */
++	uint32_t    diag_cmds;     /* commands left with per-command logging */
++	uint64_t    blocks;        /* window length in 4 KiB blocks */
++	uint64_t    base_block;    /* window offset inside the image, in blocks */
++	uint64_t    base_byte;     /* byte offset of the APFS container in the image */
++	/*
++	 * Two windows are exported as separate devices: 0 is the OS volume's
++	 * APFS container (the root), 1 is the SystemOS cryptex container that
++	 * carries the dyld shared cache.  They share the UFS read path.
++	 */
++	struct {
++		uint64_t base_byte;
++		uint64_t blocks;
++		int      valid;
++	}           win[2];
++	dev_t       bdev;
++	int         bmajor;
++	int         cmajor;
++} wuji_ufs;
++
++
++
++static LCK_GRP_DECLARE(wuji_ufs_lock_grp, "wuji-ufs");
++static LCK_MTX_DECLARE(wuji_ufs_lock, &wuji_ufs_lock_grp);
++static LCK_MTX_DECLARE(wuji_ufs_cmd_lock, &wuji_ufs_lock_grp);
++/*
++ * Static startup initialization, like the command mutex: no fallible lock
++ * allocation at probe time.  After ready, strategy owns bounce from the first
++ * read through the final copy of each chunk.  Lock order is bounce -> command;
++ * the logger uses its own buffers and never takes the bounce mutex.
++ * Before ready, only probe (serialized by wuji_ufs_lock) uses bounce.
++ */
++static LCK_MTX_DECLARE(wuji_ufs_bounce_lock, &wuji_ufs_lock_grp);
++
++/* No delay() in this kernel build; the controller polls quickly enough with a
++ * short architectural-nop spin. */
++static void
++ufs_spin(unsigned rounds)
++{
++	while (rounds--) {
++		__asm__ volatile ("isb" ::: "memory");
++	}
++}
++
++static uint32_t
++ufs_gpt_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static uint64_t
++ufs_gpt_le64(const uint8_t *p)
++{
++	return (uint64_t)ufs_gpt_le32(p) |
++	    ((uint64_t)ufs_gpt_le32(p + 4) << 32);
++}
++
++static uint32_t
++ufs_gpt_crc32(const uint8_t *p, size_t length)
++{
++	uint32_t crc = 0xffffffffU;
++
++	while (length--) {
++		crc ^= *p++;
++		for (unsigned bit = 0; bit < 8; bit++) {
++			crc = (crc >> 1) ^ ((crc & 1U) ? 0xedb88320U : 0U);
++		}
++	}
++	return crc ^ 0xffffffffU;
++}
++
++/* ---- helpers ---------------------------------------------------------- */
++
++void
++wuji_ufs_hex(const char *tag, uint64_t value)
++{
++	static const char digits[] = "0123456789abcdef";
++	char buf[64];
++	int len = 0;
++	int i;
++
++	while (tag[len] != 0 && len < 24) {
++		buf[len] = tag[len];
++		len++;
++	}
++	buf[len++] = '=';
++	buf[len++] = '0';
++	buf[len++] = 'x';
++	for (i = 60; i >= 0; i -= 4) {
++		buf[len++] = digits[(value >> i) & 0xf];
++	}
++	buf[len++] = '\n';
++	buf[len] = 0;
++	wuji_fbcon_mark(buf);
++}
++
++static inline uint32_t
++ufs_read(uint32_t reg)
++{
++	return *(volatile uint32_t *)(wuji_ufs.hc + reg);
++}
++
++static inline void
++ufs_write(uint32_t reg, uint32_t value)
++{
++	*(volatile uint32_t *)(wuji_ufs.hc + reg) = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++ufs_cache_clean(const void *start, size_t length)
++{
++	uintptr_t addr = (uintptr_t)start & ~(uintptr_t)63;
++	uintptr_t end = (uintptr_t)start + length;
++
++	for (; addr < end; addr += 64) {
++		__asm__ volatile ("dc cvac, %0" :: "r"(addr) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++ufs_cache_invalidate(const void *start, size_t length)
++{
++	uintptr_t addr = (uintptr_t)start & ~(uintptr_t)63;
++	uintptr_t end = (uintptr_t)start + length;
++
++	for (; addr < end; addr += 64) {
++		__asm__ volatile ("dc civac, %0" :: "r"(addr) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++ufs_zero_control(void)
++{
++	volatile uint32_t *word = (volatile uint32_t *)wuji_ufs.ctrl;
++
++	for (size_t i = 0; i < (DATA_OFF / 4); i++) {
++		word[i] = 0;
++	}
++}
++
++static void
++ufs_be32(uint8_t *p, uint32_t value)
++{
++	p[0] = (uint8_t)(value >> 24);
++	p[1] = (uint8_t)(value >> 16);
++	p[2] = (uint8_t)(value >> 8);
++	p[3] = (uint8_t)value;
++}
++
++static void
++ufs_put32(uint8_t *base, size_t offset, uint32_t value)
++{
++	uint32_t *p = (uint32_t *)(base + offset);
++
++	*p = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/*
++ * Submit one SCSI command through the legacy request list and poll for the
++ * completion.  Returns 0 when the device reports success, otherwise an errno
++ * and the OCS/response bytes in the log.
++ */
++static int
++ufs_command_unlocked(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
++    uint32_t length, boolean_t to_device, uint32_t *ocs_out)
++{
++	uint8_t *utrd = wuji_ufs.ctrl + UTRD_OFF;
++	uint8_t *ucd = wuji_ufs.ctrl + UCD_OFF;
++	uint8_t *rsp = ucd + RSP_OFF;
++	uint8_t *prd = ucd + PRDT_OFF;
++	uint64_t ucd_pa = (uint64_t)wuji_ufs.ctrl_pa + UCD_OFF;
++	uint64_t data_pa = (uint64_t)wuji_ufs.data_pa;
++	uint32_t direction = length ? (to_device ? 1U : 2U) : 0U;
++	uint32_t loops;
++	boolean_t done = FALSE;
++	boolean_t verbose;
++
++	/* A whole mount issues thousands of commands; only the first few are
++	 * worth putting on the console. */
++	verbose = wuji_ufs.diag_cmds > 0;
++	if (verbose) {
++		wuji_ufs.diag_cmds--;
++	}
++
++	ufs_zero_control();
++
++	ucd[0] = 0x01;                        /* COMMAND UPIU */
++	ucd[1] = length ? (to_device ? 0x20 : 0x40) : 0x00;  /* W: data out, R: data in */
++	ucd[2] = lun;
++	ucd[3] = 0;                           /* task tag */
++	ufs_be32(ucd + 12, length);
++	for (unsigned i = 0; i < cdb_len; i++) {
++		ucd[16 + i] = cdb[i];
++	}
++
++	ufs_put32(utrd, 0, (1U << 28) | (direction << 25) | (1U << 24));
++	ufs_put32(utrd, 8, 0x0fU);            /* OCS: not completed */
++	ufs_put32(utrd, 16, (uint32_t)ucd_pa);
++	ufs_put32(utrd, 20, (uint32_t)(ucd_pa >> 32));
++	ufs_put32(utrd, 24, (512U >> 2) | (((uint32_t)RSP_OFF >> 2) << 16));
++	ufs_put32(utrd, 28, (length ? 1U : 0U) | (((uint32_t)PRDT_OFF >> 2) << 16));
++
++	if (length) {
++		ufs_put32(prd, 0, (uint32_t)data_pa);
++		ufs_put32(prd, 4, (uint32_t)(data_pa >> 32));
++		ufs_put32(prd, 12, length - 1);
++	}
++
++	ufs_cache_clean(wuji_ufs.ctrl, DATA_OFF);
++	if (length) {
++		ufs_cache_clean(wuji_ufs.data, length);
++	}
++
++	if (verbose) {
++		wuji_fbcon_mark("ufs: ring\n");
++	}
++	ufs_write(UFS_IS, 0xffffffffU);
++	ufs_write(UFS_UTRLDBR, 1);
++
++	for (loops = 0; loops < 20000; loops++) {
++		if ((ufs_read(UFS_UTRLDBR) & 1U) == 0) {
++			done = TRUE;
++			break;
++		}
++		ufs_spin(2000);
++	}
++	if (!done) {
++		wuji_ufs_hex("ufs: timeout db", ufs_read(UFS_UTRLDBR));
++		wuji_ufs_hex("ufs: timeout hcs", ufs_read(UFS_HCS));
++		wuji_ufs_hex("ufs: timeout is", ufs_read(UFS_IS));
++		wuji_ufs_hex("ufs: timeout ba", ufs_read(UFS_UTRLBA));
++		*ocs_out = 0xff;
++		return ETIMEDOUT;
++	}
++
++	ufs_cache_invalidate(wuji_ufs.ctrl, DATA_OFF);
++	if (length) {
++		ufs_cache_invalidate(wuji_ufs.data, length);
++	}
++
++	*ocs_out = ((volatile uint32_t *)utrd)[2] & 0xffU;
++	if (verbose) {
++		wuji_ufs_hex("ufs: upiu",
++		    ((uint32_t)rsp[0] << 24) | ((uint32_t)rsp[6] << 16) |
++		    ((uint32_t)rsp[7] << 8) | ((uint32_t)rsp[36] & 0xfU));
++		wuji_ufs_hex("ufs: sense",
++		    ((uint32_t)rsp[46] << 8) | (uint32_t)rsp[47]);
++	}
++	if (*ocs_out != 0) {
++		return EIO;
++	}
++	if (rsp[0] != 0x21 || rsp[6] != 0 || rsp[7] != 0) {
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++ufs_command(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
++    uint32_t length, boolean_t to_device, uint32_t *ocs_out)
++{
++	int error;
++	lck_mtx_lock(&wuji_ufs_cmd_lock);
++	error = ufs_command_unlocked(lun, cdb, cdb_len, length, to_device, ocs_out);
++	lck_mtx_unlock(&wuji_ufs_cmd_lock);
++	return error;
++}
++
++/* Read `blocks` 4 KiB blocks at absolute LUN 0 block `lba`. */
++static int
++ufs_read_blocks_mode(uint64_t lba, uint32_t blocks, void *dst,
++    boolean_t command_locked, boolean_t command_try)
++{
++	uint8_t *out = (uint8_t *)dst;
++
++	if (blocks == 0) {
++		return 0;
++	}
++	if (!wuji_ufs_device_blocks_valid ||
++	    lba > ~0ULL - blocks || lba + blocks > wuji_ufs_device_blocks) {
++		return EIO;
++	}
++	uint8_t cdb[10];
++	uint32_t ocs = 0;
++	int error;
++
++	while (blocks) {
++		uint32_t run = blocks;
++		uint32_t length;
++
++		if (run > wuji_ufs.dma_blocks) {
++			run = wuji_ufs.dma_blocks;
++		}
++		length = run * WUJI_UFS_BLOCK;
++		if (!command_locked) {
++			if (command_try) {
++				if (!lck_mtx_try_lock(&wuji_ufs_cmd_lock)) {
++					return EBUSY;
++				}
++			} else {
++				lck_mtx_lock(&wuji_ufs_cmd_lock);
++			}
++		}
++		cdb[0] = 0x28;                /* READ(10) */
++		cdb[1] = 0;
++		cdb[2] = (uint8_t)(lba >> 24);
++		cdb[3] = (uint8_t)(lba >> 16);
++		cdb[4] = (uint8_t)(lba >> 8);
++		cdb[5] = (uint8_t)lba;
++		cdb[6] = 0;
++		cdb[7] = (uint8_t)(run >> 8);
++		cdb[8] = (uint8_t)run;
++		cdb[9] = 0;
++		error = ufs_command_unlocked(0, cdb, sizeof(cdb), length, FALSE, &ocs);
++		if (error == 0) {
++			memcpy(out, wuji_ufs.data, length);
++		}
++		if (!command_locked) {
++			lck_mtx_unlock(&wuji_ufs_cmd_lock);
++		}
++		if (error) {
++			return error;
++		}
++		out += length;
++		lba += run;
++		blocks -= run;
++	}
++	return 0;
++}
++
++static int
++ufs_read_blocks(uint64_t lba, uint32_t blocks, void *dst)
++{
++	return ufs_read_blocks_mode(lba, blocks, dst, FALSE, FALSE);
++}
++
++static int __unused
++ufs_read_blocks_locked(uint64_t lba, uint32_t blocks, void *dst)
++{
++	return ufs_read_blocks_mode(lba, blocks, dst, TRUE, FALSE);
++}
++
++static int __unused
++ufs_read_blocks_try(uint64_t lba, uint32_t blocks, void *dst)
++{
++	return ufs_read_blocks_mode(lba, blocks, dst, FALSE, TRUE);
++}
++
++/* Translate a file-relative 4 KiB block into an absolute LUN 0 block. */
++static boolean_t
++ufs_file_block_to_lba(uint64_t file_block, uint64_t *lba)
++{
++	if (lba == NULL || !wuji_userdata_first_valid ||
++	    file_block >= WUJI_UFS_FILE_BLOCKS) {
++		return FALSE;
++	}
++	for (unsigned i = 0; i < WUJI_UFS_EXTENT_COUNT; i++) {
++		const struct wuji_ufs_extent *e = &wuji_ufs_extents[i];
++		uint64_t file_end;
++		uint64_t physical;
++
++		if (e->blocks == 0 || e->file_block > ~0ULL - e->blocks ||
++		    e->part_block > ~0ULL - wuji_userdata_first ||
++		    wuji_userdata_first + e->part_block > ~0ULL - e->blocks ||
++		    wuji_userdata_blocks == 0) {
++			return FALSE;
++		}
++		file_end = e->file_block + e->blocks;
++		if (file_block >= e->file_block && file_block < file_end) {
++			physical = wuji_userdata_first + e->part_block +
++			    (file_block - e->file_block);
++			if (physical >= wuji_userdata_first + wuji_userdata_blocks ||
++			    physical >= wuji_userdata_first + e->part_block + e->blocks) {
++				return FALSE;
++			}
++			*lba = physical;
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++static int
++ufs_read_file_blocks(uint64_t file_block, uint32_t blocks, uint8_t *dst)
++{
++	while (blocks) {
++		uint64_t lba;
++		uint32_t run = 1;
++
++		if (!ufs_file_block_to_lba(file_block, &lba)) {
++			return EIO;
++		}
++		for (unsigned i = 0; i < WUJI_UFS_EXTENT_COUNT; i++) {
++			const struct wuji_ufs_extent *e = &wuji_ufs_extents[i];
++
++			if (file_block >= e->file_block && file_block < e->file_block + e->blocks) {
++				run = (uint32_t)MIN((uint64_t)blocks, e->file_block + e->blocks - file_block);
++				break;
++			}
++		}
++		run = (uint32_t)MIN((uint64_t)run, (uint64_t)(DATA_BYTES / WUJI_UFS_BLOCK));
++		int error = ufs_read_blocks(lba, run, dst);
++		if (error) {
++			return error;
++		}
++		dst += run * WUJI_UFS_BLOCK;
++		file_block += run;
++		blocks -= run;
++	}
++	return 0;
++}
++
++/*
++ * The pinned image holds whole disk images, so a window starts with a GPT whose
++static int
++wuji_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (!wuji_ufs.ready) {
++		return ENXIO;
++	}
++	if ((flags & FWRITE) != 0) {
++		return EROFS;
++	}
++	return 0;
++}
++
++static int
++wuji_ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype,
++    __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++wuji_ufs_strategy(struct buf *bp)
++{
++	/* PUDDING: page-fault traffic is invisible otherwise; print a counter so a
++	 * long fault storm looks like progress instead of a hang. */
++	{
++		static unsigned long wuji_io_count;
++		if (((++wuji_io_count) & 0x3FF) == 0) {
++			wuji_fbcon_mark("io ticks\n");
++			wuji_ufs_hex("io count", wuji_io_count);
++		}
++	}
++
++	uint64_t offset, length;
++	caddr_t vaddr = NULL;
++	int error = 0;
++	int w = minor(buf_device(bp));
++	uint64_t wb;
++
++	if (w < 0 || w > 1 || !wuji_ufs.win[w].valid) {
++		buf_seterror(bp, ENXIO);
++		buf_biodone(bp);
++		return;
++	}
++	wb = wuji_ufs.win[w].blocks;
++
++	if (!wuji_ufs.ready || wuji_ufs.bounce == NULL) {
++		buf_seterror(bp, ENXIO);
++		goto done;
++	}
++	if ((buf_flags(bp) & B_READ) == 0) {
++		buf_seterror(bp, EROFS);
++		goto done;
++	}
++
++	if (buf_blkno(bp) < 0 || (uint64_t)buf_blkno(bp) > UINT64_MAX / DEV_BSIZE) {
++		buf_seterror(bp, EIO);
++		buf_setresid(bp, (int)buf_count(bp));
++		goto done;
++	}
++	offset = (uint64_t)buf_blkno(bp) * (uint64_t)DEV_BSIZE;
++	length = (uint64_t)buf_count(bp);
++	if (offset > wb * WUJI_UFS_BLOCK ||
++	    length > wb * WUJI_UFS_BLOCK - offset) {
++		buf_seterror(bp, EIO);
++		buf_setresid(bp, (int)buf_count(bp));
++		goto done;
++	}
++
++	/*
++	 * I/O arriving from the cluster layer carries a UPL rather than a kernel
++	 * address, so bp->b_datap is NULL; the data pointer only exists after
++	 * buf_map().  The cluster layer hands out requests of up to MAXPHYS, far
++	 * more than one descriptor bank holds, so the transfer is split into
++	 * DATA_BYTES pieces, each served by ufs_read_file_blocks().
++	 */
++	if (buf_map(bp, &vaddr) != 0 || vaddr == NULL) {
++		buf_seterror(bp, EIO);
++		buf_setresid(bp, (int)buf_count(bp));
++		goto done;
++	}
++
++	{
++		uint64_t done = 0;
++
++		while (done < length) {
++			uint64_t chunk = length - done;
++			uint64_t chunk_off = wuji_ufs.win[w].base_byte + offset + done;
++			uint32_t in_block = (uint32_t)(chunk_off % WUJI_UFS_BLOCK);
++			uint32_t chunk_blocks;
++
++			/* Include the leading partial block in the staging budget. */
++			if (chunk > DATA_BYTES - in_block) {
++				chunk = DATA_BYTES - in_block;
++			}
++			chunk_blocks = (uint32_t)((in_block + chunk +
++			    WUJI_UFS_BLOCK - 1) / WUJI_UFS_BLOCK);
++
++			lck_mtx_lock(&wuji_ufs_bounce_lock);
++			error = ufs_read_file_blocks(chunk_off / WUJI_UFS_BLOCK,
++			    chunk_blocks, wuji_ufs.bounce);
++			if (error == 0) {
++				bcopy(wuji_ufs.bounce + in_block, vaddr + done,
++				    (size_t)chunk);
++			}
++			lck_mtx_unlock(&wuji_ufs_bounce_lock);
++			if (error) {
++				buf_unmap(bp);
++				buf_seterror(bp, error);
++				buf_setresid(bp, (int)buf_count(bp));
++				goto done;
++			}
++			done += chunk;
++		}
++	}
++	buf_unmap(bp);
++	buf_setresid(bp, 0);
++
++done:
++	buf_biodone(bp);
++}
++
++static int
++wuji_ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	int w = minor(dev);
++	uint64_t wblocks = wuji_ufs.win[(w == 1 && wuji_ufs.win[1].valid) ? 1 : 0].blocks;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKCOUNT:
++		*(uint64_t *)data = wblocks * (WUJI_UFS_BLOCK / DEV_BSIZE);
++		return 0;
++
++	case DKIOCGETBLOCKSIZE:
++		*(uint32_t *)data = DEV_BSIZE;
++		return 0;
++
++	/* spec_open() switches the device to 512 byte sectors and back; refusing
++	 * either call makes the open fail with ENXIO and bdevvp() panics later. */
++	case DKIOCSETBLOCKSIZE:
++		if (*(uint32_t *)data != DEV_BSIZE) {
++			return EINVAL;
++		}
++		return 0;
++
++	case DKIOCGETMEMDEVINFO:
++		return EINVAL;
++
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*(uint64_t *)data = DATA_BYTES / DEV_BSIZE;
++		return 0;
++
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*(uint64_t *)data = 0;
++		return 0;
++
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++	case DKIOCGETMAXSEGMENTBYTECOUNTREAD:
++	case DKIOCGETMAXSEGMENTBYTECOUNTWRITE:
++		*(uint64_t *)data = 1;
++		return 0;
++
++	case DKIOCGETFIRMWAREPATH:
++		strlcpy((char *)data, "wuji-ufs", MAXPATHLEN);
++		return 0;
++
++	case DKIOCISWRITABLE:
++		*(uint32_t *)data = 0;
++		return 0;
++
++	case DKIOCISFORMATTED:
++		*(uint32_t *)data = 1;
++		return 0;
++
++	case DKIOCGETBSDUNIT:
++		*(uint32_t *)data = 0;
++		return 0;
++
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++wuji_ufs_psize(__unused dev_t dev)
++{
++	if (!wuji_ufs.ready) {
++		return -1;
++	}
++	return (int)MIN(wuji_ufs.blocks * (WUJI_UFS_BLOCK / DEV_BSIZE), 0x7FFFFFFFULL);
++}
++
++static int
++wuji_ufs_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(wuji_ufs_strategy, NULL, dev, B_READ, minphys, uio, DEV_BSIZE);
++}
++
++static int
++wuji_ufs_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++{
++	return EROFS;
++}
++
++static const struct bdevsw wuji_ufs_bdevsw = {
++	.d_open     = wuji_ufs_open,
++	.d_close    = wuji_ufs_close,
++	.d_strategy = wuji_ufs_strategy,
++	.d_ioctl    = wuji_ufs_ioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = wuji_ufs_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw wuji_ufs_cdevsw = {
++	.d_open       = wuji_ufs_open,
++	.d_close      = wuji_ufs_close,
++	.d_read       = wuji_ufs_read,
++	.d_write      = wuji_ufs_write,
++	.d_ioctl      = wuji_ufs_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++/* ---- SMMU: let the UFS stream bypass translation ----------------------- */
++
++static volatile uint8_t *ufs_smmu_base;
++
++static uint32_t
++ufs_smmu_read(uint32_t off)
++{
++	return *(volatile uint32_t *)(ufs_smmu_base + off);
++}
++
++static void
++ufs_smmu_write(uint32_t off, uint32_t value)
++{
++	*(volatile uint32_t *)(ufs_smmu_base + off) = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/*
++ * Give the UFS stream id its own context bank with translation disabled: the
++ * descriptor bank we DMA from lives in kernel memory that the bootloader's
++ * tables do not cover, and a translation fault there trips the secure watchdog
++ * (the phone resets instead of panicking).  ShengUfs does the same on SM8550;
++ * only the geometry checks and the readbacks are kept here.
++ */
++struct ufs_smmu_plan {
++	unsigned slot, bank, pages;
++	uint32_t smr, s2cr;
++	int reuse;
++	const char *error;
++};
++
++static unsigned __unused
++ufs_smmu_addr_bits(unsigned code)
++{
++	switch (code) {
++	case 0: return 32;
++	case 1: return 36;
++	case 2: return 40;
++	case 3: return 42;
++	case 4: return 44;
++	case 5: return 48;
++	default: return 0;
++	}
++}
++
++/*
++ * One attempt with a context bank counted from the top.  Mirrors ShengUfs'
++ * planUfsSmmuBank(): a mapping the bootloader already left for our stream is
++ * reused when it is a pure bypass, otherwise a free bank gets one.
++ */
++static struct ufs_smmu_plan
++ufs_smmu_plan_bank(unsigned bank_from_top)
++{
++	struct ufs_smmu_plan p;
++	uint32_t idr0, idr1, idr2, sctlr, count, banks;
++	unsigned i, matches = 0;
++
++	p.slot = 0xffffffffU;
++	p.bank = 0;
++	p.pages = 0;
++	p.smr = 0;
++	p.s2cr = 0;
++	p.reuse = 0;
++	p.error = NULL;
++
++	idr0 = ufs_smmu_read(0x20);
++	idr2 = ufs_smmu_read(0x28);
++	count = idr0 & 0xffU;
++	if (!(idr0 & (1U << 30)) || !(idr2 & (1U << 12))) {
++		p.error = "no-aarch64";
++		return p;
++	}
++	idr1 = ufs_smmu_read(0x24);
++	banks = idr1 & 0xffU;
++	p.pages = 1U << (((idr1 >> 28) & 7U) + 1);
++	if ((idr1 >> 31) || count == 0 || p.pages > 128 || banks < 2 || banks > 128 ||
++	    (p.pages + banks) * 4096 > WUJI_UFS_SMMU_SIZE) {
++		p.error = "geometry";
++		return p;
++	}
++	if (count > 128) {
++		count = 128;
++	}
++	if (bank_from_top >= banks - 1) {
++		p.error = "no-bank";
++		return p;
++	}
++	p.bank = banks - 1 - bank_from_top;
++
++	for (i = 0; i < count; i++) {
++		uint32_t smr = ufs_smmu_read(0x800 + 4 * i);
++		uint32_t s2cr, mask;
++		int match, our_bank;
++
++		if (!(smr & 0x80000000U)) {
++			if (p.slot == 0xffffffffU) {
++				p.slot = i;
++			}
++			continue;
++		}
++		s2cr = ufs_smmu_read(0xc00 + 4 * i);
++		mask = (smr >> 16) & 0x7fffU;
++		match = ((smr ^ WUJI_UFS_STREAM) & 0xffffU & ~mask) == 0;
++		our_bank = ((s2cr >> 16) & 3U) == 0 && (s2cr & 0xffU) == p.bank;
++		if (match) {
++			matches++;
++			if (matches > 1 || mask || !our_bank) {
++				p.slot = i;
++				p.smr = smr;
++				p.s2cr = s2cr;
++				p.error = "conflict";
++				return p;
++			}
++			p.reuse = 1;
++			p.slot = i;
++		} else if (our_bank) {
++			p.slot = i;
++			p.smr = smr;
++			p.s2cr = s2cr;
++			p.error = "used";
++			return p;
++		}
++	}
++
++	sctlr = ufs_smmu_read((p.pages + p.bank) * 4096);
++	if ((sctlr & 1U) || (p.reuse &&
++	    (sctlr != 0 || ufs_smmu_read(0x1000 + 4 * p.bank) != 0x10000 ||
++	    (ufs_smmu_read(0x1800 + 4 * p.bank) & ~1U) != 0))) {
++		p.error = "not-bypass";
++		return p;
++	}
++	if (p.slot == 0xffffffffU) {
++		p.error = "no-slot";
++	}
++	return p;
++}
++
++static int
++ufs_smmu_retryable(const char *error)
++{
++	return strcmp(error, "used") == 0 || strcmp(error, "not-bypass") == 0 ||
++	       strcmp(error, "conflict") == 0;
++}
++
++static const char *
++ufs_smmu_bypass(void)
++{
++	struct ufs_smmu_plan first, plan;
++	unsigned attempt;
++	uint32_t cb;
++
++	ufs_smmu_base = (volatile uint8_t *)ml_io_map(WUJI_UFS_SMMU_PA,
++	    WUJI_UFS_SMMU_SIZE);
++	if (ufs_smmu_base == NULL) {
++		return "map";
++	}
++	wuji_ufs_hex("ufs: smmu idr0", ufs_smmu_read(0x20));
++	wuji_ufs_hex("ufs: smmu idr1", ufs_smmu_read(0x24));
++	wuji_ufs_hex("ufs: smmu idr2", ufs_smmu_read(0x28));
++
++	first = ufs_smmu_plan_bank(0);
++	if (first.error == NULL) {
++		plan = first;
++	} else {
++		plan = first;
++		if (ufs_smmu_retryable(first.error)) {
++			for (attempt = 1; attempt < 8; attempt++) {
++				struct ufs_smmu_plan next = ufs_smmu_plan_bank(attempt);
++
++				if (next.error == NULL) {
++					plan = next;
++					break;
++				}
++				if (!ufs_smmu_retryable(next.error)) {
++					break;
++				}
++			}
++		}
++	}
++	if (plan.error != NULL) {
++		return plan.error;
++	}
++
++	wuji_fbcon_mark("ufs: smmu plan slot=");
++	wuji_ufs_hex("", plan.slot);
++	wuji_fbcon_mark(" bank=");
++	wuji_ufs_hex("", plan.bank);
++	wuji_fbcon_mark(plan.reuse ? "reuse\n" : "new\n");
++
++	cb = (plan.pages + plan.bank) * 4096;
++	if (!plan.reuse) {
++		ufs_smmu_write(cb, 0);
++	}
++	if (ufs_smmu_read(cb) != 0) {
++		return "bypass-readback";
++	}
++	if (ufs_smmu_read(0x1800 + 4 * plan.bank) != 1) {
++		ufs_smmu_write(0x1800 + 4 * plan.bank, 1);
++	}
++	if (!plan.reuse) {
++		ufs_smmu_write(0x1000 + 4 * plan.bank, 0x10000);
++	}
++	if (ufs_smmu_read(0x1800 + 4 * plan.bank) != 1 ||
++	    ufs_smmu_read(0x1000 + 4 * plan.bank) != 0x10000 ||
++	    ufs_smmu_read(cb) != 0) {
++		return "bypass-va64";
++	}
++	if (!plan.reuse) {
++		ufs_smmu_write(0xc00 + 4 * plan.slot, plan.bank);
++		if (ufs_smmu_read(0xc00 + 4 * plan.slot) != plan.bank) {
++			return "s2cr-readback";
++		}
++		ufs_smmu_write(0x800 + 4 * plan.slot,
++		    0x80000000U | WUJI_UFS_STREAM);
++		if (ufs_smmu_read(0x800 + 4 * plan.slot) !=
++		    (0x80000000U | WUJI_UFS_STREAM)) {
++			return "smr-readback";
++		}
++	}
++	return NULL;
++}
++
++/*
++ * The bootloader hands the controller over with the UniPro link in HIBERN8
++ * (every M-PHY TX/RX FSM = 1) and auto-hibernate off, so a request never
++ * leaves the host: the doorbell stays set and no status ever arrives.  Wake
++ * the link as Linux does on ufshcd_uic_hibern8_exit: DME_HIBERNATE_EXIT, wait
++ * for the UIC completion (IS.UCCS), then for IS.UHXS, then require
++ * HCS.UPMCRS == PWR_LOCAL.
++ */
++static int
++ufs_h8_exit(void)
++{
++	uint32_t rc, status, upmcrs, loops;
++
++	if ((ufs_read(UFS_HCS) & UFS_HCS_UCRDY) == 0) {
++		return EBUSY;
++	}
++	ufs_write(UFS_IS, UFS_IS_UCCS | UFS_IS_UHXS);
++	ufs_write(UFS_UICCMD + 4, 0);
++	ufs_write(UFS_UICCMD + 8, 0);
++	ufs_write(UFS_UICCMD + 12, 0);
++	ufs_write(UFS_UICCMD, 0x18);          /* DME_HIBERNATE_EXIT */
++
++	for (loops = 0; loops < 100000; loops++) {
++		if (ufs_read(UFS_IS) & UFS_IS_UCCS) {
++			break;
++		}
++		ufs_spin(20000);
++	}
++	if ((ufs_read(UFS_IS) & UFS_IS_UCCS) == 0) {
++		wuji_ufs_hex("ufs: h8 uccs timeout is", ufs_read(UFS_IS));
++		return ETIMEDOUT;
++	}
++	rc = ufs_read(UFS_UICCMD + 8) & 0xffU;
++	ufs_write(UFS_IS, UFS_IS_UCCS);
++	if (rc != 0) {
++		wuji_ufs_hex("ufs: h8 dme rc", rc);
++		return EIO;
++	}
++
++	for (loops = 0; loops < 500000; loops++) {
++		if (ufs_read(UFS_IS) & UFS_IS_UHXS) {
++			break;
++		}
++		ufs_spin(20000);
++	}
++	status = ufs_read(UFS_IS);
++	if ((status & UFS_IS_UHXS) == 0) {
++		wuji_ufs_hex("ufs: h8 uhxs timeout is", status);
++		return ETIMEDOUT;
++	}
++	ufs_write(UFS_IS, UFS_IS_UHXS);
++	upmcrs = (ufs_read(UFS_HCS) >> 8) & 7U;
++	if (upmcrs != 1) {
++		wuji_ufs_hex("ufs: h8 upmcrs", upmcrs);
++		return EIO;
++	}
++	return 0;
++}
++
++/* ---- adopt the controller --------------------------------------------- */
++
++static int
++wuji_ufs_adopt(void)
++{
++	wuji_fbcon_mark("MARK-77 adopt\n");
++	uint32_t cap, ver, hcs;
++	uint32_t loops;
++	vm_offset_t ctrl_va = 0;
++	vm_offset_t bounce_va = 0;
++	uint64_t ctrl_pa = 0;
++	const char *smmu_error;
++
++	wuji_ufs.hc = (volatile uint8_t *)ml_io_map(WUJI_UFS_HC_PA, WUJI_UFS_HC_SIZE);
++	if (wuji_ufs.hc == NULL || (uintptr_t)wuji_ufs.hc == 0) {
++		wuji_fbcon_mark("ufs: hc map failed\n");
++		return ENOMEM;
++	}
++
++	cap = ufs_read(UFS_CAP);
++	ver = ufs_read(UFS_VER);
++	hcs = ufs_read(UFS_HCS);
++	wuji_ufs_hex("ufs: cap", cap);
++	wuji_ufs_hex("ufs: ver", ver);
++	wuji_ufs_hex("ufs: hcs", hcs);
++
++	if (cap == 0 || cap == 0xffffffffU) {
++		wuji_fbcon_mark("ufs: no controller window\n");
++		return ENXIO;
++	}
++	if ((hcs & UFS_HCS_DP) == 0) {
++		wuji_fbcon_mark("ufs: controller not ready (DP=0)\n");
++		return ENXIO;
++	}
++
++	wuji_ufs.dma_blocks = DATA_BYTES / WUJI_UFS_BLOCK;
++	wuji_ufs.diag_cmds = 24;
++
++	{
++		uint64_t fw_list = ((uint64_t)ufs_read(UFS_UTRLBAU) << 32) |
++		    (uint64_t)ufs_read(UFS_UTRLBA);
++
++		wuji_ufs_hex("ufs: fw list", fw_list);
++		if (fw_list != 0 && (fw_list & 0xfffU) == 0 &&
++		    fw_list != 0xffffffffffffffffULL) {
++			/*
++			 * The request list the bootloader handed over is the one
++			 * region this controller's DMA is known to reach: a fresh
++			 * kernel buffer reset the system on the first command.
++			 * Use 16 KiB of it as our descriptor bank, 8 KiB data.
++			 */
++			ctrl_va = ml_io_map(fw_list, WUJI_UFS_FW_LIST_BYTES);
++			ctrl_pa = fw_list;
++			wuji_ufs.dma_blocks = 2;
++			wuji_fbcon_mark("ufs: reusing firmware list\n");
++		}
++	}
++	if (ctrl_va == 0) {
++		if (kmem_alloc_contig(kernel_map, &ctrl_va, CTRL_BYTES, 0x3fff, 0, 0,
++		    KMA_NONE, VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
++			wuji_fbcon_mark("ufs: no contiguous descriptor bank\n");
++			return ENOMEM;
++		}
++		ctrl_pa = kvtophys(ctrl_va);
++		if (ctrl_pa == 0) {
++			wuji_fbcon_mark("ufs: no physical address\n");
++			return ENOMEM;
++		}
++	}
++	wuji_ufs.ctrl = (uint8_t *)ctrl_va;
++	wuji_ufs.ctrl_pa = ctrl_pa;
++	wuji_ufs.data = wuji_ufs.ctrl + DATA_OFF;
++	wuji_ufs.data_pa = ctrl_pa + DATA_OFF;
++
++	bounce_va = 0;
++	if (kmem_alloc(kernel_map, &bounce_va, DATA_BYTES, KMA_NONE,
++	    VM_KERN_MEMORY_BSD) != KERN_SUCCESS || bounce_va == 0) {
++		wuji_fbcon_mark("ufs: no bounce buffer\n");
++		return ENOMEM;
++	}
++	wuji_ufs.bounce = (uint8_t *)bounce_va;
++
++	wuji_ufs_hex("ufs: dma pa", (uint64_t)ctrl_pa);
++
++	smmu_error = ufs_smmu_bypass();
++	if (smmu_error != NULL) {
++		wuji_fbcon_mark("ufs: smmu ");
++		wuji_fbcon_mark(smmu_error);
++		wuji_fbcon_mark(" -- trying anyway\n");
++	} else {
++		wuji_fbcon_mark("ufs: smmu bypass ok\n");
++	}
++
++	/* Stop the firmware's list, point it at ours, restart. */
++	wuji_ufs_hex("ufs: fw db", ufs_read(UFS_UTRLDBR));
++	wuji_ufs_hex("ufs: fw rsr", ufs_read(UFS_UTRLRSR));
++	wuji_ufs_hex("ufs: fw hce", ufs_read(UFS_HCE));
++	ufs_write(UFS_IE, 0);
++	ufs_write(UFS_UTRLRSR, 0);
++	for (loops = 0; loops < 10000 && (ufs_read(UFS_UTRLRSR) & 1U); loops++) {
++		ufs_spin(10000);
++	}
++	if (ufs_read(UFS_UTRLRSR) & 1U) {
++		wuji_fbcon_mark("ufs: list did not stop\n");
++		return EBUSY;
++	}
++	ufs_zero_control();
++	ufs_cache_clean(wuji_ufs.ctrl, DATA_OFF);
++
++	ufs_write(UFS_UTRLBA, (uint32_t)ctrl_pa);
++	ufs_write(UFS_UTRLBAU, (uint32_t)(ctrl_pa >> 32));
++	ufs_write(UFS_IS, 0xffffffffU);
++	ufs_write(UFS_UTRLRSR, 1);
++	for (loops = 0; loops < 10000 && !(ufs_read(UFS_HCS) & UFS_HCS_UCRDY); loops++) {
++		ufs_spin(10000);
++	}
++	if (!(ufs_read(UFS_HCS) & UFS_HCS_UCRDY)) {
++		wuji_fbcon_mark("ufs: list not ready\n");
++		return EIO;
++	}
++	wuji_ufs_hex("ufs: ba readback", ufs_read(UFS_UTRLBA));
++	wuji_ufs_hex("ufs: rsr readback", ufs_read(UFS_UTRLRSR));
++	wuji_fbcon_mark("ufs: list adopted\n");
++	wuji_fbcon_mark("ufs: build " __DATE__ " " __TIME__ "\n");
++
++	{
++		int h8 = ufs_h8_exit();
++
++		if (h8 != 0) {
++			wuji_fbcon_mark("ufs: hibernate exit failed ");
++			wuji_ufs_hex("", (uint32_t)h8);
++		} else {
++			wuji_fbcon_mark("ufs: link awake\n");
++		}
++	}
++
++	return 0;
++}
++
++/* ---- probe and registration ------------------------------------------- */
++
++static int
++wuji_ufs_probe(void)
++{
++	uint8_t *gpt;
++	uint32_t ocs = 0;
++	uint8_t cdb[10];
++	int error;
++
++	wuji_userdata_first_valid = FALSE;
++	wuji_ufs_device_blocks_valid = FALSE;
++	wuji_userdata_first = 0;
++	wuji_userdata_blocks = 0;
++	wuji_fbcon_mark("ufs: probe enter\n");
++
++	error = wuji_ufs_adopt();
++	if (error) {
++		return error;
++	}
++
++	/*
++	 * The bootloader leaves the device in a low-power mode as well: until
++	 * START STOP UNIT (power condition ACTIVE) reaches the well-known LUN
++	 * 0xd0, every command on LUN 0 answers CHECK CONDITION / NOT READY.
++	 */
++	{
++		static const uint8_t active[6] = { 0x1b, 0, 0, 0, 0x10, 0 };
++
++		for (unsigned attempt = 0; attempt < 3; attempt++) {
++			wuji_fbcon_mark("ufs: start unit\n");
++			error = ufs_command(0xd0, active, sizeof(active), 0, FALSE, &ocs);
++			wuji_ufs_hex("ufs: start ocs", ocs);
++			if (error == 0) {
++				break;
++			}
++		}
++	}
++
++	/* The first request after the bootloader may be a UNIT ATTENTION. */
++	{
++		static const uint8_t tur[6] = { 0x00 };
++
++		for (unsigned attempt = 0; attempt < 3; attempt++) {
++			wuji_fbcon_mark("ufs: tur\n");
++			error = ufs_command(0, tur, sizeof(tur), 0, FALSE, &ocs);
++			wuji_ufs_hex("ufs: tur ocs", ocs);
++			if (error == 0) {
++				break;
++			}
++		}
++	}
++
++	/* Read capacity before trusting any device LBA. */
++	{
++		uint8_t cap_cdb[10] = { 0 };
++		uint32_t last_lba, block_size;
++
++		cap_cdb[0] = 0x25;                 /* READ CAPACITY(10) */
++		error = ufs_command(0, cap_cdb, sizeof(cap_cdb), 8, FALSE, &ocs);
++		if (error) {
++			wuji_fbcon_mark("ufs: capacity read failed\n");
++			return error;
++		}
++		last_lba = ((uint32_t)wuji_ufs.data[0] << 24) |
++		    ((uint32_t)wuji_ufs.data[1] << 16) |
++		    ((uint32_t)wuji_ufs.data[2] << 8) | wuji_ufs.data[3];
++		block_size = ((uint32_t)wuji_ufs.data[4] << 24) |
++		    ((uint32_t)wuji_ufs.data[5] << 16) |
++		    ((uint32_t)wuji_ufs.data[6] << 8) | wuji_ufs.data[7];
++		if (last_lba == 0xffffffffU || block_size != WUJI_UFS_BLOCK) {
++			wuji_fbcon_mark("ufs: unsupported capacity\n");
++			return ENXIO;
++		}
++		wuji_ufs_device_blocks = (uint64_t)last_lba + 1;
++		wuji_ufs_device_blocks_valid = TRUE;
++	}
++
++	/* Sanity check: the LUN 0 GPT header must still be there. */
++	memset(cdb, 0, sizeof(cdb));
++	cdb[0] = 0x28;
++	cdb[7] = 0;
++	cdb[8] = 1;
++	cdb[5] = 1;                            /* LBA 1: the GPT header */
++	wuji_fbcon_mark("ufs: gpt read\n");
++	wuji_fbcon_mark("ufs: gpt cmd\n");
++	error = ufs_command(0, cdb, sizeof(cdb), 4096, FALSE, &ocs);
++	wuji_ufs_hex("ufs: gpt ocs", ocs);
++	if (error) {
++		wuji_fbcon_mark("ufs: GPT read failed\n");
++		return error;
++	}
++	gpt = wuji_ufs.data;
++	if (memcmp(gpt, "EFI PART", 8) != 0 || ufs_gpt_le32(gpt + 8) != 0x00010000U ||
++	    ufs_gpt_le32(gpt + 20) != 0 || ufs_gpt_le64(gpt + 24) != 1 ||
++	    ufs_gpt_le64(gpt + 32) != wuji_ufs_device_blocks - 1) {
++		wuji_fbcon_mark("ufs: no GPT header\n");
++		return ENXIO;
++	}
++	{
++		uint32_t header_size = ufs_gpt_le32(gpt + 12);
++		uint32_t header_crc = ufs_gpt_le32(gpt + 16);
++
++		if (header_size < 92 || header_size > WUJI_UFS_BLOCK) {
++			return ENXIO;
++		}
++		memset(gpt + 16, 0, sizeof(uint32_t));
++		uint32_t computed = ufs_gpt_crc32(gpt, header_size);
++		memcpy(gpt + 16, &header_crc, sizeof(header_crc));
++		if (computed != header_crc) {
++			return EIO;
++		}
++	}
++	wuji_fbcon_mark("ufs: gpt ok\n");
++
++	/* Locate the userdata partition from the table instead of assuming it. */
++	{
++		uint64_t entry_lba = ufs_gpt_le64(gpt + 72);
++		uint64_t first_usable = ufs_gpt_le64(gpt + 40);
++		uint64_t last_usable = ufs_gpt_le64(gpt + 48);
++		uint64_t array_bytes;
++		uint64_t array_blocks;
++		uint32_t expected_crc = ufs_gpt_le32(gpt + 88);
++		uint32_t count = ufs_gpt_le32(gpt + 80);
++		uint32_t size = ufs_gpt_le32(gpt + 84);
++		unsigned found = 0;
++		wuji_ufs_hex("ufs: gpt entries at", entry_lba);
++		array_bytes = (uint64_t)count * size;
++		if (size != 128 || count == 0 || count > 256 ||
++		    first_usable < 2 || first_usable > last_usable ||
++		    last_usable >= wuji_ufs_device_blocks || entry_lba < 2 ||
++		    array_bytes == 0 || array_bytes > DATA_BYTES) {
++			return ENXIO;
++		}
++		array_blocks = (array_bytes + WUJI_UFS_BLOCK - 1) /
++		    WUJI_UFS_BLOCK;
++		if (entry_lba > ~0ULL - array_blocks ||
++		    entry_lba + array_blocks > first_usable ||
++		    entry_lba + array_blocks > wuji_ufs_device_blocks) {
++			return ENXIO;
++		}
++		error = ufs_read_blocks(entry_lba, (uint32_t)array_blocks,
++		    wuji_ufs.bounce);
++		if (error != 0 || ufs_gpt_crc32(wuji_ufs.bounce,
++		    (size_t)array_bytes) != expected_crc) {
++			return error ? error : EIO;
++		}
++		for (unsigned i = 0; i < count; i++) {
++			const uint8_t *e = wuji_ufs.bounce + i * size;
++			char name[37];
++			unsigned c;
++			boolean_t ascii = TRUE;
++
++			for (c = 0; c < 36; c++) {
++				uint16_t ch = (uint16_t)e[56 + 2 * c] |
++				    ((uint16_t)e[57 + 2 * c] << 8);
++
++				if (ch == 0) {
++					break;
++				}
++				if (ch > 0x7f) {
++					ascii = FALSE;
++					break;
++				}
++				name[c] = (char)ch;
++			}
++			name[c] = 0;
++			if (!ascii || strcmp(name, "userdata") != 0) {
++				continue;
++			}
++			if (found || memcmp(e, wuji_userdata_type_guid, 16) != 0) {
++				return ENXIO;
++			}
++			uint64_t first = ufs_gpt_le64(e + 32);
++			uint64_t last = ufs_gpt_le64(e + 40);
++
++			if (first < first_usable || last < first || last > last_usable ||
++			    last >= wuji_ufs_device_blocks ||
++			    first != WUJI_USERDATA_EXPECTED_FIRST ||
++			    last != WUJI_USERDATA_EXPECTED_LAST) {
++				return ENXIO;
++			}
++			wuji_userdata_first = first;
++			wuji_userdata_blocks = last - first + 1;
++			found = TRUE;
++		}
++		if (!found) {
++			return ENXIO;
++		}
++		wuji_ufs_hex("ufs: userdata at", wuji_userdata_first);
++		/* The entry array overwrote the bounce buffer; re-read the header. */
++		error = ufs_command(0, cdb, sizeof(cdb), 4096, FALSE, &ocs);
++		if (error) {
++			wuji_fbcon_mark("ufs: gpt reread failed\n");
++			return error;
++		}
++	}
++	wuji_userdata_first_valid = TRUE;
++
++	/* Sanity check: the pinned image starts with the SHNGROOT manifest. */
++	error = ufs_read_file_blocks(0, 1, wuji_ufs.bounce);
++	if (error) {
++		wuji_fbcon_mark("ufs: manifest read failed\n");
++		return error;
++	}
++	{
++		uint64_t head = 0;
++
++		for (unsigned i = 0; i < 8; i++) {
++			head |= (uint64_t)wuji_ufs.bounce[i] << (8 * i);
++		}
++		wuji_ufs_hex("ufs: manifest head", head);
++	}
++	if (memcmp(wuji_ufs.bounce, "SHNGROOT", 8) != 0) {
++		wuji_fbcon_mark("ufs: no SHNGROOT manifest\n");
++		return ENXIO;
++	}
++	wuji_fbcon_mark("ufs: manifest ok\n");
++
++
++	/* Parse SHNGROOT v1/v2 manifest entries directly (OS and SystemOS windows). */
++	{
++		uint32_t m_ver = ufs_gpt_le32(wuji_ufs.bounce + 8);
++		uint32_t m_cnt = ufs_gpt_le32(wuji_ufs.bounce + 12);
++		boolean_t found_os = FALSE;
++
++		if ((m_ver != 1 && m_ver != 2) || m_cnt == 0 || m_cnt > 8) {
++			wuji_fbcon_mark("ufs: bad SHNGROOT header\n");
++			return ENXIO;
++		}
++		for (uint32_t i = 0; i < m_cnt; i++) {
++			const uint8_t *ent = wuji_ufs.bounce + 24 + i * 128;
++			uint64_t w_off = ufs_gpt_le64(ent + 32);
++			uint64_t w_sz  = ufs_gpt_le64(ent + 40);
++			if (strncmp((const char *)ent, "OS", 32) == 0 && w_sz >= WUJI_UFS_BLOCK) {
++				wuji_ufs.win[0].base_byte = w_off;
++				wuji_ufs.win[0].blocks = w_sz / WUJI_UFS_BLOCK;
++				wuji_ufs.win[0].valid = 1;
++				wuji_ufs.base_byte = w_off;
++				wuji_ufs.base_block = w_off / WUJI_UFS_BLOCK;
++				wuji_ufs.blocks = w_sz / WUJI_UFS_BLOCK;
++				found_os = TRUE;
++			} else if (strncmp((const char *)ent, "SystemOS", 32) == 0 && w_sz >= WUJI_UFS_BLOCK) {
++				wuji_ufs.win[1].base_byte = w_off;
++				wuji_ufs.win[1].blocks = w_sz / WUJI_UFS_BLOCK;
++				wuji_ufs.win[1].valid = 1;
++			}
++		}
++		if (!found_os) {
++			wuji_fbcon_mark("ufs: SHNGROOT missing OS window\n");
++			return ENXIO;
++		}
++		/* Verify NXSB APFS container magic at +0x20 of OS window. */
++		error = ufs_read_file_blocks(wuji_ufs.win[0].base_byte / WUJI_UFS_BLOCK, 1, wuji_ufs.bounce);
++		if (error || memcmp(wuji_ufs.bounce + 0x20, "NXSB", 4) != 0) {
++			wuji_fbcon_mark("ufs: OS window missing NXSB\n");
++			return ENXIO;
++		}
++		wuji_fbcon_mark("ufs: OS APFS NXSB verified\n");
++	}
++
++	wuji_ufs.bmajor = bdevsw_add(-1, &wuji_ufs_bdevsw);
++	if (wuji_ufs.bmajor < 0) {
++		return ENXIO;
++	}
++	wuji_ufs.cmajor = cdevsw_add_with_bdev(-1, &wuji_ufs_cdevsw, wuji_ufs.bmajor);
++	if (wuji_ufs.cmajor < 0) {
++		return ENXIO;
++	}
++
++	wuji_ufs.bdev = makedev(wuji_ufs.bmajor, 0);
++	devfs_make_node(wuji_ufs.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "wujiufs0");
++	devfs_make_node(makedev(wuji_ufs.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rwujiufs0");
++	if (wuji_ufs.win[1].valid) {
++		devfs_make_node(makedev(wuji_ufs.bmajor, 1), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "wujiufs1");
++		devfs_make_node(makedev(wuji_ufs.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rwujiufs1");
++	}
++
++	wuji_ufs.ready = TRUE;
++	kprintf("WUJI-UFS: %llu MiB pinned SHNGROOT OS, wujiufs0 major %d, read-only\n",
++	    (unsigned long long)((wuji_ufs.blocks * WUJI_UFS_BLOCK) >> 20), wuji_ufs.bmajor);
++	return 0;
++}
++
++int wuji_ufs_rootdev(dev_t *dev);
++
++int
++wuji_ufs_rootdev(dev_t *dev)
++{
++	int error = 0;
++
++	lck_mtx_lock(&wuji_ufs_lock);
++	if (!wuji_ufs.probed) {
++		wuji_ufs.probed = TRUE;
++		error = wuji_ufs_probe();
++	} else if (!wuji_ufs.ready) {
++		error = ENXIO;
++	}
++	if (error == 0) {
++		*dev = wuji_ufs.bdev;
++	}
++	lck_mtx_unlock(&wuji_ufs_lock);
++	return error;
++}
+diff --git a/bsd/dev/wuji_ufs_extents.h b/bsd/dev/wuji_ufs_extents.h
+new file mode 100644
+index 0000000..bef3a4e
+--- /dev/null
++++ b/bsd/dev/wuji_ufs_extents.h
+@@ -0,0 +1,137 @@
++/* Generated from live TB324ZC /data/unixnu/ipados27-root.img (pinned f2fs extents). */
++#ifndef WUJI_UFS_EXTENTS_H
++#define WUJI_UFS_EXTENTS_H
++
++#define WUJI_UFS_FILE_BLOCKS (15632171008ULL / 4096ULL)
++#define WUJI_UFS_EXTENT_COUNT 126U
++
++static const struct wuji_ufs_extent wuji_ufs_extents[WUJI_UFS_EXTENT_COUNT] = {
++	{ 0ULL, 686592ULL, 56832ULL },
++	{ 56832ULL, 743936ULL, 2048ULL },
++	{ 58880ULL, 746496ULL, 25600ULL },
++	{ 84480ULL, 772608ULL, 3072ULL },
++	{ 87552ULL, 776192ULL, 45056ULL },
++	{ 132608ULL, 821760ULL, 25088ULL },
++	{ 157696ULL, 847360ULL, 512ULL },
++	{ 158208ULL, 848384ULL, 512ULL },
++	{ 158720ULL, 849408ULL, 16384ULL },
++	{ 175104ULL, 866304ULL, 18944ULL },
++	{ 194048ULL, 885760ULL, 43520ULL },
++	{ 237568ULL, 929792ULL, 28160ULL },
++	{ 265728ULL, 958464ULL, 6144ULL },
++	{ 271872ULL, 965120ULL, 9728ULL },
++	{ 281600ULL, 975360ULL, 43520ULL },
++	{ 325120ULL, 1019392ULL, 17920ULL },
++	{ 343040ULL, 1037824ULL, 19968ULL },
++	{ 363008ULL, 1058304ULL, 512ULL },
++	{ 363520ULL, 1059328ULL, 21504ULL },
++	{ 385024ULL, 1081344ULL, 4608ULL },
++	{ 389632ULL, 1086464ULL, 27136ULL },
++	{ 416768ULL, 1114112ULL, 37888ULL },
++	{ 454656ULL, 1152512ULL, 5120ULL },
++	{ 459776ULL, 1158656ULL, 26624ULL },
++	{ 486400ULL, 1185792ULL, 3072ULL },
++	{ 489472ULL, 1189376ULL, 10752ULL },
++	{ 500224ULL, 1200640ULL, 14848ULL },
++	{ 515072ULL, 1216000ULL, 54272ULL },
++	{ 569344ULL, 1270784ULL, 3584ULL },
++	{ 572928ULL, 1274880ULL, 13312ULL },
++	{ 586240ULL, 1289216ULL, 1536ULL },
++	{ 587776ULL, 1291264ULL, 4608ULL },
++	{ 592384ULL, 1296384ULL, 17408ULL },
++	{ 609792ULL, 1314304ULL, 5120ULL },
++	{ 614912ULL, 1319936ULL, 2560ULL },
++	{ 617472ULL, 1323008ULL, 52224ULL },
++	{ 669696ULL, 1375744ULL, 17920ULL },
++	{ 687616ULL, 1394176ULL, 22528ULL },
++	{ 710144ULL, 1417216ULL, 7680ULL },
++	{ 717824ULL, 1425408ULL, 107008ULL },
++	{ 824832ULL, 1532928ULL, 24576ULL },
++	{ 849408ULL, 1558016ULL, 5632ULL },
++	{ 855040ULL, 1564160ULL, 12288ULL },
++	{ 867328ULL, 1576960ULL, 45568ULL },
++	{ 912896ULL, 1623040ULL, 24064ULL },
++	{ 936960ULL, 1647616ULL, 18432ULL },
++	{ 955392ULL, 1666560ULL, 24576ULL },
++	{ 979968ULL, 1691648ULL, 18944ULL },
++	{ 998912ULL, 1711104ULL, 512ULL },
++	{ 999424ULL, 1712128ULL, 14336ULL },
++	{ 1013760ULL, 1726976ULL, 1536ULL },
++	{ 1015296ULL, 1729024ULL, 10240ULL },
++	{ 1025536ULL, 1739776ULL, 27648ULL },
++	{ 1053184ULL, 1767936ULL, 10240ULL },
++	{ 1063424ULL, 1778688ULL, 34816ULL },
++	{ 1098240ULL, 1814016ULL, 5120ULL },
++	{ 1103360ULL, 1819648ULL, 3584ULL },
++	{ 1106944ULL, 1823744ULL, 92672ULL },
++	{ 1199616ULL, 1925120ULL, 12800ULL },
++	{ 1212416ULL, 1938432ULL, 37376ULL },
++	{ 1249792ULL, 1980928ULL, 17920ULL },
++	{ 1267712ULL, 1999360ULL, 7680ULL },
++	{ 1275392ULL, 2007552ULL, 42496ULL },
++	{ 1317888ULL, 2050560ULL, 29184ULL },
++	{ 1347072ULL, 2080768ULL, 3072ULL },
++	{ 1350144ULL, 2084352ULL, 11264ULL },
++	{ 1361408ULL, 2096640ULL, 23040ULL },
++	{ 1384448ULL, 2120192ULL, 9728ULL },
++	{ 1394176ULL, 2131456ULL, 7680ULL },
++	{ 1401856ULL, 2139648ULL, 2560ULL },
++	{ 1404416ULL, 2143232ULL, 17920ULL },
++	{ 1422336ULL, 2161664ULL, 15360ULL },
++	{ 1437696ULL, 2178048ULL, 7168ULL },
++	{ 1444864ULL, 2186240ULL, 11776ULL },
++	{ 1456640ULL, 2199040ULL, 512ULL },
++	{ 1457152ULL, 2200576ULL, 4096ULL },
++	{ 1461248ULL, 2205184ULL, 1536ULL },
++	{ 1462784ULL, 2207232ULL, 1024ULL },
++	{ 1463808ULL, 2208768ULL, 4096ULL },
++	{ 1467904ULL, 2213888ULL, 1536ULL },
++	{ 1469440ULL, 2215936ULL, 8704ULL },
++	{ 1478144ULL, 2226176ULL, 1536ULL },
++	{ 1479680ULL, 2228736ULL, 512ULL },
++	{ 1480192ULL, 2229760ULL, 13312ULL },
++	{ 1493504ULL, 2244096ULL, 1024ULL },
++	{ 1494528ULL, 2246144ULL, 512ULL },
++	{ 1495040ULL, 2247680ULL, 512ULL },
++	{ 1495552ULL, 2248704ULL, 1536ULL },
++	{ 1497088ULL, 2250752ULL, 512ULL },
++	{ 1497600ULL, 2251776ULL, 512ULL },
++	{ 1498112ULL, 2260480ULL, 512ULL },
++	{ 1498624ULL, 2263040ULL, 1024ULL },
++	{ 1499648ULL, 2266112ULL, 26624ULL },
++	{ 1526272ULL, 2294272ULL, 1536ULL },
++	{ 1527808ULL, 2297856ULL, 7168ULL },
++	{ 1534976ULL, 2305536ULL, 4608ULL },
++	{ 1539584ULL, 2315264ULL, 1024ULL },
++	{ 1540608ULL, 2317312ULL, 1024ULL },
++	{ 1541632ULL, 2319360ULL, 1024ULL },
++	{ 1542656ULL, 2321408ULL, 1024ULL },
++	{ 1543680ULL, 2324992ULL, 512ULL },
++	{ 1544192ULL, 2326528ULL, 1024ULL },
++	{ 1545216ULL, 2337280ULL, 512ULL },
++	{ 1545728ULL, 2338304ULL, 512ULL },
++	{ 1546240ULL, 2341376ULL, 1536ULL },
++	{ 1547776ULL, 2343424ULL, 512ULL },
++	{ 1548288ULL, 2344960ULL, 1024ULL },
++	{ 1549312ULL, 2347520ULL, 512ULL },
++	{ 1549824ULL, 2348544ULL, 512ULL },
++	{ 1550336ULL, 2350592ULL, 2048ULL },
++	{ 1552384ULL, 2353152ULL, 1024ULL },
++	{ 1553408ULL, 2354688ULL, 512ULL },
++	{ 1553920ULL, 2361856ULL, 1024ULL },
++	{ 1554944ULL, 2363904ULL, 512ULL },
++	{ 1555456ULL, 2364928ULL, 2560ULL },
++	{ 1558016ULL, 2378240ULL, 512ULL },
++	{ 1558528ULL, 2379264ULL, 20480ULL },
++	{ 1579008ULL, 2401792ULL, 512ULL },
++	{ 1579520ULL, 2424832ULL, 512ULL },
++	{ 1580032ULL, 2425856ULL, 512ULL },
++	{ 1580544ULL, 2438656ULL, 512ULL },
++	{ 1581056ULL, 2443264ULL, 1853952ULL },
++	{ 3435008ULL, 4297728ULL, 14848ULL },
++	{ 3449856ULL, 4313088ULL, 24064ULL },
++	{ 3473920ULL, 2427904ULL, 1024ULL },
++	{ 3474944ULL, 4341248ULL, 341504ULL },
++};
++
++#endif /* WUJI_UFS_EXTENTS_H */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 2b49e3c..b7066fc 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -859,6 +859,21 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	}
+ 
+ //
++	//
++	//	WUJI: root on pinned SHNGROOT APFS image read through SM8850 UFS (bsd/dev/wuji_ufs.c)
++	//
++	if (strcmp(rdBootVar, "wujiufs0") == 0) {
++		extern int wuji_ufs_rootdev(dev_t *dev);
++		int ufs_error = wuji_ufs_rootdev(root);
++		if (ufs_error) {
++			panic("IOFindBSDRoot: wuji UFS root unavailable: %d", ufs_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		*oflags = 0;
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		goto iofrootx;
++	}
++
+ //	Now check if we are trying to root on a memory device
+ //
+ 

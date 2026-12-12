@@ -64,6 +64,13 @@ dtb_node = [
   ]}
 ]
 
+[userdata]
+# TB324ZC GPT LUN0 (from gpt_main0.bin): userdata starts at LBA 5661992 (4096 B/LBA);
+# Verified live rooted /dev/block/sda14: start=45295936 (LBA 5661992), size=945673880 (118209235 4K LBAs).
+first_lba = 5661992
+last_lba = 123871226
+lba_bytes = 4096
+
 [payload]
 volume = "WUJIESP"
 size_mib = 128
@@ -71,7 +78,7 @@ loader = "firmware"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
 timeout = 3
 panic_screen = true
-kernel_args = ["-v", "serial=3", "debug=0x14e", "-enable_kprintf_spam", "boot-progress=1", "diag=1", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "-enable_kprintf_spam", "boot-progress=1", "diag=1", "rd=wujiufs0", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic"]
 
 [package]
 unixnu = "../UniXNU"
