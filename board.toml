@@ -71,7 +71,7 @@ loader = "firmware"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
 timeout = 3
 panic_screen = true
-kernel_args = ["-v", "serial=3", "debug=0x14e", "cpus=1", "boot-progress=1", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "-enable_kprintf_spam", "cpus=1", "boot-progress=1", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic"]
 
 [package]
 unixnu = "../UniXNU"
