@@ -71,7 +71,7 @@ loader = "firmware"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
 timeout = 3
 panic_screen = true
-kernel_args = ["-v", "serial=3", "debug=0x14e", "-enable_kprintf_spam", "cpus=1", "boot-progress=1", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "-enable_kprintf_spam", "boot-progress=1", "diag=1", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic"]
 
 [package]
 unixnu = "../UniXNU"
@@ -83,6 +83,7 @@ unixnu = "../UniXNU"
 [payload.adt]
 # iPad17,3 (J820AP) for iPadOS 27.0.1
 chip_id = "33090"
+owned_memory_size = "0x130000000"
 unique_chip_id = "required"
 
 [adt.product.string]

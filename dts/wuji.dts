@@ -6,11 +6,11 @@
     compatible = "lenovo,wuji", "qcom,canoe", "qcom,sm8850";
 
     // Verified live TB324ZC (2026-12-11): 16 GB RAM SKU (MemTotal 15,584,684 kB),
-    // PAC active at EL1/EL0 (paca + pacg). Match HLOS_XNU window (0xE0000000..0xF3800000, 312 MiB)
-    // where DarwinBoot places XNU so gDramBase <= gPhysBase and pmap_first_pnum stays valid.
+    // PAC active at EL1/EL0 (paca + pacg). Expose 5 GiB HLOS_High_RAM bank (0x8C0000000..0xA00000000)
+    // so DarwinBoot allocates the 4.75 GiB owned_memory_size window with zero low-bank pressure.
     memory@0 {
         device_type = "memory";
-        reg = <0x0 0xe0000000 0x0 0x13800000>;
+        reg = <0x8 0xc0000000 0x1 0x40000000>;
     };
 
     // Verified from TB324ZC xbl_config_a.img (/soc/memorymap/memory@FC800000 Display_Reserved)
