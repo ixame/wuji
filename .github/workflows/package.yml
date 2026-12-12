@@ -112,3 +112,13 @@ jobs:
             UniXNU/out/wuji/*/*/payload/payload.img
             UniXNU/out/wuji/*/*/kernel/kernel.macho
             UniXNU/out/wuji/*/*/package.manifest.json
+
+      - name: Dump kernel build logs on failure
+        if: failure()
+        run: |
+          for f in UniXNU/out/wuji/*/wuji_*/logs/kernel-*.log UniXNU/out/wuji/*/wuji_*/logs/archive-*.log; do
+            if [ -f "$f" ]; then
+              echo "=== TAIL $f ==="
+              grep -n -E "error:|fatal error:" "$f" | tail -n 30 || tail -n 30 "$f"
+            fi
+          done

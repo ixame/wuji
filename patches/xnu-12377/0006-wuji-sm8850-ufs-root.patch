@@ -12,10 +12,10 @@ index 60d8aa6..9574f5c 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
 new file mode 100644
-index 0000000..aefdb2c
+index 0000000..6885071
 --- /dev/null
 +++ b/bsd/dev/wuji_ufs.c
-@@ -0,0 +1,1491 @@
+@@ -0,0 +1,1494 @@
 +/*
 + * WUJI SM8850 UFS ROOT (read-only block device on pinned SHNGROOT APFS image)
 + *
@@ -39,7 +39,8 @@ index 0000000..aefdb2c
 +#include <machine/atomic.h>
 +#include <kern/locks.h>
 +#include <vm/pmap.h>
-+#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
++#include <vm/vm_map_xnu.h>
 +#include <libkern/libkern.h>
 +#include <pexpert/pexpert.h>
 +#include <kern/clock.h>
@@ -696,8 +697,10 @@ index 0000000..aefdb2c
 +		}
 +		return 0;
 +
++#ifdef DKIOCGETMEMDEVINFO
 +	case DKIOCGETMEMDEVINFO:
 +		return EINVAL;
++#endif
 +
 +	case DKIOCGETMAXBLOCKCOUNTREAD:
 +		*(uint64_t *)data = DATA_BYTES / DEV_BSIZE;
@@ -715,7 +718,7 @@ index 0000000..aefdb2c
 +		return 0;
 +
 +	case DKIOCGETFIRMWAREPATH:
-+		strlcpy((char *)data, "wuji-ufs", MAXPATHLEN);
++		strlcpy(((dk_firmware_path_t *)data)->path, "wuji-ufs", sizeof(((dk_firmware_path_t *)data)->path));
 +		return 0;
 +
 +	case DKIOCISWRITABLE:
@@ -1123,7 +1126,7 @@ index 0000000..aefdb2c
 +	}
 +	if (ctrl_va == 0) {
 +		if (kmem_alloc_contig(kernel_map, &ctrl_va, CTRL_BYTES, 0x3fff, 0, 0,
-+		    KMA_NONE, VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
++		    KMA_DATA, VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
 +			wuji_fbcon_mark("ufs: no contiguous descriptor bank\n");
 +			return ENOMEM;
 +		}
