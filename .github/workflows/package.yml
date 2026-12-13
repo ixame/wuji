@@ -128,6 +128,16 @@ jobs:
         run: |
           TRUST_ARGS=()
           if [ "${{ inputs.os }}" = "27" ]; then
+            TC_STATIC="../UniXNU/out/ipsw/24A446/043-68950-668.dmg.aea.trustcache"
+            TC_SYS="../UniXNU/out/ipsw/24A446/043-69086-713.dmg.aea.trustcache"
+            if [ ! -f "$TC_STATIC" ] || [ ! -f "$TC_SYS" ]; then
+              python3 ../UniXNU/unixnu fetch -D . --os ipados-27.0.1-24A446
+            fi
+            python3 ../UniXNU/scripts/bundle-ipsw-trust.py /tmp/wuji-24A446-trustcache.bundle "$TC_STATIC" "$TC_SYS"
+            TRUST_ARGS=(--trust-cache /tmp/wuji-24A446-trustcache.bundle)
+          fi
+          scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-wuji "${TRUST_ARGS[@]}"
+          if [ "${{ inputs.os }}" = "27" ]; then
             OUT_DIR="../UniXNU/out/wuji/ipados-27.0.1-24A446/wuji_ipados27"
             python3 scripts/fix-wuji-prelink.py "$OUT_DIR/kernel/kernel.macho"
             python3 ../UniXNU/unixnu payload -D . --os ipados-27.0.1-24A446 --kernel "$OUT_DIR/kernel/kernel.macho" "${TRUST_ARGS[@]}"
