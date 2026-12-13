@@ -1,18 +1,23 @@
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
-index e890c57..fcc2520 100644
+index e890c57..26774e2 100644
 --- a/bsd/dev/wuji_ufs.c
 +++ b/bsd/dev/wuji_ufs.c
-@@ -18,6 +18,9 @@
+@@ -18,6 +18,14 @@
  #include <sys/uio_internal.h>
  #include <sys/mount_internal.h>
  #include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/vnode_if.h>
++#include <sys/dirent.h>
++#include <sys/fcntl.h>
++#include <sys/namei.h>
 +#include <sys/sysproto.h>
 +#include <kern/task.h>
 +#include <vm/vm_map.h>
  #include <miscfs/devfs/devfs.h>
  #include <machine/machine_routines.h>
  #include <machine/atomic.h>
-@@ -1500,6 +1503,7 @@ int wuji_ufs_mount_cryptex(void);
+@@ -1500,6 +1508,7 @@ int wuji_ufs_mount_cryptex(void);
  int
  wuji_ufs_mount_cryptex(void)
  {
@@ -20,7 +25,7 @@ index e890c57..fcc2520 100644
  	vfs_context_t ctx = vfs_context_kernel();
  	vnode_t vp = NULLVP;
  	char devpath[] = "/dev/wujiufs1";
-@@ -1549,3 +1553,170 @@ wuji_ufs_mount_cryptex(void)
+@@ -1549,3 +1558,417 @@ wuji_ufs_mount_cryptex(void)
  	    mnt_rc, alias_rc, cache_rc);
  	return mnt_rc;
  }
@@ -35,6 +40,197 @@ index e890c57..fcc2520 100644
 +
 +extern int wuji_load_tmpfs_kext(void);
 +int wuji_var_tmpfs_init(proc_t p);
++
++
++struct wuji_mirror_stats {
++	int dirs;
++	int files;
++	int links;
++	uint64_t bytes;
++};
++
++static int
++wuji_write_file_bytes(const char *path, const char *data, size_t len, uid_t uid, gid_t gid, mode_t mode, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, FWRITE | O_CREAT | O_TRUNC | O_NOFOLLOW, mode & ALLPERMS, 0, &vp, ctx);
++	if (err != 0 || vp == NULLVP) {
++		return err ? err : EIO;
++	}
++	int resid = (int)len;
++	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, 0,
++	    UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (err == 0) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_uid, uid);
++		VATTR_SET(&va, va_gid, gid);
++		VATTR_SET(&va, va_mode, mode & ALLPERMS);
++		(void)vnode_setattr(vp, &va, ctx);
++	}
++	(void)vnode_close(vp, FWRITE, ctx);
++	return err;
++}
++
++static void
++wuji_set_vnode_attrs(const char *path, uid_t uid, gid_t gid, mode_t mode, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) == 0 && vp != NULLVP) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_uid, uid);
++		VATTR_SET(&va, va_gid, gid);
++		VATTR_SET(&va, va_mode, mode & ALLPERMS);
++		(void)vnode_setattr(vp, &va, ctx);
++		vnode_put(vp);
++	}
++}
++
++static void
++wuji_mirror_dir(proc_t p, user_addr_t scratch, vnode_t src_dir, const char *dst_prefix,
++    int depth, vfs_context_t ctx, struct wuji_mirror_stats *st)
++{
++	if (depth > 10 || src_dir == NULLVP) {
++		return;
++	}
++	uint8_t *dbuf = kalloc_data(4096, Z_WAITOK);
++	char *child_path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	if (dbuf == NULL || child_path == NULL) {
++		if (dbuf) kfree_data(dbuf, 4096);
++		if (child_path) kfree_data(child_path, MAXPATHLEN);
++		return;
++	}
++
++	off_t rd_off = 0;
++	for (int iter = 0; iter < 256; iter++) {
++		int eof = 0, num = 0;
++		uio_t uio = uio_create(1, rd_off, UIO_SYSSPACE, UIO_READ);
++		if (uio == NULL) break;
++		uio_addiov(uio, CAST_USER_ADDR_T(dbuf), 4096);
++		bzero(dbuf, 4096);
++		int derr = VNOP_READDIR(src_dir, uio, 0, &eof, &num, ctx);
++		size_t avail = 4096 - (size_t)uio_resid(uio);
++		rd_off = uio_offset(uio);
++		uio_free(uio);
++		if (derr != 0 || avail == 0) break;
++
++		size_t pos = 0;
++		while (pos + 8 <= avail) {
++			struct dirent *de = (struct dirent *)(void *)(dbuf + pos);
++			if (de->d_reclen < 8 || pos + de->d_reclen > avail) break;
++			if (de->d_namlen > 0 && de->d_namlen < 256 &&
++			    !(de->d_namlen == 1 && de->d_name[0] == '.') &&
++			    !(de->d_namlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
++				char nm[256];
++				bcopy(de->d_name, nm, de->d_namlen);
++				nm[de->d_namlen] = '\0';
++
++				struct componentname cn;
++				bzero(&cn, sizeof(cn));
++				cn.cn_nameiop = LOOKUP;
++				cn.cn_pnbuf = nm;
++				cn.cn_pnlen = (int)de->d_namlen + 1;
++				cn.cn_nameptr = nm;
++				cn.cn_namelen = (int)de->d_namlen;
++				cn.cn_context = ctx;
++
++				vnode_t cvp = NULLVP;
++				if (VNOP_LOOKUP(src_dir, &cvp, &cn, ctx) == 0 && cvp != NULLVP) {
++					struct vnode_attr attr;
++					VATTR_INIT(&attr);
++					VATTR_WANTED(&attr, va_data_size);
++					VATTR_WANTED(&attr, va_uid);
++					VATTR_WANTED(&attr, va_gid);
++					VATTR_WANTED(&attr, va_mode);
++					if (vnode_getattr(cvp, &attr, ctx) == 0) {
++						snprintf(child_path, MAXPATHLEN, "%s/%s", dst_prefix, nm);
++						enum vtype vt = vnode_vtype(cvp);
++						if (vt == VDIR) {
++							struct mkdir_args ma = { .path = scratch + 0x200, .mode = (int)(attr.va_mode & ALLPERMS) };
++							int32_t rv = 0;
++							if (copyout(child_path, ma.path, strlen(child_path) + 1) == 0) {
++								int mrc = mkdir(p, &ma, &rv);
++								if (mrc == 0 || mrc == EEXIST) {
++									wuji_set_vnode_attrs(child_path, attr.va_uid, attr.va_gid, attr.va_mode, ctx);
++									st->dirs++;
++									wuji_mirror_dir(p, scratch, cvp, child_path, depth + 1, ctx, st);
++								}
++							}
++						} else if (vt == VREG && attr.va_data_size <= (8ULL * 1024ULL * 1024ULL)) {
++							if (VNOP_OPEN(cvp, FREAD, ctx) == 0) {
++								vnode_t tvp = NULLVP;
++								if (vnode_open(child_path, FWRITE | O_CREAT | O_TRUNC | O_NOFOLLOW,
++								    attr.va_mode & ALLPERMS, 0, &tvp, ctx) == 0 && tvp != NULLVP) {
++									uint8_t *cbuf = kalloc_data(16384, Z_WAITOK);
++									if (cbuf != NULL) {
++										uint64_t off = 0;
++										int cerr = 0;
++										while (off < attr.va_data_size && cerr == 0) {
++											int amt = (int)((attr.va_data_size - off) < 16384 ? (attr.va_data_size - off) : 16384);
++											int resid = amt;
++											cerr = vn_rdwr(UIO_READ, cvp, (caddr_t)cbuf, amt, (off_t)off,
++											    UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++											if (cerr == 0) {
++												resid = amt;
++												cerr = vn_rdwr(UIO_WRITE, tvp, (caddr_t)cbuf, amt, (off_t)off,
++												    UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++											}
++											off += (uint64_t)amt;
++										}
++										kfree_data(cbuf, 16384);
++										if (cerr == 0) {
++											struct vnode_attr sva;
++											VATTR_INIT(&sva);
++											VATTR_SET(&sva, va_uid, attr.va_uid);
++											VATTR_SET(&sva, va_gid, attr.va_gid);
++											VATTR_SET(&sva, va_mode, attr.va_mode & ALLPERMS);
++											(void)vnode_setattr(tvp, &sva, ctx);
++											st->files++;
++											st->bytes += attr.va_data_size;
++										}
++									}
++									(void)vnode_close(tvp, FWRITE, ctx);
++								}
++								(void)VNOP_CLOSE(cvp, FREAD, ctx);
++							}
++						} else if (vt == VLNK) {
++							char *lt = kalloc_data(MAXPATHLEN, Z_WAITOK);
++							if (lt != NULL) {
++								bzero(lt, MAXPATHLEN);
++								uio_t luio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++								if (luio != NULL) {
++									uio_addiov(luio, CAST_USER_ADDR_T(lt), MAXPATHLEN - 1);
++									if (VNOP_READLINK(cvp, luio, ctx) == 0) {
++										size_t llen = (MAXPATHLEN - 1) - (size_t)uio_resid(luio);
++										lt[llen] = '\0';
++										if (llen > 0 && llen < 512 && strlen(child_path) < 512) {
++											struct symlink_args sa = { .path = scratch + 0x200, .link = scratch + 0x600 };
++											int32_t rv = 0;
++											if (copyout(lt, sa.path, llen + 1) == 0 &&
++											    copyout(child_path, sa.link, strlen(child_path) + 1) == 0) {
++												if (symlink(p, &sa, &rv) == 0) {
++													st->links++;
++												}
++											}
++										}
++									}
++									uio_free(luio);
++								}
++								kfree_data(lt, MAXPATHLEN);
++							}
++						}
++					}
++					vnode_put(cvp);
++				}
++			}
++			pos += de->d_reclen;
++		}
++		if (eof) break;
++	}
++	kfree_data(child_path, MAXPATHLEN);
++	kfree_data(dbuf, 4096);
++}
 +
 +int
 +wuji_var_tmpfs_init(proc_t p)
@@ -74,11 +270,18 @@ index e890c57..fcc2520 100644
 +		    CAST_DOWN(void *, (user_addr_t)scratch), sizeof(args),
 +		    MNT_NOSUID | MNT_NODEV, 0, ctx);
 +	}
-+	if (lower != NULLVP) {
-+		vnode_put(lower);
-+	}
 +	if (parent != NULLVP) {
 +		vnode_put(parent);
++	}
++
++	if (err == 0 && lower != NULLVP) {
++		struct wuji_mirror_stats mst = {0, 0, 0, 0};
++		wuji_mirror_dir(p, (user_addr_t)scratch, lower, "/private/var", 0, ctx, &mst);
++		printf("wuji_var: mirrored sealed /private/var dirs=%d files=%d links=%d bytes=%llu\n",
++		    mst.dirs, mst.files, mst.links, (unsigned long long)mst.bytes);
++	}
++	if (lower != NULLVP) {
++		vnode_put(lower);
 +	}
 +
 +	if (err == 0) {
@@ -123,6 +326,55 @@ index e890c57..fcc2520 100644
 +		}
 +	}
 +
++
++
++		/* Ensure mobile prefs dir (uid 501) and write skip-setup + no-auto-dim plists for 24A446 */
++		{
++			static const char * const mob_dirs[] = {
++				"/private/var/mobile",
++				"/private/var/mobile/tmp",
++				"/private/var/mobile/Library",
++				"/private/var/mobile/Library/Preferences",
++				"/private/var/mobile/Containers",
++				NULL,
++			};
++			for (int i = 0; mob_dirs[i] != NULL; i++) {
++				struct mkdir_args ma = { .path = (user_addr_t)(scratch + 0x200), .mode = 0755 };
++				int32_t rv = 0;
++				if (copyout(mob_dirs[i], ma.path, strlen(mob_dirs[i]) + 1) == 0) {
++					(void)mkdir(p, &ma, &rv);
++					wuji_set_vnode_attrs(mob_dirs[i], 501, 501, 0755, ctx);
++				}
++			}
++			static const char buddy_plist[] =
++			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++			    "<plist version=\"1.0\"><dict>"
++			    "<key>SetupDone</key><true/>"
++			    "<key>SetupFinishedAllSteps</key><true/>"
++			    "<key>SetupVersion</key><integer>11</integer>"
++			    "<key>daemonizeNeedsToRun</key><false/>"
++			    "</dict></plist>\n";
++			static const char sb_plist[] =
++			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++			    "<plist version=\"1.0\"><dict>"
++			    "<key>BKNoWatchdogs</key><true/>"
++			    "<key>SBDisableAutoDim</key><true/>"
++			    "<key>SBDontDimOrLockOnAC</key><true/>"
++			    "<key>SBDisableIdleSleep</key><true/>"
++			    "<key>MCForceShowCloudConfigurationUI</key><false/>"
++			    "</dict></plist>\n";
++			static const char mig_plist[] =
++			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++			    "<plist version=\"1.0\"><dict>"
++			    "<key>LastSystemVersion</key><string>24A446</string>"
++			    "</dict></plist>\n";
++			(void)wuji_write_file_bytes("/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",
++			    buddy_plist, sizeof(buddy_plist) - 1, 501, 501, 0644, ctx);
++			(void)wuji_write_file_bytes("/private/var/mobile/Library/Preferences/com.apple.springboard.plist",
++			    sb_plist, sizeof(sb_plist) - 1, 501, 501, 0644, ctx);
++			(void)wuji_write_file_bytes("/private/var/mobile/Library/Preferences/com.apple.migration.plist",
++			    mig_plist, sizeof(mig_plist) - 1, 501, 501, 0644, ctx);
++		}
 +
 +	/* Mount 4 MiB tmpfs on /private/preboot -> mkdir Cryptexes/OS -> mount /dev/wujiufs1 there,
 +	 * so the sealed root's native symlink /System/Cryptexes/OS -> /private/preboot/Cryptexes/OS
