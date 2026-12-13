@@ -141,7 +141,7 @@ jobs:
             OUT_DIR="../UniXNU/out/wuji/ipados-27.0.1-24A446/wuji_ipados27"
             python3 scripts/fix-wuji-prelink.py "$OUT_DIR/kernel/kernel.macho"
             python3 ../UniXNU/unixnu payload -D . --os ipados-27.0.1-24A446 --uefi ../uefi-wuji --kernel "$OUT_DIR/kernel/kernel.macho" "${TRUST_ARGS[@]}"
-            python3 scripts/fix-wuji-prelink.py --splice "$OUT_DIR/boot/boot.img" "$OUT_DIR/boot/payload.img"
+            python3 scripts/fix-wuji-prelink.py --splice "$OUT_DIR/boot/boot.img" "$OUT_DIR/payload/payload.img"
           fi
       - name: Upload images
         uses: actions/upload-artifact@v4
