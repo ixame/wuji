@@ -21,7 +21,6 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
-  "build-arm-driver.py NativeLegacyDisplay",
   "build-fileset-release-reference.py --tree . --lto",
 ]
 
