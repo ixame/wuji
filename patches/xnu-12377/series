@@ -5,3 +5,4 @@ arm64-sleep-hook.patch
 0004-wuji-kernel-stack-shift.patch
 0005-wuji-virtual-timer-only.patch
 0006-wuji-sm8850-ufs-root.patch
+0007-wuji-bsd-apfs.patch
