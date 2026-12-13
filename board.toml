@@ -21,6 +21,7 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
+  "build-arm-driver.py NativeLegacyDisplay",
   "build-fileset-release-reference.py --tree . --lto",
 ]
 
@@ -146,6 +147,7 @@ roots = [
   "com.apple.driver.AppleMobileFileIntegrity",
   "com.apple.driver.ApplePMGR",
   "com.apple.driver.IODARTFamily",
+  "com.apple.filesystems.tmpfs",
   "com.apple.iokit.CoreAnalyticsFamily",
   "com.apple.iokit.IOAVFamily",
   "com.apple.iokit.IOAudio2Family",

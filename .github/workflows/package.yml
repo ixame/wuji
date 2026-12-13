@@ -125,7 +125,18 @@ jobs:
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-wuji
+        run: |
+          TRUST_ARGS=()
+          if [ "${{ inputs.os }}" = "27" ]; then
+            TC_STATIC="../UniXNU/out/ipsw/24A446/043-68950-668.dmg.aea.trustcache"
+            TC_SYS="../UniXNU/out/ipsw/24A446/043-69086-713.dmg.aea.trustcache"
+            if [ ! -f "$TC_STATIC" ] || [ ! -f "$TC_SYS" ]; then
+              python3 ../UniXNU/unixnu fetch -D . --os ipados-27.0.1-24A446
+            fi
+            python3 ../UniXNU/scripts/bundle-ipsw-trust.py /tmp/wuji-24A446-trustcache.bundle "$TC_STATIC" "$TC_SYS"
+            TRUST_ARGS=(--trust-cache /tmp/wuji-24A446-trustcache.bundle)
+          fi
+          scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-wuji "${TRUST_ARGS[@]}"
 
       - name: Upload images
         uses: actions/upload-artifact@v4

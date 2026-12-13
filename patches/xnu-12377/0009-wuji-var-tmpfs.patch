@@ -1,0 +1,131 @@
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index f750f1f..863f1fb 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -18,6 +18,8 @@
+ #include <sys/uio_internal.h>
+ #include <sys/mount_internal.h>
+ #include <sys/vnode.h>
++#include <sys/sysproto.h>
++#include <mach/vm_map.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <machine/machine_routines.h>
+ #include <machine/atomic.h>
+@@ -1542,3 +1544,101 @@ wuji_ufs_mount_cryptex(void)
+ 	    mnt_rc, alias_rc, cache_rc);
+ 	return mnt_rc;
+ }
++
++struct wuji_tmpfs_args {
++	uint64_t max_pages;
++	uint64_t max_nodes;
++	uint64_t flags;
++};
++
++int wuji_var_tmpfs_init(proc_t p);
++
++int
++wuji_var_tmpfs_init(proc_t p)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t parent = NULLVP, lower = NULLVP;
++	mach_vm_address_t scratch = 0;
++	struct wuji_tmpfs_args args = {
++		.max_pages = (512ULL * 1024ULL * 1024ULL) / PAGE_SIZE,
++		.max_nodes = 65536ULL,
++		.flags = 0,
++	};
++	int err = 0;
++	int created = 0;
++
++	if (!wuji_ufs.ready) {
++		return 0;
++	}
++
++	if (mach_vm_allocate(get_task_map(current_task()), &scratch, PAGE_SIZE,
++	    VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
++		printf("wuji_var: scratch alloc failed\n");
++		return ENOMEM;
++	}
++
++	err = vnode_lookup("/private", VNODE_LOOKUP_NOFOLLOW, &parent, ctx);
++	if (err == 0) {
++		err = vnode_lookup("/private/var", VNODE_LOOKUP_NOFOLLOW, &lower, ctx);
++	}
++	if (err == 0) {
++		err = copyout(&args, (user_addr_t)scratch, sizeof(args));
++	}
++	if (err == 0) {
++		err = kernel_mount("tmpfs", parent, lower, "/private/var",
++		    CAST_DOWN(void *, (user_addr_t)scratch), sizeof(args),
++		    MNT_NOSUID | MNT_NODEV, 0, ctx);
++	}
++	if (lower != NULLVP) {
++		vnode_put(lower);
++	}
++	if (parent != NULLVP) {
++		vnode_put(parent);
++	}
++
++	if (err == 0) {
++		static const char * const dirs[] = {
++			"/private/var/vm",
++			"/private/var/run",
++			"/private/var/tmp",
++			"/private/var/db",
++			"/private/var/db/com.apple.xpc.launchd",
++			"/private/var/log",
++			"/private/var/log/com.apple.xpc.launchd",
++			"/private/var/mobile",
++			"/private/var/mobile/tmp",
++			"/private/var/mobile/Library",
++			"/private/var/mobile/Containers",
++			"/private/var/root",
++			"/private/var/root/Library",
++			"/private/var/root/Library/Caches",
++			"/private/var/root/Library/Preferences",
++			"/private/var/containers",
++			"/private/var/folders",
++			"/private/var/preferences",
++			"/private/var/dirs_cleaner",
++			"/private/var/Keychains",
++			"/private/var/staged_system_apps",
++			"/private/var/wireless",
++			NULL,
++		};
++		for (int i = 0; dirs[i] != NULL; i++) {
++			size_t len = strlen(dirs[i]) + 1;
++			struct mkdir_args ma = {
++				.path = (user_addr_t)(scratch + 0x200),
++				.mode = 0755,
++			};
++			int32_t rv = 0;
++			if (copyout(dirs[i], ma.path, len) == 0) {
++				int mrc = mkdir(p, &ma, &rv);
++				if (mrc == 0 || mrc == EEXIST) {
++					created++;
++				}
++			}
++		}
++	}
++
++	(void)mach_vm_deallocate(get_task_map(current_task()), scratch, PAGE_SIZE);
++	printf("wuji_var: tmpfs /private/var mount rc=%d dirs=%d\n", err, created);
++	return err;
++}
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 74f0bac..86ce098 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1097,6 +1097,11 @@ bsdinit_task(void)
+ 	mac_cred_label_associate_user(proc_ucred_unsafe(p)); /* in init */
+ #endif
+ 
++	{
++		extern int wuji_var_tmpfs_init(proc_t p);
++		(void)wuji_var_tmpfs_init(p);
++	}
++
+ 	vm_init_before_launchd();
+ 
+ #if CONFIG_XNUPOST
