@@ -29,7 +29,7 @@ index 9574f5c..701af07 100644
 +bsd/miscfs/apfs/apfs_vnops.c			standard
 diff --git a/bsd/miscfs/apfs/apfs.h b/bsd/miscfs/apfs/apfs.h
 new file mode 100644
-index 0000000..b55871a
+index 0000000..453425b
 --- /dev/null
 +++ b/bsd/miscfs/apfs/apfs.h
 @@ -0,0 +1,245 @@
@@ -257,14 +257,14 @@ index 0000000..b55871a
 +#define APFS_VP(vp)       ((struct apfs_node *)vnode_fsnode(vp))
 +#define APFS_VP_MOUNT(vp) (APFS_VP(vp)->an_mount)
 +
-+/* apfs_vfsops.c */
-+extern struct vfsops apfs_vfsops;
-+int apfs_mountroot(mount_t mp, vnode_t devvp, vfs_context_t ctx);
++/* wuji_apfs_vfsops.c */
++extern struct vfsops wuji_apfs_vfsops;
++int wuji_apfs_mountroot(mount_t mp, vnode_t devvp, vfs_context_t ctx);
 +int apfs_node_vnode(struct apfs_mount *am, uint64_t obj_id, vnode_t dvp,
 +    struct componentname *cnp, vnode_t *vpp);
 +void apfs_node_detach(struct apfs_node *an);
 +
-+/* the breakdown of where the time went, straight to the log (apfs_vfsops.c) */
++/* the breakdown of where the time went, straight to the log (wuji_apfs_vfsops.c) */
 +void apfs_stats_print(void);
 +
 +void apfs_lock_at(struct apfs_mount *am, const char *site);  /* an operation begins */
@@ -274,8 +274,8 @@ index 0000000..b55871a
 +void apfs_unlock_inner(struct apfs_mount *am);   /* let go of in the middle of one */
 +
 +/* apfs_vnops.c */
-+extern const struct vnodeopv_desc apfs_vnodeop_opv_desc;
-+extern int (**apfs_vnodeop_p)(void *);
++extern const struct vnodeopv_desc wuji_apfs_vnodeop_opv_desc;
++extern int (**wuji_apfs_vnodeop_p)(void *);
 +
 +#endif /* _MISCFS_APFS_APFS_H_ */
 diff --git a/bsd/miscfs/apfs/apfs_deflate.c b/bsd/miscfs/apfs/apfs_deflate.c
@@ -5149,7 +5149,7 @@ index 0000000..79c378c
 +}
 diff --git a/bsd/miscfs/apfs/apfs_lib.h b/bsd/miscfs/apfs/apfs_lib.h
 new file mode 100644
-index 0000000..0f4f99e
+index 0000000..a79bdc9
 --- /dev/null
 +++ b/bsd/miscfs/apfs/apfs_lib.h
 @@ -0,0 +1,594 @@
@@ -5471,7 +5471,7 @@ index 0000000..0f4f99e
 +	 * blocks are shared with a clone, so apfs_write.c will not write a block without it.
 +	 * Only the identifier is kept here, and the tree is opened into the caller's own memory
 +	 * (apfs_extentref_open): a whole struct apfs_btree more in every mount would put
-+	 * struct apfs_mount over the 16 KB a mount is allowed (apfs_vfsops.c).
++	 * struct apfs_mount over the 16 KB a mount is allowed (wuji_apfs_vfsops.c).
 +	 */
 +	apfs_oid_t        extentref_oid;        /* a block address: the tree is physical; 0 if none */
 +	uint64_t          num_snapshots;        /* a snapshot shares blocks with the live tree */
@@ -6346,7 +6346,7 @@ index 0000000..d59ebb7
 +#endif /* _MISCFS_APFS_APFS_STORE_H_ */
 diff --git a/bsd/miscfs/apfs/apfs_vfsops.c b/bsd/miscfs/apfs/apfs_vfsops.c
 new file mode 100644
-index 0000000..5ce7453
+index 0000000..3fd26c4
 --- /dev/null
 +++ b/bsd/miscfs/apfs/apfs_vfsops.c
 @@ -0,0 +1,1639 @@
@@ -6935,7 +6935,7 @@ index 0000000..5ce7453
 +	vfsp.vnfs_str = "apfs";
 +	vfsp.vnfs_dvp = dvp;
 +	vfsp.vnfs_fsnode = an;
-+	vfsp.vnfs_vops = apfs_vnodeop_p;
++	vfsp.vnfs_vops = wuji_apfs_vnodeop_p;
 +	vfsp.vnfs_markroot = (obj_id == am->am_root_id);
 +	vfsp.vnfs_marksystem = 0;
 +	vfsp.vnfs_rdev = (vtype == VCHR || vtype == VBLK) ? (dev_t)ino.rdev : 0;
@@ -7730,7 +7730,7 @@ index 0000000..5ce7453
 + * (default: the first container, its first volume with a root directory).
 + */
 +int
-+apfs_mountroot(mount_t mp, vnode_t devvp, vfs_context_t ctx)
++wuji_apfs_mountroot(mount_t mp, vnode_t devvp, vfs_context_t ctx)
 +{
 +	uint32_t c = 0;
 +	int v = -1;
@@ -7762,7 +7762,7 @@ index 0000000..5ce7453
 +	}
 +	if (devvp != NULLVP) {
 +		/* mounted as the root: VFS found the device and owns the vnode */
-+		return apfs_mountroot(mp, devvp, ctx);
++		return wuji_apfs_mountroot(mp, devvp, ctx);
 +	}
 +	if (data == USER_ADDR_NULL) {
 +		return EINVAL;
@@ -7980,7 +7980,7 @@ index 0000000..5ce7453
 +	return 0;
 +}
 +
-+struct vfsops apfs_vfsops = {
++struct vfsops wuji_apfs_vfsops = {
 +	.vfs_mount = apfs_mount,
 +	.vfs_unmount = apfs_unmount,
 +	.vfs_root = apfs_root,
@@ -7991,7 +7991,7 @@ index 0000000..5ce7453
 +};
 diff --git a/bsd/miscfs/apfs/apfs_vnops.c b/bsd/miscfs/apfs/apfs_vnops.c
 new file mode 100644
-index 0000000..ea9570b
+index 0000000..5825a4e
 --- /dev/null
 +++ b/bsd/miscfs/apfs/apfs_vnops.c
 @@ -0,0 +1,1344 @@
@@ -9313,8 +9313,8 @@ index 0000000..ea9570b
 +
 +#define VOPFUNC int (*)(void *)
 +
-+int(**apfs_vnodeop_p)(void *);
-+const struct vnodeopv_entry_desc apfs_vnodeop_entries[] = {
++int(**wuji_apfs_vnodeop_p)(void *);
++const struct vnodeopv_entry_desc wuji_apfs_vnodeop_entries[] = {
 +	{ .opve_op = &vnop_default_desc, .opve_impl = (VOPFUNC)vn_default_error },
 +	{ .opve_op = &vnop_ioctl_desc, .opve_impl = (VOPFUNC)apfs_vnop_ioctl },
 +	{ .opve_op = &vnop_lookup_desc, .opve_impl = (VOPFUNC)apfs_vnop_lookup },
@@ -9335,9 +9335,9 @@ index 0000000..ea9570b
 +	{ .opve_op = &vnop_pagein_desc, .opve_impl = (VOPFUNC)apfs_vnop_pagein },
 +	{ .opve_op = (struct vnodeop_desc *)NULL, .opve_impl = (VOPFUNC)NULL }
 +};
-+const struct vnodeopv_desc apfs_vnodeop_opv_desc = {
-+	.opv_desc_vector_p = &apfs_vnodeop_p,
-+	.opv_desc_ops = apfs_vnodeop_entries
++const struct vnodeopv_desc wuji_apfs_vnodeop_opv_desc = {
++	.opv_desc_vector_p = &wuji_apfs_vnodeop_p,
++	.opv_desc_ops = wuji_apfs_vnodeop_entries
 +};
 diff --git a/bsd/miscfs/apfs/apfs_write.c b/bsd/miscfs/apfs/apfs_write.c
 new file mode 100644
@@ -15791,19 +15791,20 @@ index 0000000..89bed59
 +
 +#endif /* _LIBZBITMAP_H */
 diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
-index 0e23dd7..e42ebd6 100644
+index 0e23dd7..8a1c7d4 100644
 --- a/bsd/vfs/vfs_conf.c
 +++ b/bsd/vfs/vfs_conf.c
-@@ -99,6 +99,8 @@ extern  struct vfsops nullfs_vfsops;
+@@ -98,6 +98,9 @@ extern  const struct vfsops routefs_vfsops;
+ extern  struct vfsops nullfs_vfsops;
  extern struct vfsops bindfs_vfsops;
  
++extern  struct vfsops wuji_apfs_vfsops;
++extern  int wuji_apfs_mountroot(mount_t, vnode_t, vfs_context_t);
++
  #if MOCKFS
-+extern  struct vfsops apfs_vfsops;
-+extern  int apfs_mountroot(mount_t, vnode_t, vfs_context_t);
  extern  struct vfsops mockfs_vfsops;
  extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
- #endif /* MOCKFS */
-@@ -109,10 +111,11 @@ enum fs_type_num {
+@@ -109,10 +112,11 @@ enum fs_type_num {
  	FT_ROUTEFS = 21,
  	FT_NULLFS = 22,
  	FT_BINDFS = 23,
@@ -15816,17 +15817,17 @@ index 0e23dd7..e42ebd6 100644
  /*
   * Set up the filesystem operations for vnodes.
   */
-@@ -194,6 +197,21 @@ static struct vfstable vfstbllist[] = {
+@@ -193,6 +197,21 @@ static struct vfstable vfstbllist[] = {
+ 	},
  #endif /* BINDFS */
  
- #if MOCKFS
 +	{
-+		.vfc_vfsops = &apfs_vfsops,
++		.vfc_vfsops = &wuji_apfs_vfsops,
 +		.vfc_name = "apfs",
 +		.vfc_typenum = FT_APFS,
 +		.vfc_refcount = 0,
 +		.vfc_flags = MNT_LOCAL | MNT_RDONLY,
-+		.vfc_mountroot = apfs_mountroot,
++		.vfc_mountroot = wuji_apfs_mountroot,
 +		.vfc_next = NULL,
 +		.vfc_reserved1 = 0,
 +		.vfc_reserved2 = 0,
@@ -15835,22 +15836,23 @@ index 0e23dd7..e42ebd6 100644
 +		.vfc_descsize = 0,
 +		.vfc_sysctl = NULL
 +	},
+ #if MOCKFS
  	/* If we are configured for it, mockfs should always be the last standard entry (and thus the last FS we attempt mountroot with) */
  	{
- 		.vfc_vfsops = &mockfs_vfsops,
-@@ -294,6 +312,7 @@ extern const struct vnodeopv_desc devfs_fdesc_vnodeop_opv_desc;
+@@ -293,6 +312,8 @@ extern struct vnodeopv_desc devfs_devfd_vnodeop_opv_desc;
+ extern const struct vnodeopv_desc devfs_fdesc_vnodeop_opv_desc;
  #endif /* FDESC */
  
++extern const struct vnodeopv_desc wuji_apfs_vnodeop_opv_desc;
++
  #if MOCKFS
-+extern const struct vnodeopv_desc apfs_vnodeop_opv_desc;
  extern const struct vnodeopv_desc mockfs_vnodeop_opv_desc;
  #endif /* MOCKFS */
- 
-@@ -324,6 +343,7 @@ const struct vnodeopv_desc *vfs_opv_descs[] = {
+@@ -323,6 +344,7 @@ const struct vnodeopv_desc *vfs_opv_descs[] = {
+ #if BINDFS
  	&bindfs_vnodeop_opv_desc,
  #endif /* BINDFS */
++	&wuji_apfs_vnodeop_opv_desc,
  #if MOCKFS
-+	&apfs_vnodeop_opv_desc,
  	&mockfs_vnodeop_opv_desc,
  #endif /* MOCKFS */
- 	NULL
