@@ -397,7 +397,7 @@ extern "C" void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, ui
 extern "C" uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
 extern "C" volatile uint32_t native_ufs_dpu_state = 0;
 extern "C" const unsigned native_legacy_request_layout[6] = {
-    {R['rect0']}, {R['rect1']}, {R['masks']}, {R['options']}, {R['surface']}, {R['swap_id']}
+    17, 81, 984, 996, 1008, 2944
 };
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
