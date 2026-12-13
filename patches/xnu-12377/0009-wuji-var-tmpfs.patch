@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
-index f750f1f..b492319 100644
+index f750f1f..9ce7c8c 100644
 --- a/bsd/dev/wuji_ufs.c
 +++ b/bsd/dev/wuji_ufs.c
 @@ -18,6 +18,9 @@
@@ -12,12 +12,11 @@ index f750f1f..b492319 100644
  #include <miscfs/devfs/devfs.h>
  #include <machine/machine_routines.h>
  #include <machine/atomic.h>
-@@ -1542,3 +1545,104 @@ wuji_ufs_mount_cryptex(void)
+@@ -1542,3 +1545,103 @@ wuji_ufs_mount_cryptex(void)
  	    mnt_rc, alias_rc, cache_rc);
  	return mnt_rc;
  }
 +
-+extern kern_return_t mach_vm_allocate_kernel(vm_map_t, mach_vm_offset_t *, mach_vm_size_t, int, vm_tag_t);
 +extern kern_return_t mach_vm_deallocate(vm_map_t, mach_vm_address_t, mach_vm_size_t);
 +extern vm_map_t get_task_map(task_t);
 +struct wuji_tmpfs_args {
@@ -47,7 +46,7 @@ index f750f1f..b492319 100644
 +	}
 +
 +	if (mach_vm_allocate_kernel(get_task_map(current_task()), &scratch, PAGE_SIZE,
-+	    VM_FLAGS_ANYWHERE, VM_KERN_MEMORY_NONE) != KERN_SUCCESS) {
++	    VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
 +		printf("wuji_var: scratch alloc failed\n");
 +		return ENOMEM;
 +	}
