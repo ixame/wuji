@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
-index e890c57..86e14b5 100644
+index e890c57..fcc2520 100644
 --- a/bsd/dev/wuji_ufs.c
 +++ b/bsd/dev/wuji_ufs.c
 @@ -18,6 +18,9 @@
@@ -12,7 +12,15 @@ index e890c57..86e14b5 100644
  #include <miscfs/devfs/devfs.h>
  #include <machine/machine_routines.h>
  #include <machine/atomic.h>
-@@ -1549,3 +1552,106 @@ wuji_ufs_mount_cryptex(void)
+@@ -1500,6 +1503,7 @@ int wuji_ufs_mount_cryptex(void);
+ int
+ wuji_ufs_mount_cryptex(void)
+ {
++	return 0; /* mounted onto /private/preboot/Cryptexes/OS in wuji_var_tmpfs_init */
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	vnode_t vp = NULLVP;
+ 	char devpath[] = "/dev/wujiufs1";
+@@ -1549,3 +1553,170 @@ wuji_ufs_mount_cryptex(void)
  	    mnt_rc, alias_rc, cache_rc);
  	return mnt_rc;
  }
@@ -113,6 +121,70 @@ index e890c57..86e14b5 100644
 +				}
 +			}
 +		}
++	}
++
++
++	/* Mount 4 MiB tmpfs on /private/preboot -> mkdir Cryptexes/OS -> mount /dev/wujiufs1 there,
++	 * so the sealed root's native symlink /System/Cryptexes/OS -> /private/preboot/Cryptexes/OS
++	 * resolves straight into SystemCryptex and dyld_shared_cache! */
++	if (wuji_ufs.win[1].valid && wuji_ufs.win[1].blocks > 0) {
++		vnode_t pb_parent = NULLVP, pb_lower = NULLVP, vp = NULLVP;
++		struct wuji_tmpfs_args pb_args = {
++			.max_pages = (4ULL * 1024ULL * 1024ULL) / PAGE_SIZE,
++			.max_nodes = 128ULL,
++			.flags = 0,
++		};
++		int pb_rc = vnode_lookup("/private", VNODE_LOOKUP_NOFOLLOW, &pb_parent, ctx);
++		if (pb_rc == 0) {
++			pb_rc = vnode_lookup("/private/preboot", VNODE_LOOKUP_NOFOLLOW, &pb_lower, ctx);
++		}
++		if (pb_rc == 0) {
++			pb_rc = copyout(&pb_args, (user_addr_t)scratch, sizeof(pb_args));
++		}
++		if (pb_rc == 0) {
++			pb_rc = kernel_mount("tmpfs", pb_parent, pb_lower, "/private/preboot",
++			    CAST_DOWN(void *, (user_addr_t)scratch), sizeof(pb_args),
++			    MNT_NOSUID | MNT_NODEV, 0, ctx);
++		}
++		if (pb_lower != NULLVP) vnode_put(pb_lower);
++		if (pb_parent != NULLVP) vnode_put(pb_parent);
++
++		int cmnt_rc = ENXIO, dsc_rc = ENOENT;
++		if (pb_rc == 0) {
++			static const char * const pb_dirs[] = {
++				"/private/preboot/Cryptexes",
++				"/private/preboot/Cryptexes/OS",
++				NULL,
++			};
++			for (int i = 0; pb_dirs[i] != NULL; i++) {
++				struct mkdir_args ma = { .path = (user_addr_t)(scratch + 0x200), .mode = 0755 };
++				int32_t rv = 0;
++				if (copyout(pb_dirs[i], ma.path, strlen(pb_dirs[i]) + 1) == 0) {
++					(void)mkdir(p, &ma, &rv);
++				}
++			}
++			char devpath[] = "/dev/wujiufs1";
++			cmnt_rc = kernel_mount("apfs", NULLVP, NULLVP, "/private/preboot/Cryptexes/OS",
++			    devpath, strlen(devpath) + 1, MNT_RDONLY | MNT_DONTBROWSE,
++			    KERNEL_MOUNT_NOAUTH, ctx);
++			if (vnode_lookup("/System/Cryptexes", 0, &vp, ctx) == 0) {
++				cache_purge(vp);
++				cache_purge_negatives(vp);
++				vnode_put(vp);
++				vp = NULLVP;
++			}
++			dsc_rc = vnode_lookup(
++			    "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
++			    0, &vp, ctx);
++			if (dsc_rc != 0) {
++				dsc_rc = vnode_lookup(
++				    "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
++				    0, &vp, ctx);
++			}
++			if (dsc_rc == 0 && vp != NULLVP) vnode_put(vp);
++		}
++		printf("wuji_cryptex: preboot_tmpfs rc=%d mount=/private/preboot/Cryptexes/OS rc=%d dyld_cache rc=%d\n",
++		    pb_rc, cmnt_rc, dsc_rc);
 +	}
 +
 +	(void)mach_vm_deallocate(get_task_map(current_task()), scratch, PAGE_SIZE);
