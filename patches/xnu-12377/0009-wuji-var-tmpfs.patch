@@ -25,7 +25,7 @@ index e890c57..26774e2 100644
  	vfs_context_t ctx = vfs_context_kernel();
  	vnode_t vp = NULLVP;
  	char devpath[] = "/dev/wujiufs1";
-@@ -1549,3 +1558,463 @@ wuji_ufs_mount_cryptex(void)
+@@ -1549,3 +1558,506 @@ wuji_ufs_mount_cryptex(void)
  	    mnt_rc, alias_rc, cache_rc);
  	return mnt_rc;
  }
@@ -348,6 +348,13 @@ index e890c57..26774e2 100644
 +			"/private/var/root/Library/Caches",
 +			"/private/var/root/Library/Preferences",
 +			"/private/var/containers",
++			"/private/var/containers/Bundle",
++			"/private/var/containers/Data",
++			"/private/var/containers/Data/System",
++			"/private/var/containers/Shared",
++			"/private/var/containers/Shared/SystemGroup",
++			"/private/var/containers/Temp",
++			"/private/var/db/com.apple.xpc.launchd",
 +			"/private/var/folders",
 +			"/private/var/preferences",
 +			"/private/var/dirs_cleaner",
@@ -409,17 +416,44 @@ index e890c57..26774e2 100644
 +			    "<key>SBDisableIdleSleep</key><true/>"
 +			    "<key>MCForceShowCloudConfigurationUI</key><false/>"
 +			    "</dict></plist>\n";
++			static const char buddy_nb_plist[] =
++			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++			    "<plist version=\"1.0\"><dict>"
++			    "<key>MiniBuddyLaunch</key><false/>"
++			    "<key>SetupFinishedAllSteps</key><true/>"
++			    "<key>MiniBuddyShouldLaunchToResumeSetup</key><false/>"
++			    "<key>DiagnosticsMiniBuddyShouldRun</key><false/>"
++			    "<key>HSA2MiniBuddyShouldRun</key><false/>"
++			    "<key>KeychainSyncMiniBuddyShouldRun</key><false/>"
++			    "<key>MesaMiniBuddyShouldRun</key><false/>"
++			    "<key>PaymentMiniBuddyShouldRun</key><false/>"
++			    "<key>StandardMiniBuddyShouldRun</key><false/>"
++			    "<key>SilentICDPMiniBuddyShouldRun</key><false/>"
++			    "</dict></plist>\n";
++			static const char mc_nb_plist[] =
++			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++			    "<plist version=\"1.0\"><dict>"
++			    "<key>LockdownActivationIndicatesCloudConfigurationAvailable</key><false/>"
++			    "</dict></plist>\n";
 +			static const char mig_plist[] =
 +			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 +			    "<plist version=\"1.0\"><dict>"
 +			    "<key>LastSystemVersion</key><string>24A446</string>"
++			    "<key>DMUserDataDisposition</key><dict>"
++			    "<key>SyntheticDidUpgrade</key><false/>"
++			    "<key>buildVersion</key><string>24A446</string>"
++			    "</dict>"
 +			    "</dict></plist>\n";
 +			(void)wuji_write_file_bytes("/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",
-+			    buddy_plist, sizeof(buddy_plist) - 1, 501, 501, 0644, ctx);
++			    buddy_plist, sizeof(buddy_plist) - 1, 501, 501, 0600, ctx);
++			(void)wuji_write_file_bytes("/private/var/mobile/Library/Preferences/com.apple.purplebuddy.notbackedup.plist",
++			    buddy_nb_plist, sizeof(buddy_nb_plist) - 1, 501, 501, 0600, ctx);
++			(void)wuji_write_file_bytes("/private/var/mobile/Library/Preferences/com.apple.managedconfiguration.notbackedup.plist",
++			    mc_nb_plist, sizeof(mc_nb_plist) - 1, 501, 501, 0600, ctx);
 +			(void)wuji_write_file_bytes("/private/var/mobile/Library/Preferences/com.apple.springboard.plist",
-+			    sb_plist, sizeof(sb_plist) - 1, 501, 501, 0644, ctx);
++			    sb_plist, sizeof(sb_plist) - 1, 501, 501, 0600, ctx);
 +			(void)wuji_write_file_bytes("/private/var/mobile/Library/Preferences/com.apple.migration.plist",
-+			    mig_plist, sizeof(mig_plist) - 1, 501, 501, 0644, ctx);
++			    mig_plist, sizeof(mig_plist) - 1, 501, 501, 0600, ctx);
 +		}
 +
 +	/* Mount 4 MiB tmpfs on /private/preboot -> mkdir Cryptexes/OS -> mount /dev/wujiufs1 there,
@@ -486,6 +520,15 @@ index e890c57..26774e2 100644
 +	}
 +
 +	(void)mach_vm_deallocate(get_task_map(current_task()), scratch, PAGE_SIZE);
++	{
++		/* Official UniXNU (offline-owner-systemos-mount.patch): dyld bit 3 skips libignition
++		 * so /sbin/launchd enters LC_MAIN directly instead of stalling in Darwin Ignition. */
++		extern uint64_t dyld_flags;
++		extern void commpage_update_dyld_flags(uint64_t);
++		dyld_flags |= UINT64_C(8);
++		commpage_update_dyld_flags(dyld_flags);
++		printf("wuji_var: set dyld_flags=0x%llx (skip libignition)\n", (unsigned long long)dyld_flags);
++	}
 +	printf("wuji_var: tmpfs /private/var mount rc=%d dirs=%d\n", err, created);
 +	return err;
 +}
