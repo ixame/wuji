@@ -85,6 +85,32 @@ jobs:
           done
           [ "$ok" = 1 ]
 
+      - name: Cache UniXNU feeds and IPSW members
+        uses: actions/cache@v4
+        with:
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/ipsw
+          key: wuji-feeds-ipsw-${{ inputs.os }}-${{ hashFiles('device/board.toml', 'UniXNU/profiles/os/ipados-27.0.1-24A446/profile.toml') }}
+          restore-keys: |
+            wuji-feeds-ipsw-${{ inputs.os }}-
+
+      - name: Cache UEFI build output
+        uses: actions/cache@v4
+        with:
+          path: uefi-wuji/Build
+          key: wuji-uefi-build-${{ hashFiles('uefi-wuji/Platforms/Lenovo/wujiPkg/**') }}
+          restore-keys: |
+            wuji-uefi-build-
+
+      - name: Cache XNU release fileset-reference
+        uses: actions/cache@v4
+        with:
+          path: UniXNU/out/wuji/ipados-27.0.1-24A446/wuji_ipados27/tree/build/xnu/fileset-reference
+          key: wuji-xnu-ref-${{ inputs.os }}-${{ hashFiles('UniXNU/profiles/arch/arm64e/patches/xnu/series', 'UniXNU/profiles/os/ipados-27.0.1-24A446/patches/xnu/series') }}
+          restore-keys: |
+            wuji-xnu-ref-${{ inputs.os }}-
+
       - name: Validate platform seed secret
         env:
           seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
@@ -109,7 +135,6 @@ jobs:
           if-no-files-found: error
           path: |
             UniXNU/out/wuji/*/*/boot/boot.img
-            UniXNU/out/wuji/*/*/payload/payload.img
             UniXNU/out/wuji/*/*/kernel/kernel.macho
             UniXNU/out/wuji/*/*/package.manifest.json
 
