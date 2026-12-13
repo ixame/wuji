@@ -7991,10 +7991,10 @@ index 0000000..5ce7453
 +};
 diff --git a/bsd/miscfs/apfs/apfs_vnops.c b/bsd/miscfs/apfs/apfs_vnops.c
 new file mode 100644
-index 0000000..7adb2f8
+index 0000000..ea9570b
 --- /dev/null
 +++ b/bsd/miscfs/apfs/apfs_vnops.c
-@@ -0,0 +1,1343 @@
+@@ -0,0 +1,1344 @@
 +/*
 + * apfs vnode operations.  Read only; see apfs.h.
 + *
@@ -8293,6 +8293,7 @@ index 0000000..7adb2f8
 +
 +/* ------------------------------------------------------------------ lookup */
 +
++extern void kprintf(const char *fmt, ...);
 +extern void wuji_ufs_hex(const char *tag, uint64_t value);
 +
 +static int
