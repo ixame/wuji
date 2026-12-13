@@ -1,21 +1,25 @@
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
-index f750f1f..863f1fb 100644
+index f750f1f..b492319 100644
 --- a/bsd/dev/wuji_ufs.c
 +++ b/bsd/dev/wuji_ufs.c
-@@ -18,6 +18,8 @@
+@@ -18,6 +18,9 @@
  #include <sys/uio_internal.h>
  #include <sys/mount_internal.h>
  #include <sys/vnode.h>
 +#include <sys/sysproto.h>
-+#include <mach/vm_map.h>
++#include <kern/task.h>
++#include <vm/vm_map.h>
  #include <miscfs/devfs/devfs.h>
  #include <machine/machine_routines.h>
  #include <machine/atomic.h>
-@@ -1542,3 +1544,101 @@ wuji_ufs_mount_cryptex(void)
+@@ -1542,3 +1545,104 @@ wuji_ufs_mount_cryptex(void)
  	    mnt_rc, alias_rc, cache_rc);
  	return mnt_rc;
  }
 +
++extern kern_return_t mach_vm_allocate_kernel(vm_map_t, mach_vm_offset_t *, mach_vm_size_t, int, vm_tag_t);
++extern kern_return_t mach_vm_deallocate(vm_map_t, mach_vm_address_t, mach_vm_size_t);
++extern vm_map_t get_task_map(task_t);
 +struct wuji_tmpfs_args {
 +	uint64_t max_pages;
 +	uint64_t max_nodes;
@@ -42,8 +46,8 @@ index f750f1f..863f1fb 100644
 +		return 0;
 +	}
 +
-+	if (mach_vm_allocate(get_task_map(current_task()), &scratch, PAGE_SIZE,
-+	    VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
++	if (mach_vm_allocate_kernel(get_task_map(current_task()), &scratch, PAGE_SIZE,
++	    VM_FLAGS_ANYWHERE, VM_KERN_MEMORY_NONE) != KERN_SUCCESS) {
 +		printf("wuji_var: scratch alloc failed\n");
 +		return ENOMEM;
 +	}
