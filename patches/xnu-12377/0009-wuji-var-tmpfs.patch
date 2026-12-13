@@ -25,7 +25,7 @@ index e890c57..26774e2 100644
  	vfs_context_t ctx = vfs_context_kernel();
  	vnode_t vp = NULLVP;
  	char devpath[] = "/dev/wujiufs1";
-@@ -1549,3 +1558,417 @@ wuji_ufs_mount_cryptex(void)
+@@ -1549,3 +1558,463 @@ wuji_ufs_mount_cryptex(void)
  	    mnt_rc, alias_rc, cache_rc);
  	return mnt_rc;
  }
@@ -87,128 +87,174 @@ index e890c57..26774e2 100644
 +	}
 +}
 +
++struct wuji_mirror_node {
++	vnode_t src_dir;
++	int depth;
++	struct wuji_mirror_node *next;
++	char dst_prefix[MAXPATHLEN];
++};
++
++struct wuji_mirror_work {
++	uint8_t dbuf[4096];
++	uint8_t cbuf[16384];
++	char child_path[MAXPATHLEN];
++	char lt[MAXPATHLEN];
++	char nm[256];
++	struct componentname cn;
++	struct vnode_attr attr;
++	struct vnode_attr sva;
++};
++
 +static void
-+wuji_mirror_dir(proc_t p, user_addr_t scratch, vnode_t src_dir, const char *dst_prefix,
-+    int depth, vfs_context_t ctx, struct wuji_mirror_stats *st)
++wuji_mirror_dir(proc_t p, user_addr_t scratch, vnode_t root_src, const char *root_dst,
++    int start_depth, vfs_context_t ctx, struct wuji_mirror_stats *st)
 +{
-+	if (depth > 10 || src_dir == NULLVP) {
++	if (root_src == NULLVP) {
 +		return;
 +	}
-+	uint8_t *dbuf = kalloc_data(4096, Z_WAITOK);
-+	char *child_path = kalloc_data(MAXPATHLEN, Z_WAITOK);
-+	if (dbuf == NULL || child_path == NULL) {
-+		if (dbuf) kfree_data(dbuf, 4096);
-+		if (child_path) kfree_data(child_path, MAXPATHLEN);
++	struct wuji_mirror_work *w = kalloc_data(sizeof(*w), Z_WAITOK);
++	if (w == NULL) {
 +		return;
 +	}
++	struct wuji_mirror_node *head = kalloc_data(sizeof(*head), Z_WAITOK);
++	if (head == NULL) {
++		kfree_data(w, sizeof(*w));
++		return;
++	}
++	head->src_dir = root_src;
++	head->depth = start_depth;
++	head->next = NULL;
++	strlcpy(head->dst_prefix, root_dst, sizeof(head->dst_prefix));
++	struct wuji_mirror_node *tail = head;
++	int queued = 1;
 +
-+	off_t rd_off = 0;
-+	for (int iter = 0; iter < 256; iter++) {
-+		int eof = 0, num = 0;
-+		uio_t uio = uio_create(1, rd_off, UIO_SYSSPACE, UIO_READ);
-+		if (uio == NULL) break;
-+		uio_addiov(uio, CAST_USER_ADDR_T(dbuf), 4096);
-+		bzero(dbuf, 4096);
-+		int derr = VNOP_READDIR(src_dir, uio, 0, &eof, &num, ctx);
-+		size_t avail = 4096 - (size_t)uio_resid(uio);
-+		rd_off = uio_offset(uio);
-+		uio_free(uio);
-+		if (derr != 0 || avail == 0) break;
++	while (head != NULL) {
++		struct wuji_mirror_node *cur = head;
++		head = cur->next;
++		if (head == NULL) {
++			tail = NULL;
++		}
 +
-+		size_t pos = 0;
-+		while (pos + 8 <= avail) {
-+			struct dirent *de = (struct dirent *)(void *)(dbuf + pos);
-+			if (de->d_reclen < 8 || pos + de->d_reclen > avail) break;
-+			if (de->d_namlen > 0 && de->d_namlen < 256 &&
-+			    !(de->d_namlen == 1 && de->d_name[0] == '.') &&
-+			    !(de->d_namlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
-+				char nm[256];
-+				bcopy(de->d_name, nm, de->d_namlen);
-+				nm[de->d_namlen] = '\0';
++		off_t rd_off = 0;
++		for (int iter = 0; iter < 256 && cur->depth <= 10; iter++) {
++			int eof = 0, num = 0;
++			uio_t uio = uio_create(1, rd_off, UIO_SYSSPACE, UIO_READ);
++			if (uio == NULL) break;
++			uio_addiov(uio, CAST_USER_ADDR_T(w->dbuf), sizeof(w->dbuf));
++			bzero(w->dbuf, sizeof(w->dbuf));
++			int derr = VNOP_READDIR(cur->src_dir, uio, 0, &eof, &num, ctx);
++			size_t avail = sizeof(w->dbuf) - (size_t)uio_resid(uio);
++			rd_off = uio_offset(uio);
++			uio_free(uio);
++			if (derr != 0 || avail == 0) break;
 +
-+				struct componentname cn;
-+				bzero(&cn, sizeof(cn));
-+				cn.cn_nameiop = LOOKUP;
-+				cn.cn_pnbuf = nm;
-+				cn.cn_pnlen = (int)de->d_namlen + 1;
-+				cn.cn_nameptr = nm;
-+				cn.cn_namelen = (int)de->d_namlen;
-+				cn.cn_context = ctx;
++			size_t pos = 0;
++			while (pos + 8 <= avail) {
++				struct dirent *de = (struct dirent *)(void *)(w->dbuf + pos);
++				if (de->d_reclen < 8 || pos + de->d_reclen > avail) break;
++				if (de->d_namlen > 0 && de->d_namlen < 256 &&
++				    !(de->d_namlen == 1 && de->d_name[0] == '.') &&
++				    !(de->d_namlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
++					bcopy(de->d_name, w->nm, de->d_namlen);
++					w->nm[de->d_namlen] = '\0';
 +
-+				vnode_t cvp = NULLVP;
-+				if (VNOP_LOOKUP(src_dir, &cvp, &cn, ctx) == 0 && cvp != NULLVP) {
-+					struct vnode_attr attr;
-+					VATTR_INIT(&attr);
-+					VATTR_WANTED(&attr, va_data_size);
-+					VATTR_WANTED(&attr, va_uid);
-+					VATTR_WANTED(&attr, va_gid);
-+					VATTR_WANTED(&attr, va_mode);
-+					if (vnode_getattr(cvp, &attr, ctx) == 0) {
-+						snprintf(child_path, MAXPATHLEN, "%s/%s", dst_prefix, nm);
-+						enum vtype vt = vnode_vtype(cvp);
-+						if (vt == VDIR) {
-+							struct mkdir_args ma = { .path = scratch + 0x200, .mode = (int)(attr.va_mode & 07777) };
-+							int32_t rv = 0;
-+							if (copyout(child_path, ma.path, strlen(child_path) + 1) == 0) {
-+								int mrc = mkdir(p, &ma, &rv);
-+								if (mrc == 0 || mrc == EEXIST) {
-+									wuji_set_vnode_attrs(child_path, attr.va_uid, attr.va_gid, attr.va_mode, ctx);
-+									st->dirs++;
-+									wuji_mirror_dir(p, scratch, cvp, child_path, depth + 1, ctx, st);
++					/* Skip staged_system_apps to save tmpfs RAM and boot time */
++					if (cur->depth == 0 && strcmp(w->nm, "staged_system_apps") == 0) {
++						pos += de->d_reclen;
++						continue;
++					}
++
++					bzero(&w->cn, sizeof(w->cn));
++					w->cn.cn_nameiop = LOOKUP;
++					w->cn.cn_pnbuf = w->nm;
++					w->cn.cn_pnlen = (int)de->d_namlen + 1;
++					w->cn.cn_nameptr = w->nm;
++					w->cn.cn_namelen = (int)de->d_namlen;
++					w->cn.cn_context = ctx;
++
++					vnode_t cvp = NULLVP;
++					if (VNOP_LOOKUP(cur->src_dir, &cvp, &w->cn, ctx) == 0 && cvp != NULLVP) {
++						VATTR_INIT(&w->attr);
++						VATTR_WANTED(&w->attr, va_data_size);
++						VATTR_WANTED(&w->attr, va_uid);
++						VATTR_WANTED(&w->attr, va_gid);
++						VATTR_WANTED(&w->attr, va_mode);
++						if (vnode_getattr(cvp, &w->attr, ctx) == 0) {
++							snprintf(w->child_path, sizeof(w->child_path), "%s/%s", cur->dst_prefix, w->nm);
++							enum vtype vt = vnode_vtype(cvp);
++							if (vt == VDIR) {
++								struct mkdir_args ma = { .path = scratch + 0x200, .mode = (int)(w->attr.va_mode & 07777) };
++								int32_t rv = 0;
++								if (copyout(w->child_path, ma.path, strlen(w->child_path) + 1) == 0) {
++									int mrc = mkdir(p, &ma, &rv);
++									if (mrc == 0 || mrc == EEXIST) {
++										wuji_set_vnode_attrs(w->child_path, w->attr.va_uid, w->attr.va_gid, w->attr.va_mode, ctx);
++										st->dirs++;
++										if (cur->depth < 10 && queued < 2048) {
++											struct wuji_mirror_node *nn = kalloc_data(sizeof(*nn), Z_WAITOK);
++											if (nn != NULL) {
++												nn->src_dir = cvp;
++												cvp = NULLVP; /* transfer iocount to queue */
++												nn->depth = cur->depth + 1;
++												nn->next = NULL;
++												strlcpy(nn->dst_prefix, w->child_path, sizeof(nn->dst_prefix));
++												if (tail != NULL) {
++													tail->next = nn;
++													tail = nn;
++												} else {
++													head = tail = nn;
++												}
++												queued++;
++											}
++										}
++									}
 +								}
-+							}
-+						} else if (vt == VREG && attr.va_data_size <= (8ULL * 1024ULL * 1024ULL)) {
-+							if (VNOP_OPEN(cvp, FREAD, ctx) == 0) {
-+								vnode_t tvp = NULLVP;
-+								if (vnode_open(child_path, FWRITE | O_CREAT | O_TRUNC | O_NOFOLLOW,
-+								    attr.va_mode & 07777, 0, &tvp, ctx) == 0 && tvp != NULLVP) {
-+									uint8_t *cbuf = kalloc_data(16384, Z_WAITOK);
-+									if (cbuf != NULL) {
++							} else if (vt == VREG && w->attr.va_data_size <= (8ULL * 1024ULL * 1024ULL) &&
++							    st->bytes + w->attr.va_data_size <= (128ULL * 1024ULL * 1024ULL)) {
++								if (VNOP_OPEN(cvp, FREAD, ctx) == 0) {
++									vnode_t tvp = NULLVP;
++									if (vnode_open(w->child_path, FWRITE | O_CREAT | O_TRUNC | O_NOFOLLOW,
++									    w->attr.va_mode & 07777, 0, &tvp, ctx) == 0 && tvp != NULLVP) {
 +										uint64_t off = 0;
 +										int cerr = 0;
-+										while (off < attr.va_data_size && cerr == 0) {
-+											int amt = (int)((attr.va_data_size - off) < 16384 ? (attr.va_data_size - off) : 16384);
++										while (off < w->attr.va_data_size && cerr == 0) {
++											int amt = (int)((w->attr.va_data_size - off) < sizeof(w->cbuf) ? (w->attr.va_data_size - off) : sizeof(w->cbuf));
 +											int resid = amt;
-+											cerr = vn_rdwr(UIO_READ, cvp, (caddr_t)cbuf, amt, (off_t)off,
++											cerr = vn_rdwr(UIO_READ, cvp, (caddr_t)w->cbuf, amt, (off_t)off,
 +											    UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 +											if (cerr == 0) {
 +												resid = amt;
-+												cerr = vn_rdwr(UIO_WRITE, tvp, (caddr_t)cbuf, amt, (off_t)off,
++												cerr = vn_rdwr(UIO_WRITE, tvp, (caddr_t)w->cbuf, amt, (off_t)off,
 +												    UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 +											}
 +											off += (uint64_t)amt;
 +										}
-+										kfree_data(cbuf, 16384);
 +										if (cerr == 0) {
-+											struct vnode_attr sva;
-+											VATTR_INIT(&sva);
-+											VATTR_SET(&sva, va_uid, attr.va_uid);
-+											VATTR_SET(&sva, va_gid, attr.va_gid);
-+											VATTR_SET(&sva, va_mode, attr.va_mode & 07777);
-+											(void)vnode_setattr(tvp, &sva, ctx);
++											VATTR_INIT(&w->sva);
++											VATTR_SET(&w->sva, va_uid, w->attr.va_uid);
++											VATTR_SET(&w->sva, va_gid, w->attr.va_gid);
++											VATTR_SET(&w->sva, va_mode, w->attr.va_mode & 07777);
++											(void)vnode_setattr(tvp, &w->sva, ctx);
 +											st->files++;
-+											st->bytes += attr.va_data_size;
++											st->bytes += w->attr.va_data_size;
 +										}
++										(void)vnode_close(tvp, FWRITE, ctx);
 +									}
-+									(void)vnode_close(tvp, FWRITE, ctx);
++									(void)VNOP_CLOSE(cvp, FREAD, ctx);
 +								}
-+								(void)VNOP_CLOSE(cvp, FREAD, ctx);
-+							}
-+						} else if (vt == VLNK) {
-+							char *lt = kalloc_data(MAXPATHLEN, Z_WAITOK);
-+							if (lt != NULL) {
-+								bzero(lt, MAXPATHLEN);
++							} else if (vt == VLNK) {
++								bzero(w->lt, sizeof(w->lt));
 +								uio_t luio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
 +								if (luio != NULL) {
-+									uio_addiov(luio, CAST_USER_ADDR_T(lt), MAXPATHLEN - 1);
++									uio_addiov(luio, CAST_USER_ADDR_T(w->lt), sizeof(w->lt) - 1);
 +									if (VNOP_READLINK(cvp, luio, ctx) == 0) {
-+										size_t llen = (MAXPATHLEN - 1) - (size_t)uio_resid(luio);
-+										lt[llen] = '\0';
-+										if (llen > 0 && llen < 512 && strlen(child_path) < 512) {
++										size_t llen = (sizeof(w->lt) - 1) - (size_t)uio_resid(luio);
++										w->lt[llen] = '\0';
++										if (llen > 0 && llen < 512 && strlen(w->child_path) < 512) {
 +											struct symlink_args sa = { .path = scratch + 0x200, .link = scratch + 0x600 };
 +											int32_t rv = 0;
-+											if (copyout(lt, sa.path, llen + 1) == 0 &&
-+											    copyout(child_path, sa.link, strlen(child_path) + 1) == 0) {
++											if (copyout(w->lt, sa.path, llen + 1) == 0 &&
++											    copyout(w->child_path, sa.link, strlen(w->child_path) + 1) == 0) {
 +												if (symlink(p, &sa, &rv) == 0) {
 +													st->links++;
 +												}
@@ -217,19 +263,19 @@ index e890c57..26774e2 100644
 +									}
 +									uio_free(luio);
 +								}
-+								kfree_data(lt, MAXPATHLEN);
 +							}
 +						}
++						if (cvp != NULLVP) vnode_put(cvp);
 +					}
-+					vnode_put(cvp);
 +				}
++				pos += de->d_reclen;
 +			}
-+			pos += de->d_reclen;
++			if (eof) break;
 +		}
-+		if (eof) break;
++		if (cur->src_dir != root_src) vnode_put(cur->src_dir);
++		kfree_data(cur, sizeof(*cur));
 +	}
-+	kfree_data(child_path, MAXPATHLEN);
-+	kfree_data(dbuf, 4096);
++	kfree_data(w, sizeof(*w));
 +}
 +
 +int

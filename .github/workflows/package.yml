@@ -137,6 +137,20 @@ jobs:
             TRUST_ARGS=(--trust-cache /tmp/wuji-24A446-trustcache.bundle)
           fi
           scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-wuji "${TRUST_ARGS[@]}"
+          if [ "${{ inputs.os }}" = "27" ]; then
+            OUT_DIR="../UniXNU/out/wuji/ipados-27.0.1-24A446/wuji_ipados27"
+            python3 scripts/fix-wuji-prelink.py "$OUT_DIR/kernel/kernel.macho"
+            python3 ../UniXNU/unixnu payload -D . --os ipados-27.0.1-24A446 --kernel "$OUT_DIR/kernel/kernel.macho" "${TRUST_ARGS[@]}"
+            python3 - "$OUT_DIR/boot/boot.img" "$OUT_DIR/boot/payload.img" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "scripts")
+import importlib.util
+spec = importlib.util.spec_from_file_location("fwp", "scripts/fix-wuji-prelink.py")
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+mod.splice_boot_img(Path(sys.argv[1]), Path(sys.argv[2]))
+PY
+          fi
 
       - name: Upload images
         uses: actions/upload-artifact@v4
