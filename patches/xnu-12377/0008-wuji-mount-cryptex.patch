@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
-index 5dd06aa..f750f1f 100644
+index 5dd06aa..e890c57 100644
 --- a/bsd/dev/wuji_ufs.c
 +++ b/bsd/dev/wuji_ufs.c
 @@ -16,6 +16,8 @@
@@ -11,7 +11,7 @@ index 5dd06aa..f750f1f 100644
  #include <miscfs/devfs/devfs.h>
  #include <machine/machine_routines.h>
  #include <machine/atomic.h>
-@@ -1491,3 +1493,52 @@ wuji_ufs_rootdev(dev_t *dev)
+@@ -1491,3 +1493,59 @@ wuji_ufs_rootdev(dev_t *dev)
  	lck_mtx_unlock(&wuji_ufs_lock);
  	return error;
  }
@@ -35,12 +35,19 @@ index 5dd06aa..f750f1f 100644
 +		return 0;
 +	}
 +
++	alias_rc = apfs_synth_alias("/System/Cryptexes/OS", "/private/preboot");
++	if (vnode_lookup("/System/Cryptexes", 0, &vp, ctx) == 0) {
++		cache_purge(vp);
++		cache_purge_negatives(vp);
++		vnode_put(vp);
++		vp = NULLVP;
++	}
++
 +	mnt_rc = kernel_mount("apfs", NULLVP, NULLVP, "/private/preboot",
 +	    devpath, strlen(devpath) + 1, MNT_RDONLY | MNT_DONTBROWSE,
 +	    KERNEL_MOUNT_NOAUTH, ctx);
 +
 +	if (mnt_rc == 0) {
-+		alias_rc = apfs_synth_alias("/System/Cryptexes/OS", "/private/preboot");
 +		if (vnode_lookup("/System/Cryptexes", 0, &vp, ctx) == 0) {
 +			cache_purge(vp);
 +			cache_purge_negatives(vp);

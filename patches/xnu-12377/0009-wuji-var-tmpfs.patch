@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
-index f750f1f..a94ef65 100644
+index e890c57..86e14b5 100644
 --- a/bsd/dev/wuji_ufs.c
 +++ b/bsd/dev/wuji_ufs.c
 @@ -18,6 +18,9 @@
@@ -12,7 +12,7 @@ index f750f1f..a94ef65 100644
  #include <miscfs/devfs/devfs.h>
  #include <machine/machine_routines.h>
  #include <machine/atomic.h>
-@@ -1542,3 +1545,103 @@ wuji_ufs_mount_cryptex(void)
+@@ -1549,3 +1552,106 @@ wuji_ufs_mount_cryptex(void)
  	    mnt_rc, alias_rc, cache_rc);
  	return mnt_rc;
  }
@@ -25,6 +25,7 @@ index f750f1f..a94ef65 100644
 +	uint64_t flags;
 +};
 +
++extern int wuji_load_tmpfs_kext(void);
 +int wuji_var_tmpfs_init(proc_t p);
 +
 +int
@@ -44,6 +45,8 @@ index f750f1f..a94ef65 100644
 +	if (!wuji_ufs.ready) {
 +		return 0;
 +	}
++	int kext_rc = wuji_load_tmpfs_kext();
++	printf("wuji_var: load com.apple.filesystems.tmpfs rc=%d\n", kext_rc);
 +
 +	if (mach_vm_allocate_kernel(get_task_map(current_task()), &scratch, PAGE_SIZE,
 +	    VM_MAP_KERNEL_FLAGS_ANYWHERE(.vm_tag = VM_KERN_MEMORY_NONE)) != KERN_SUCCESS) {
@@ -132,3 +135,23 @@ index 74f0bac..86ce098 100644
  	vm_init_before_launchd();
  
  #if CONFIG_XNUPOST
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index bfc1661..3063c6f 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -1,3 +1,4 @@
++#include <libkern/c++/OSKext.h>
+ /*
+  * Copyright (c) 1998-2021 Apple Inc. All rights reserved.
+  *
+@@ -1895,3 +1896,10 @@ IOVnodeGetEntitlement(vnode_t vnode, int64_t off, const char *entitlement)
+ 	}
+ 	return value;
+ }
++
++extern "C" int wuji_load_tmpfs_kext(void);
++extern "C" int
++wuji_load_tmpfs_kext(void)
++{
++	return (int)OSKext::loadKextWithIdentifier("com.apple.filesystems.tmpfs", false, false);
++}
