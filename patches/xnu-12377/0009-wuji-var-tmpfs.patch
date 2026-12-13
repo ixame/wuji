@@ -25,7 +25,7 @@ index e890c57..26774e2 100644
  	vfs_context_t ctx = vfs_context_kernel();
  	vnode_t vp = NULLVP;
  	char devpath[] = "/dev/wujiufs1";
-@@ -1549,3 +1558,506 @@ wuji_ufs_mount_cryptex(void)
+@@ -1549,3 +1558,508 @@ wuji_ufs_mount_cryptex(void)
  	    mnt_rc, alias_rc, cache_rc);
  	return mnt_rc;
  }
@@ -520,6 +520,7 @@ index e890c57..26774e2 100644
 +	}
 +
 +	(void)mach_vm_deallocate(get_task_map(current_task()), scratch, PAGE_SIZE);
++#if DEVELOPMENT || DEBUG
 +	{
 +		/* Official UniXNU (offline-owner-systemos-mount.patch): dyld bit 3 skips libignition
 +		 * so /sbin/launchd enters LC_MAIN directly instead of stalling in Darwin Ignition. */
@@ -529,6 +530,7 @@ index e890c57..26774e2 100644
 +		commpage_update_dyld_flags(dyld_flags);
 +		printf("wuji_var: set dyld_flags=0x%llx (skip libignition)\n", (unsigned long long)dyld_flags);
 +	}
++#endif
 +	printf("wuji_var: tmpfs /private/var mount rc=%d dirs=%d\n", err, created);
 +	return err;
 +}
