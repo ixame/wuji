@@ -8,3 +8,4 @@ arm64-sleep-hook.patch
 0007-wuji-bsd-apfs.patch
 0008-wuji-mount-cryptex.patch
 0009-wuji-var-tmpfs.patch
+0010-wuji-ipados27-abi.patch

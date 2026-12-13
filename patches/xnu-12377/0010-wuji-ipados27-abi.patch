@@ -1,0 +1,670 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index a4f494d..52c1448 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -4332,6 +4332,42 @@ spawn_posix_cred_adopt(proc_t p,
+  *		Handle posix_spawnattr_t
+  *		Handle posix_spawn_file_actions_t
+  */
++/*
++ * Darwin 26 libsystem passes a 0x100-byte struct _posix_spawnattr. It matches this kernel's layout up to and including
++ * psa_launch_type; psa_sec_flags then became 32 bits at 0xac, a byte at 0xb0 was added (sanitizer use, not supported here),
++ * and every later field moved by 8: crash count 0xb4, throttle timeout 0xb8, kqworkloop soft/hard limits 0xbc/0xc0,
++ * conclave memory limit 0xc4, extension pointers from 0xc8. Read without conversion, the kqworkloop soft limit is the
++ * crash count and every daemon is reported for allocating too many kqworkloops.
++ */
++#define PSA_DARWIN26_SIZE       0x100
++#define PSA_DARWIN26_HEAD       0xc8
++_Static_assert(sizeof(struct _posix_spawnattr) != PSA_DARWIN26_SIZE, "native and Darwin 26 spawn attributes need distinct sizes");
++_Static_assert(offsetof(struct _posix_spawnattr, psa_sec_flags) == 0xaa, "native psa_sec_flags moved");
++_Static_assert(offsetof(struct _posix_spawnattr, psa_crash_count) == 0xac, "native psa_crash_count moved");
++_Static_assert(offsetof(struct _posix_spawnattr, psa_conclave_mem_limit) == 0xbc, "native psa_conclave_mem_limit moved");
++
++static int
++psa_from_darwin26(user_addr_t attrp, struct _posix_spawnattr *psa)
++{
++	uint8_t raw[PSA_DARWIN26_HEAD];
++	uint32_t word;
++	int error;
++
++	if ((error = copyin(attrp, raw, sizeof(raw))) != 0) {
++		return error;
++	}
++	bzero(psa, offsetof(struct _posix_spawnattr, psa_ports));
++	memcpy(psa, raw, offsetof(struct _posix_spawnattr, psa_sec_flags));
++	memcpy(&word, raw + 0xac, sizeof(word));
++	psa->psa_sec_flags = (uint16_t)word;
++	memcpy(&psa->psa_crash_count, raw + 0xb4, sizeof(psa->psa_crash_count));
++	memcpy(&psa->psa_throttle_timeout, raw + 0xb8, sizeof(psa->psa_throttle_timeout));
++	memcpy(&psa->psa_kqworkloop_soft_limit, raw + 0xbc, sizeof(psa->psa_kqworkloop_soft_limit));
++	memcpy(&psa->psa_kqworkloop_hard_limit, raw + 0xc0, sizeof(psa->psa_kqworkloop_hard_limit));
++	memcpy(&psa->psa_conclave_mem_limit, raw + 0xc4, sizeof(psa->psa_conclave_mem_limit));
++	return 0;
++}
++
+ int
+ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ {
+@@ -4452,7 +4488,12 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 			 * This is a bit fragile: <rdar://problem/16427422>
+ 			 */
+ 
+-			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
++			if (px_args.attr_size == PSA_DARWIN26_SIZE) {
++				/* Darwin 26 libsystem layout: convert the fields after psa_launch_type (see psa_from_darwin26). */
++				if ((error = psa_from_darwin26(px_args.attrp, &px_sa)) != 0) {
++					goto bad;
++				}
++			} else if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
+ 				goto bad;
+ 			}
+ 
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index b1ac3ad..7e93e95 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2051,6 +2058,14 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		proc_handle_critical_exit(p, rv);
+ 	}
+ 
++	/* Bring-up: why the home-screen processes exit (the abort message travels in the exit reason). */
++	if (!strcmp(p->p_name, "launchd") || !strcmp(p->p_name, "chronod") || !strcmp(p->p_name, "backboardd") || !strcmp(p->p_name, "SpringBoard") || !strcmp(p->p_name, "WindowServer") || !strcmp(p->p_name, "PurpleBuddy") || !strcmp(p->p_name, "UserEventAgent")) {
++		char *desc = p->p_exit_reason ? exit_reason_get_string_desc(p->p_exit_reason) : NULL;
++		printf("wuji-exit: %s[%d] status 0x%x reason ns %u code 0x%llx: %s\n", p->p_name, proc_getpid(p), rv,
++		    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
++		    p->p_exit_reason ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL, desc ? desc : "(no description)");
++	}
++
+ 	if (task) {
+ 		corpse_source = vm_map_is_corpse_source(get_task_map(task));
+ 	}
+
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+index 20d071c..7b0e929 100644
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1920,7 +1920,13 @@ found:
+ 	lck_rw_done(&sysctl_geometry_lock);
+ 
+ #if CONFIG_MACF
+-	if (!from_kernel) {
++	/*
++	 * Reading the page size (hw.pagesize, which getpagesize() and sysconf(_SC_PAGESIZE) ask) is left to everyone: the GPU's
++	 * userspace -- the Metal plugin, its Vulkan bridge and driver -- sizes its mappings by it inside WebKit's GPU process, whose
++	 * sandbox refuses the read, and a page size of -1 refused every IOSurface it was to draw into.
++	 */
++	const bool page_size_read = namelen == 2 && name[0] == CTL_HW && name[1] == HW_PAGESIZE && req->newptr == USER_ADDR_NULL;
++	if (!from_kernel && !page_size_read) {
+ 		error = mac_system_check_sysctlbyname(kauth_cred_get(),
+ 		    namestring,
+ 		    name,
+diff --git a/bsd/kern/lockdown_mode.c b/bsd/kern/lockdown_mode.c
+index 1c104b3..324460f 100644
+--- a/bsd/kern/lockdown_mode.c
++++ b/bsd/kern/lockdown_mode.c
+@@ -83,6 +83,22 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, lockdown_mode_init_async);
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, lockdown_mode_init);
+ #endif
+ 
++int get_lockdown_mode_state(void);
++
++/*
++ * Darwin 26 libsystem reads Lockdown Mode through this name (os_lockdown_mode_enabled aborts when the
++ * lookup fails). It reports the same state once lockdown_mode_init has run.
++ */
++static int
++sysctl_lockdown_mode_state_public SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int state = get_lockdown_mode_state();
++	return SYSCTL_OUT(req, &state, sizeof(state));
++}
++SYSCTL_PROC(_security_mac, OID_AUTO, lockdown_mode_state_public, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_lockdown_mode_state_public, "I", "Lockdown Mode state");
++
+ int
+ get_lockdown_mode_state(void)
+ {
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 75816a5..0e222bf 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -105,6 +105,7 @@
+ #include <sys/user.h>
+ #include <sys/lockf.h>
+ #include <sys/xattr.h>
++#include <pexpert/pexpert.h>
+ #include <sys/kdebug.h>
+ #include <vfs/vfs_disk_conditioner.h>
+ 
+@@ -3738,6 +3739,65 @@ VNOP_CREATE(vnode_t dvp, vnode_t * vpp, struct componentname * cnp, struct vnode
+ 	return _err;
+ }
+ 
++/*
++ * Data protection on a volume without content protection (a UniXNU owner Data volume is an unencrypted APFS volume, MNT_CPROTECT
++ * clear). APFS answers class 0 ("none") for every file there and keeps no class a caller sets, so a daemon that sets one and checks
++ * it back never sees it: PosterBoard creates its poster data store with NSFileProtectionNone (class D), finds the class missing,
++ * judges the store not viable and has no wallpaper. With boot-arg owner-dataprotect=1 a writable volume without content
++ * protection keeps the class a caller sets in an extended attribute, and a file without one reads as class D, which is what an
++ * unencrypted file is. Nothing is encrypted either way.
++ */
++#define NATIVE_DATAPROTECT_XATTR "com.unixnu.dataprotect-class"
++#define NATIVE_DATAPROTECT_CLASS_D 4
++
++static int
++native_dataprotect_emulated(vnode_t vp)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		uint32_t value = 0;
++		enabled = PE_parse_boot_argn("owner-dataprotect", &value, sizeof(value)) && value == 1;
++	}
++	mount_t mp = vnode_mount(vp);
++	return enabled && mp != NULL && !(vfs_flags(mp) & MNT_CPROTECT) && !vfs_isrdonly(mp) &&
++	       (vnode_isreg(vp) || vnode_isdir(vp));
++}
++
++static void
++native_dataprotect_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++{
++	uint32_t class = 0;
++	size_t size = sizeof(class);
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (uio == NULL) {
++		return;
++	}
++	uio_addiov(uio, CAST_USER_ADDR_T(&class), sizeof(class));
++	if (vn_getxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, &size, XATTR_NOSECURITY, ctx) != 0 || class == 0 || class > 7) {
++		class = NATIVE_DATAPROTECT_CLASS_D;
++	}
++	uio_free(uio);
++	vap->va_dataprotect_class = class;
++	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++}
++
++/* Keeps the class asked for and takes it out of what the file system is asked to set (which would only drop it). */
++static void
++native_dataprotect_setattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++{
++	uint32_t class = vap->va_dataprotect_class;
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	if (uio == NULL) {
++		return;
++	}
++	uio_addiov(uio, CAST_USER_ADDR_T(&class), sizeof(class));
++	if (vn_setxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, XATTR_NOSECURITY, ctx) == 0) {
++		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
++	uio_free(uio);
++}
++
+ #if 0
+ /*
+ *#
+@@ -3925,6 +3985,9 @@ VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+ 
+ 	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(getattr, vnode_t, vp);
++	if (_err == 0 && VATTR_IS_ACTIVE(vap, va_dataprotect_class) && native_dataprotect_emulated(vp)) {
++		native_dataprotect_getattr(vp, vap, ctx);
++	}
+ 
+ 	return _err;
+ }
+@@ -3953,6 +4016,12 @@ VNOP_SETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+ 	a.a_vap = vap;
+ 	a.a_context = ctx;
+ 
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) && native_dataprotect_emulated(vp)) {
++		native_dataprotect_setattr(vp, vap, ctx);
++		if (vap->va_active == 0) {
++			return 0;
++		}
++	}
+ 	_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(setattr, vnode_t, vp);
+ 
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 930dac3..ab2489f 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2575,8 +2575,9 @@ map_with_linking_np(
+ 	}
+ 
+ 	/* some older devs have s/w page size > h/w page size, no need to support them */
+-	if (info_hdr->mwli_page_size != PAGE_SIZE) {
+-		/* no printf, since this is expected on some devices */
++	if (info_hdr->mwli_page_size != PAGE_SIZE && info_hdr->mwli_page_size != (4 * PAGE_SIZE)) {
++		printf("%s: [%d(%s)]: mwli_page_size(0x%x) != PAGE_SIZE(0x%lx) -- MWL rejected\n",
++		    __func__, proc_getpid(p), p->p_comm, info_hdr->mwli_page_size, (unsigned long)PAGE_SIZE);
+ 		kr = KERN_INVALID_ARGUMENT;
+ 		goto done;
+ 	}
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 0d9c70a..f256633 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4391,6 +4391,10 @@ native_sandbox_grant(IOService * service)
+ 	if (!list) {
+ 		return false;
+ 	}
++	/* "*": every process that opens the service (the GPU: every Metal client runs the driver's plugin, no name list). */
++	if (list->isEqualTo("*")) {
++		return true;
++	}
+ 	proc_selfname(name, sizeof(name));
+ 	for (const char * at = list->getCStringNoCopy(); *at;) {
+ 		size_t length = 0;
+@@ -4407,6 +4411,15 @@ native_sandbox_grant(IOService * service)
+ 	return false;
+ }
+ 
++/* The kobject filter grant (osfmk/device/iokit_rpc.c native_kobj_map_grant): the native GPU driver's user client only. */
++extern "C" boolean_t native_adreno_connect_granted(io_object_t obj);
++extern "C" boolean_t
++native_adreno_connect_granted(io_object_t obj)
++{
++	IOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);
++	return client && 0 == strcmp(client->getMetaClass()->getClassName(), "AGXDeviceUserClient");
++}
++
+ kern_return_t
+ is_io_service_open_extended(
+ 	io_object_t _service,
+@@ -6925,7 +6938,8 @@ native_mobile_graphics_client_probe(void)
+ 		native_mobile_graphics_client_meta = (uintptr_t)client->getMetaClass();
+ 		native_mobile_graphics_client_size = client->getMetaClass()->getClassSize();
+ 		native_mobile_graphics_client_init = client->init();
+-		if (native_mobile_graphics_client_init) {
++		/* An IOUserClient2022 (iPadOS 27) takes only the opaque-argument externalMethod: skip the old-form selector check. */
++		if (native_mobile_graphics_client_init && !OSDynamicCast(IOUserClient2022, client)) {
+ 			IOExternalMethodArguments arguments = {};
+ 			const uint32_t selectors[] = {90, 0x80000000U, ~0U};
+ 			for (unsigned i = 0; i < 3; i++) {
+diff --git a/osfmk/device/iokit_rpc.c b/osfmk/device/iokit_rpc.c
+index fd3e49e..64bcd3f 100644
+--- a/osfmk/device/iokit_rpc.c
++++ b/osfmk/device/iokit_rpc.c
+@@ -125,6 +125,25 @@ iokit_lookup_connect_port(ipc_port_t port)
+ 	return iokit_lookup_io_object(port, IKOT_IOKIT_CONNECT);
+ }
+ 
++/* io_connect_map_memory_into_task (2863) and io_connect_unmap_memory_from_task (2864) on the native GPU driver's user client:
++ * allowed past the sandbox's kobject filter (ipc_kobject_server_internal). Any other routine or object: false. */
++extern boolean_t native_adreno_connect_granted(io_object_t obj);
++boolean_t native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
++boolean_t
++native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id)
++{
++	if ((msgh_id != 2863 && msgh_id != 2864) || !IP_VALID(port) || ip_type(port) != IKOT_IOKIT_CONNECT) {
++		return FALSE;
++	}
++	io_object_t obj = iokit_lookup_connect_port(port);
++	if (!obj) {
++		return FALSE;
++	}
++	boolean_t granted = native_adreno_connect_granted(obj);
++	iokit_remove_connect_reference(obj);
++	return granted;
++}
++
+ MIGEXTERN io_object_t
+ iokit_lookup_ident_port(ipc_port_t port)
+ {
+diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
+index d4272a1..fb9b778 100644
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -129,6 +129,8 @@
+ #include <ipc/ipc_kmsg.h>
+ #include <ipc/ipc_policy.h>
+ #include <ipc/ipc_port.h>
++
++extern boolean_t native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
+ #include <ipc/ipc_voucher.h>
+ #include <kern/sync_sema.h>
+ #include <kern/work_interval.h>
+@@ -562,10 +564,13 @@ ipc_kobject_server_internal(
+ 	int idx = ptr->kobjidx;
+ 	uint8_t *filter_mask = task_get_mach_kobj_filter_mask(curtask);
+ 
+-	/* Check kobject mig filter mask, if exists. */
++	/* Check kobject mig filter mask, if exists. The native GPU driver's own user client is mapped and unmapped by its
++	 * sandboxed Metal clients (iconservicesagent, the poster extensions), which the original profiles never let reach
++	 * io_connect_map_memory_into_task: native_kobj_map_grant lets those two routines through for that client only. */
+ 	if (filter_mask != NULL &&
+ 	    (idx == KOBJ_IDX_NOT_SET || !bitstr_test(filter_mask, idx)) &&
+-	    mac_task_kobj_msg_evaluate != NULL) {
++	    mac_task_kobj_msg_evaluate != NULL &&
++	    !native_kobj_map_grant(port, request_msgh_id)) {
+ 		/* No index registered by Sandbox, or not in filter mask: evaluate policy. */
+ 		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
+ 		    request_msgh_id, idx);
+diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
+index d3cd6e8..a8ba8cf 100644
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -145,12 +145,12 @@ const struct memory_object_pager_ops dyld_pager_ops = {
+ 
+ /* funciton that calculates delta pointer that remains within the same page by using nospec ISA */
+ static inline bool
+-_delta_ptr_within_page_nospec(uint64_t ** __nonnull ptr, uint64_t deltaByteCount, bool *crossing_page, uintptr_t userVA)
++_delta_ptr_within_page_nospec(uint64_t ** __nonnull ptr, uint64_t deltaByteCount, bool *crossing_page, uintptr_t userVA, unsigned int page_shift)
+ {
+-	uintptr_t old_page = (uintptr_t)*ptr >> PAGE_SHIFT;
+-	uintptr_t new_page = ((uintptr_t)*ptr + deltaByteCount) >> PAGE_SHIFT;
++	uintptr_t old_page = (uintptr_t)*ptr >> page_shift;
++	uintptr_t new_page = ((uintptr_t)*ptr + deltaByteCount) >> page_shift;
+ 	uint64_t  nospec_delta = deltaByteCount;
+-	uintptr_t page_offset = (uintptr_t)*ptr & PAGE_MASK;
++	uintptr_t page_offset = (uintptr_t)*ptr & ((1UL << page_shift) - 1);
+ #if __arm64__
+ 	bool      nospec_delta_valid = false;
+ 	SPECULATION_GUARD_ZEROING_XXX(
+@@ -372,7 +372,8 @@ fixupPage64(
+ 	struct mwl_info_hdr                   *hdr = (struct mwl_info_hdr *)link_info;
+ 	uint64_t                              *bindsArray  = (uint64_t *)((uintptr_t)hdr + hdr->mwli_binds_offset);
+ 	uint16_t                              firstStartOffset = segInfo->page_start[pageIndex];
+-	vm_offset_t                           end_contents = contents + PAGE_SIZE;
++	vm_offset_t                           end_contents = contents + segInfo->page_size;
++	unsigned int                          page_shift = __builtin_ctz((uint32_t)segInfo->page_size);
+ 	//  For DYLD_CHAINED_PTR_64 (arm64 and x86_64) and DYLD_CHAINED_PTR_32 (arm64_32) the stride is always 4
+ 	uint64_t                              step_multiplier = 4; // 4-byte stride
+ 	/*
+@@ -428,7 +429,7 @@ fixupPage64(
+ 		}
+ 		/* shifts chain to a delta, chain cannot be used to access outside of page speculatively after this point */
+ 		bool crossing_page = false;
+-		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA);
++		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA, page_shift);
+ 		if (crossing_page) {
+ 			return KERN_FAILURE;
+ 		}
+@@ -585,11 +586,19 @@ signPointer(
+ 	switch (key) {
+ 	case ptrauth_key_asia:
+ 	case ptrauth_key_asda:
+ 		if (pager->dyld_a_key == 0 || arm_user_jop_disabled()) {
+ 			*signedAddr = unsignedAddr;
+ 		} else {
+ 			*signedAddr = (uintptr_t)pmap_sign_user_ptr((void *)unsignedAddr, key, extendedDiscriminator, pager->dyld_a_key);
+ 		}
++		static int sheng_sign_logged = 0;
++		if (!sheng_sign_logged) {
++			sheng_sign_logged = 1;
++			printf("sheng-sign: unsignedAddr=0x%llx key=%d addrDiv=%d diversity=0x%x disc=0x%llx a_key=0x%llx result=0x%llx\n",
++			    (unsigned long long)unsignedAddr, key, addrDiv, diversity,
++			    (unsigned long long)extendedDiscriminator, (unsigned long long)pager->dyld_a_key,
++			    (unsigned long long)*signedAddr);
++		}
+ 		break;
+ 
+ 	default:
+@@ -619,7 +628,8 @@ fixupPageAuth64(
+ 	uint32_t             link_info_size = pager->dyld_link_info_size;
+ 	struct mwl_info_hdr  *hdr = (struct mwl_info_hdr *)link_info;
+ 	uint64_t             *bindsArray = (uint64_t*)((uintptr_t)link_info + hdr->mwli_binds_offset);
+-	vm_offset_t          end_contents = contents + PAGE_SIZE;
++	vm_offset_t          end_contents = contents + segInfo->page_size;
++	unsigned int         page_shift = __builtin_ctz((uint32_t)segInfo->page_size);
+ 	bool                 valid_chain = false;
+ 	uint64_t             step_multiplier = 8; // always 8-bytes stride for arm64e pages
+ 
+@@ -664,6 +674,12 @@ fixupPageAuth64(
+ 		/* delta that can be used speculatively */
+ 		delta = (value >> 51) & 0x7FF;
+ 		delta *= step_multiplier;
++		static int sheng_fixup64_logged = 0;
++		if (sheng_fixup64_logged < 12) {
++			printf("sheng-chain[%d]: off=0x%llx value=0x%llx\n",
++			    sheng_fixup64_logged, (unsigned long long)((uintptr_t)chain - contents), (unsigned long long)value);
++			sheng_fixup64_logged++;
++		}
+ 		bool isAuth = (value & 0x8000000000000000ULL);
+ 		bool isBind = (value & 0x4000000000000000ULL);
+ 		if (isAuth) {
+@@ -719,7 +735,7 @@ fixupPageAuth64(
+ 			}
+ 		}
+ 		bool crossing_page = false;;
+-		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA);
++		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA, page_shift);
+ 
+ 		if (crossing_page) {
+ 			return KERN_FAILURE;
+@@ -742,7 +758,8 @@ fixupCachePageAuth64(
+ 	void                 *link_info = pager->dyld_link_info;
+ 	uint32_t             link_info_size = pager->dyld_link_info_size;
+ 	struct mwl_info_hdr  *hdr = (struct mwl_info_hdr *)link_info;
+-	vm_offset_t          end_contents = contents + PAGE_SIZE;
++	vm_offset_t          end_contents = contents + segInfo->page_size;
++	unsigned int         page_shift = __builtin_ctz((uint32_t)segInfo->page_size);
+ 	bool                 valid_chain = false;
+ 	uint64_t             step_multiplier = 8; // always 8-bytes stride for arm64e
+ 
+@@ -786,6 +803,13 @@ fixupCachePageAuth64(
+ 		/* delta that can be used speculatively */
+ 		delta = (value >> 52) & 0x7FF;
+ 		delta *= step_multiplier;
++		static int sheng_fixup_logged = 0;
++		if (!sheng_fixup_logged) {
++			sheng_fixup_logged = 1;
++			printf("sheng-fixup: value=0x%llx image_address=0x%llx slide=0x%llx startOff=0x%x pageIndex=%u userVA=0x%llx\n",
++			    (unsigned long long)value, (unsigned long long)hdr->mwli_image_address,
++			    (unsigned long long)hdr->mwli_slide, firstStartOffset, pageIndex, (unsigned long long)userVA);
++		}
+ 		bool isAuth = (value & 0x8000000000000000ULL);
+ 		if (isAuth) {
+ 			bool        addrDiv = ((value & (1ULL << 50)) != 0);
+@@ -806,7 +830,7 @@ fixupCachePageAuth64(
+ 			*chain = target + high8;
+ 		}
+ 		bool crossing_page = false;
+-		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA);
++		valid_chain = _delta_ptr_within_page_nospec(&chain, delta, &crossing_page, (uintptr_t)userVA, page_shift);
+ 		if (crossing_page) {
+ 			return KERN_FAILURE;
+ 		}
+@@ -865,7 +889,14 @@ fixup_page(
+ 		segEndAddress = segStartAddress + seg->page_count * seg->page_size;
+ 		if (segStartAddress <= userVA && userVA < segEndAddress) {
+ 			segInfo = seg;
+-			pageIndex = (uint32_t)(userVA - segStartAddress) / PAGE_SIZE;
++			pageIndex = (uint32_t)(userVA - segStartAddress) / seg->page_size;
++			static int sheng_mwl_logged = 0;
++			if (!sheng_mwl_logged) {
++				sheng_mwl_logged = 1;
++				printf("sheng-mwl: fmt=0x%x hdr_page_size=0x%x seg_page_size=0x%x seg_count=%u pageIndex=%u userVA=0x%llx segStart=0x%llx\n",
++				    hdr->mwli_pointer_format, hdr->mwli_page_size, seg->page_size, seg->page_count, pageIndex,
++				    (unsigned long long)userVA, (unsigned long long)segStartAddress);
++			}
+ 
+ 			/* ensure seg->size fits in link_info_size */
+ 			if ((uintptr_t)seg + seg->size > (uintptr_t)link_info + link_info_size) {
+@@ -954,6 +985,82 @@ fixup_page(
+ 	return KERN_SUCCESS;
+ }
+ 
++/*
++ * Fault one backing page into a kernel buffer (mirrors shared_region_pager_peek).
++ * Used when the fixup page size exceeds PAGE_SIZE so the full fixup page can be assembled.
++ */
++static kern_return_t
++dyld_pager_peek(
++	vm_object_t                    object,
++	vm_object_offset_t             backing_offset,
++	void                           *buffer,
++	struct vm_object_fault_info    *fault_info)
++{
++	vm_page_t page, top_page;
++	vm_prot_t prot;
++	kern_return_t error_code;
++	vm_fault_return_t vmfr;
++	/* The caller's fault_info may have been mutated by the page's own fault (shadow offset); fault the peeked page at its own range. */
++	struct vm_object_fault_info local_fault = *fault_info;
++	local_fault.lo_offset = backing_offset;
++	local_fault.hi_offset = backing_offset + PAGE_SIZE;
++
++retry:
++	vm_page_grab_prime();
++	vm_object_lock(object);
++	vm_object_paging_begin(object);
++	error_code = 0;
++	prot = VM_PROT_READ;
++	page = VM_PAGE_NULL;
++	vmfr = vm_fault_page(object, backing_offset, VM_PROT_READ, FALSE, FALSE, &prot, &page, &top_page, NULL,
++	    &error_code, FALSE, &local_fault, NULL);
++	switch (vmfr) {
++	case VM_FAULT_SUCCESS:
++		break;
++	case VM_FAULT_RETRY:
++		goto retry;
++	case VM_FAULT_MEMORY_SHORTAGE:
++		if (vm_page_wait(local_fault.interruptible)) {
++			goto retry;
++		}
++		return KERN_RESOURCE_SHORTAGE;
++	case VM_FAULT_SUCCESS_NO_VM_PAGE:
++		vm_object_paging_end(object);
++		vm_object_unlock(object);
++		return KERN_MEMORY_ERROR;
++	default:
++		return KERN_MEMORY_ERROR;
++	}
++	vm_object_t page_object = VM_PAGE_OBJECT(page);
++	const void *source = (const void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT);
++	if (page_object->code_signed) {
++		vm_page_validate_cs_mapped(page, PAGE_SIZE, 0, source);
++	}
++	const bool tainted = page->vmp_cs_tainted;
++	if (!tainted) {
++		bcopy(source, buffer, PAGE_SIZE);
++	}
++	static int sheng_peek_logged = 0;
++	if (sheng_peek_logged < 8) {
++		uint64_t first8 = 0;
++		memcpy(&first8, buffer, sizeof(first8));
++		printf("sheng-peek[%d]: off=0x%llx tainted=%d first8=0x%llx pnum=0x%x page_obj=%p top_obj=%p\n",
++		    sheng_peek_logged, (unsigned long long)backing_offset, tainted, (unsigned long long)first8,
++		    (unsigned int)VM_PAGE_GET_PHYS_PAGE(page), (void *)page_object, (void *)VM_PAGE_OBJECT(top_page));
++		sheng_peek_logged++;
++	}
++	vm_page_wakeup_done(page_object, page);
++	vm_object_paging_end(page_object);
++	vm_object_unlock(page_object);
++	if (top_page != VM_PAGE_NULL) {
++		vm_object_lock(object);
++		VM_PAGE_FREE(top_page);
++		vm_object_paging_end(object);
++		vm_object_unlock(object);
++	}
++	return tainted ? KERN_CODESIGN_ERROR : KERN_SUCCESS;
++}
++
+ /*
+  * dyld_pager_data_request()
+  *
+@@ -991,6 +1098,10 @@ dyld_pager_data_request(
+ 	struct mwl_info_hdr     *hdr;
+ 	uint32_t                r;
+ 	uint64_t                userVA;
++	uint32_t                mwli_page_size;
++	void                   *fixup_buffer = NULL;
++	void                   *fixup_alloc = NULL;
++	uint32_t                i;
+ 
+ 	fault_info.stealth = TRUE;
+ 	fault_info.io_sync = FALSE;
+@@ -1003,6 +1114,7 @@ dyld_pager_data_request(
+ 	assert(os_ref_get_count_raw(&pager->dyld_ref_count) > 1); /* pager is alive */
+ 	assert(pager->dyld_is_mapped); /* pager is mapped */
+ 	hdr = (struct mwl_info_hdr *)pager->dyld_link_info;
++	mwli_page_size = hdr->mwli_page_size;
+ 
+ 	/*
+ 	 * Gather in a UPL all the VM pages requested by VM.
+@@ -1041,6 +1153,20 @@ dyld_pager_data_request(
+ 	assert(src_top_object != VM_OBJECT_NULL);
+ 	vm_object_reference(src_top_object); /* keep the source object alive */
+ 
++	/*
++	 * 16 KiB fixup pages on a 4 KiB kernel: assemble the whole fixup page in a scratch
++	 * buffer, apply the chain once, then copy out the requested 4 KiB part.
++	 */
++	if (mwli_page_size > PAGE_SIZE) {
++		/* The chain walk finds page boundaries from the buffer address, so align it to the fixup page size. */
++		fixup_alloc = kalloc_data(2 * (vm_size_t)mwli_page_size, Z_WAITOK);
++		if (fixup_alloc == NULL) {
++			retval = KERN_RESOURCE_SHORTAGE;
++			goto done;
++		}
++		fixup_buffer = (void *)(((uintptr_t)fixup_alloc + mwli_page_size - 1) & ~((uintptr_t)mwli_page_size - 1));
++	}
++
+ 	/*
+ 	 * Fill in the contents of the pages requested by VM.
+ 	 */
+@@ -1164,6 +1290,16 @@ retry_src_fault:
+ 		 */
+ 		bcopy((const char *)src_vaddr, (char *)dst_vaddr, PAGE_SIZE);
+ 
++		static int sheng_src_logged = 0;
++		if (sheng_src_logged < 4) {
++			uint64_t src8 = 0;
++			memcpy(&src8, (const void *)src_vaddr, sizeof(src8));
++			printf("sheng-src[%d]: off=0x%llx src8=0x%llx src_pnum=0x%x\n",
++			    sheng_src_logged, (unsigned long long)(offset + cur_offset), (unsigned long long)src8,
++			    (unsigned int)VM_PAGE_GET_PHYS_PAGE(src_page));
++			sheng_src_logged++;
++		}
++
+ 		/*
+ 		 * Figure out what the original user virtual address was, based on the offset.
+ 		 */
+@@ -1187,6 +1323,34 @@ retry_src_fault:
+ 				panic("%s(): Range not found for offset 0x%llx", __func__, (long long)cur_offset);
+ 			}
+ 			retval = KERN_FAILURE;
++		} else if (mwli_page_size > PAGE_SIZE) {
++			/* Assemble the whole fixup page, apply the chain once, copy out the requested part. */
++			vm_object_offset_t page_off = offset + cur_offset;
++			vm_object_offset_t base_off = page_off & ~(vm_object_offset_t)(mwli_page_size - 1);
++			uint32_t part = (uint32_t)((page_off - base_off) / PAGE_SIZE);
++			uint64_t base_userVA = userVA - (uint64_t)(page_off - base_off);
++
++			/* The current page's source is already faulted and still mapped; fill the rest by peeking. */
++			bcopy((const char *)src_vaddr, (char *)fixup_buffer + (vm_offset_t)part * PAGE_SIZE, PAGE_SIZE);
++			retval = KERN_SUCCESS;
++			for (i = 0; i < mwli_page_size / PAGE_SIZE; ++i) {
++				if (i == part) {
++					continue;
++				}
++				kr = dyld_pager_peek(src_top_object, base_off + (vm_object_offset_t)i * PAGE_SIZE,
++				    (char *)fixup_buffer + (vm_offset_t)i * PAGE_SIZE, &fault_info);
++				if (kr != KERN_SUCCESS) {
++					retval = kr;
++					break;
++				}
++			}
++			if (retval == KERN_SUCCESS) {
++				if (fixup_page((vm_offset_t)fixup_buffer, base_userVA, pager) != KERN_SUCCESS) {
++					retval = KERN_FAILURE;
++				} else {
++					bcopy((const char *)fixup_buffer + (vm_offset_t)part * PAGE_SIZE, (char *)dst_vaddr, PAGE_SIZE);
++				}
++			}
+ 		} else if (fixup_page(dst_vaddr, userVA, pager) != KERN_SUCCESS) {
+ 			/* KDBG / printf was done under fixup_page() */
+ 			retval = KERN_FAILURE;
+@@ -1253,6 +1417,9 @@ done:
+ 	if (src_top_object != VM_OBJECT_NULL) {
+ 		vm_object_deallocate(src_top_object);
+ 	}
++	if (fixup_alloc != NULL) {
++		kfree_data(fixup_alloc, 2 * (vm_size_t)mwli_page_size);
++	}
+ 	return retval;
+ }
+ 
