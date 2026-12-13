@@ -25,7 +25,7 @@ index e890c57..26774e2 100644
  	vfs_context_t ctx = vfs_context_kernel();
  	vnode_t vp = NULLVP;
  	char devpath[] = "/dev/wujiufs1";
-@@ -1549,3 +1558,508 @@ wuji_ufs_mount_cryptex(void)
+@@ -1549,3 +1558,553 @@ wuji_ufs_mount_cryptex(void)
  	    mnt_rc, alias_rc, cache_rc);
  	return mnt_rc;
  }
@@ -57,9 +57,11 @@ index e890c57..26774e2 100644
 +	if (err != 0 || vp == NULLVP) {
 +		return err ? err : EIO;
 +	}
-+	int resid = (int)len;
-+	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, 0,
-+	    UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (len > 0) {
++		int resid = (int)len;
++		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, 0,
++		    UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	}
 +	if (err == 0) {
 +		struct vnode_attr va;
 +		VATTR_INIT(&va);
@@ -454,6 +456,49 @@ index e890c57..26774e2 100644
 +			    sb_plist, sizeof(sb_plist) - 1, 501, 501, 0600, ctx);
 +			(void)wuji_write_file_bytes("/private/var/mobile/Library/Preferences/com.apple.migration.plist",
 +			    mig_plist, sizeof(mig_plist) - 1, 501, 501, 0600, ctx);
++			/* Official UniXNU BootWatchdogPolicy.c: disable watchdogd (prevents BRK #1 panic
++			 * without hardware IOWatchdog) and lite=1 background/iCloud/radio daemons, plus
++			 * empty disabled.migrated marker required by modern launchd override loader. */
++			static const char disabled_plist[] =
++			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++			    "<plist version=\"1.0\"><dict>"
++			    "<key>com.apple.watchdogd</key><true/>"
++			    "<key>com.apple.identityservicesd</key><true/>"
++			    "<key>com.apple.locationd</key><true/>"
++			    "<key>com.apple.CommCenter</key><true/>"
++			    "<key>com.apple.photoanalysisd</key><true/>"
++			    "<key>com.apple.mediaanalysisd</key><true/>"
++			    "<key>com.apple.mediastream.mstreamd</key><true/>"
++			    "<key>com.apple.icloud.searchpartyd</key><true/>"
++			    "<key>com.apple.findmy.findmybeaconingd</key><true/>"
++			    "<key>com.apple.familycircled</key><true/>"
++			    "<key>com.apple.financed</key><true/>"
++			    "<key>com.apple.softwareupdateservicesd</key><true/>"
++			    "<key>com.apple.ndoagent</key><true/>"
++			    "<key>com.apple.biomesyncd</key><true/>"
++			    "<key>com.apple.email.maild</key><true/>"
++			    "<key>com.apple.amsengagementd</key><true/>"
++			    "<key>com.apple.adid</key><true/>"
++			    "<key>com.apple.eyereliefd</key><true/>"
++			    "<key>com.apple.fairplayd.A2</key><true/>"
++			    "<key>com.apple.passd</key><true/>"
++			    "<key>com.apple.mobile.obliteration</key><true/>"
++			    "<key>com.apple.coreduetd</key><true/>"
++			    "<key>com.apple.PerfPowerServices</key><true/>"
++			    "<key>com.apple.PerfPowerServicesExtended</key><true/>"
++			    "<key>com.apple.perfpowermetricd</key><true/>"
++			    "<key>com.apple.siriinferenced</key><true/>"
++			    "<key>com.apple.siriknowledged</key><true/>"
++			    "<key>com.apple.siriactionsd</key><true/>"
++			    "<key>com.apple.duetexpertd</key><true/>"
++			    "<key>com.apple.modelcatalogd</key><true/>"
++			    "<key>com.apple.cameracaptured</key><true/>"
++			    "</dict></plist>\n";
++			(void)wuji_write_file_bytes("/private/var/db/com.apple.xpc.launchd/disabled.plist",
++			    disabled_plist, sizeof(disabled_plist) - 1, 0, 0, 0644, ctx);
++			(void)wuji_write_file_bytes("/private/var/db/com.apple.xpc.launchd/disabled.migrated",
++			    "", 0, 0, 0, 0644, ctx);
 +		}
 +
 +	/* Mount 4 MiB tmpfs on /private/preboot -> mkdir Cryptexes/OS -> mount /dev/wujiufs1 there,

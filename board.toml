@@ -23,7 +23,7 @@ archives = [
   "build-libpthread-kernel.py",
   "component:AppleKeyStoreState",
   "build-wuji-legacy-display-27.py",
-  "build-fileset-release-reference.py --tree . --lto",
+  "build-wuji-fileset-ref.py --tree . --lto",
 ]
 
 [device_tree]

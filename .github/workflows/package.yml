@@ -52,21 +52,21 @@ jobs:
           path: UniXNU
           submodules: recursive
 
-      - name: Check out uefi-wuji (same-repo branch)
+      - name: Check out uefi-wuji (same-repo branch, shallow)
         if: inputs.uefi_repo == ''
         uses: actions/checkout@v4
         with:
           ref: uefi-wuji
           path: uefi-wuji
-          submodules: recursive
+          submodules: false
 
-      - name: Check out external uefi-wuji repo
+      - name: Check out external uefi-wuji repo (shallow)
         if: inputs.uefi_repo != ''
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.uefi_repo }}
           path: uefi-wuji
-          submodules: recursive
+          submodules: false
           token: ${{ secrets.UEFI_REPO_TOKEN || github.token }}
 
       - name: Install build tools
@@ -96,6 +96,7 @@ jobs:
             wuji-feeds-ipsw-${{ inputs.os }}-
 
       - name: Cache UEFI build output
+        id: uefi-cache
         uses: actions/cache@v4
         with:
           path: uefi-wuji/Build
@@ -103,12 +104,18 @@ jobs:
           restore-keys: |
             wuji-uefi-build-
 
+      - name: Init uefi-wuji submodules only on UEFI cache miss
+        if: steps.uefi-cache.outputs.cache-hit != 'true'
+        working-directory: uefi-wuji
+        run: git submodule update --init --recursive --depth 1
+
       - name: Cache XNU release fileset-reference
         uses: actions/cache@v4
         with:
-          path: UniXNU/out/wuji/ipados-27.0.1-24A446/wuji_ipados27/tree/build/xnu/fileset-reference
-          key: wuji-xnu-ref-${{ inputs.os }}-${{ hashFiles('UniXNU/profiles/arch/arm64e/patches/xnu/series', 'UniXNU/profiles/os/ipados-27.0.1-24A446/patches/xnu/series') }}
+          path: UniXNU/out/wuji/ipados-27.0.1-24A446/wuji_ipados27/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
+          key: wuji-xnu-ref-bin-${{ inputs.os }}-${{ hashFiles('UniXNU/profiles/arch/arm64e/patches/xnu/series', 'UniXNU/profiles/os/ipados-27.0.1-24A446/patches/xnu/series') }}
           restore-keys: |
+            wuji-xnu-ref-bin-${{ inputs.os }}-
             wuji-xnu-ref-${{ inputs.os }}-
 
       - name: Validate platform seed secret
