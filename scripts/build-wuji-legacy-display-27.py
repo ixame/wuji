@@ -384,6 +384,21 @@ extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
+
+// Stubs for optional GPU/DPU/trace weak_import hooks (arm64e ld64 requires concrete targets for signed auth_ptr slots)
+extern "C" bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
+extern "C" bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
+extern "C" bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, void *) { return false; }
+extern "C" void native_adreno_register_display_wake(void (*)(void *), void *) {}
+extern "C" void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool, uint64_t) {}
+extern "C" void native_adreno_disarm_display_watch(void) {}
+extern "C" int native_gpu_trace_enabled(void) { return 0; }
+extern "C" void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
+extern "C" uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
+extern "C" volatile uint32_t native_ufs_dpu_state = 0;
+extern "C" const unsigned native_legacy_request_layout[6] = {
+    {R['rect0']}, {R['rect1']}, {R['masks']}, {R['options']}, {R['surface']}, {R['swap_id']}
+};
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 # The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
