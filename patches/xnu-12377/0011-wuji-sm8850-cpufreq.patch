@@ -13,11 +13,12 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
 --- a/osfmk/conf/files.arm64
 +++ b/osfmk/conf/files.arm64
-@@ -42,3 +42,4 @@ osfmk/arm64/amcc_rorgn_pv_ctrr.c optional nos_arm_asm apple_amcc
+@@ -41,5 +41,6 @@ osfmk/arm64/amcc_rorgn_common.c optional nos_arm_asm apple_amcc
+ osfmk/arm64/amcc_rorgn_pv_ctrr.c optional nos_arm_asm apple_amcc
  osfmk/arm64/bcopy.s standard
  osfmk/arm64/bzero.s standard
- osfmk/arm/caches.c		standard
 +osfmk/arm/wuji_cpu_idle.c	standard
+ osfmk/arm/caches.c		standard
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
