@@ -384,6 +384,7 @@ extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
+extern "C" int boot_kthread_report_nth(const char *, unsigned, char *, unsigned, char *, unsigned) { return 0; }
 
 // Stubs for optional GPU/DPU/trace weak_import hooks (arm64e ld64 requires concrete targets for signed auth_ptr slots)
 extern "C" bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
