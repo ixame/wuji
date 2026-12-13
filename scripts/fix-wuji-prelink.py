@@ -133,8 +133,11 @@ def splice_boot_img(boot_img: Path, payload_img: Path):
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--splice":
+        splice_boot_img(Path(sys.argv[2]), Path(sys.argv[3]))
+        return
     if len(sys.argv) < 2:
-        sys.exit("usage: fix-wuji-prelink.py <kernel.macho> [boot.img payload.img]")
+        sys.exit("usage: fix-wuji-prelink.py <kernel.macho> [boot.img payload.img] | --splice <boot.img> <payload.img>")
     km = Path(sys.argv[1])
     patch_kernel(km)
     if len(sys.argv) == 4:
