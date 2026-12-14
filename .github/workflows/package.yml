@@ -112,10 +112,9 @@ jobs:
       - name: Cache XNU release fileset-reference
         uses: actions/cache@v4
         with:
-          path: UniXNU/out/wuji/ipados-27.0.1-24A446/wuji_ipados27/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
-          key: wuji-xnu-ref-bin-${{ inputs.os }}-${{ hashFiles('UniXNU/profiles/arch/arm64e/patches/xnu/series', 'UniXNU/profiles/os/ipados-27.0.1-24A446/patches/xnu/series') }}
+          path: UniXNU/out/wuji/ipados-27.0.1-24A446/wuji_ipados27/tree/build/xnu/fileset-reference
+          key: wuji-xnu-ref-${{ inputs.os }}-${{ hashFiles('UniXNU/profiles/arch/arm64e/patches/xnu/series', 'UniXNU/profiles/os/ipados-27.0.1-24A446/patches/xnu/series') }}
           restore-keys: |
-            wuji-xnu-ref-bin-${{ inputs.os }}-
             wuji-xnu-ref-${{ inputs.os }}-
 
       - name: Validate platform seed secret
