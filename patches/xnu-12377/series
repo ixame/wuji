@@ -25,3 +25,4 @@ arm64-sleep-hook.patch
 0024-wuji-exit-all-abnormal.patch
 0025-wuji-ufs-smmu-identity.patch
 0026-wuji-exit-summary.patch
+0027-wuji-ufs-smmu-map.patch
