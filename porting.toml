@@ -21,7 +21,7 @@ configuration = [
   "board.toml [board]: name = wuji, soc = SM8850, soc_source = sm8850, os_profile = ipados-27.0.1-24A446, kit = wuji.",
   "board.toml [components].include = ArmDTPlatform, ArmCpu, XnuPrelink, DarwinBoot, GopFramebuffer, AppleKeyStoreState.",
   "Default kernel: defconfig wuji_ipados27_defconfig with arch common.config, soc sm8850.config and os ipados.config fragments.",
-  "Patch order: arch:patches/xnu/series, device:patches/xnu-12377/pre-os-series, os:patches/xnu/series, device:patches/xnu-12377/series (92 patches on xnu-12377.121.6).",
+  "Patch order: arch:patches/xnu/series, device:patches/xnu-12377/pre-os-series, os:patches/xnu/series, device:patches/xnu-12377/series (93 patches on xnu-12377.121.6; the device series ends with 0012).",
   "Fallback profile ipados-17.7.11-21H461 via [os_overrides]: wuji_ipados17_defconfig, ADT chip_id 207, SoftwareAES added, 64 MiB payload.",
   "The package workflow pins UniXNU to 46e733132a52b16fb92f12802cfbe244814e6f2b.",
 ]
@@ -181,7 +181,7 @@ evidence = [
 id = "storage"
 status = "implemented"
 components = ["AppleKeyStoreState"]
-paths = ["patches/xnu-12377/0006-*", "patches/xnu-12377/0007-*", "patches/xnu-12377/0008-*", "patches/xnu-12377/0009-*", "package/KeyStoreProbe.cpp"]
+paths = ["patches/xnu-12377/0006-*", "patches/xnu-12377/0007-*", "patches/xnu-12377/0008-*", "patches/xnu-12377/0009-*", "patches/xnu-12377/0012-*", "package/KeyStoreProbe.cpp"]
 inputs = [
   "ufshc@1d84000, ufsphy@1d80000, SMMU stream 0x60.",
   "GPT LUN0 userdata: LBA 5661992-123871226, 4096-byte LBAs (/dev/block/sda14).",
@@ -194,6 +194,7 @@ configuration = [
   "Kernel arguments aks=1, aks-sls=3, owner-dataprotect=1.",
   "[adt.chosen.u32] ephemeral-storage = 1, published by XNU as hw.ephemeral_storage.",
   "0009 disabled.plist also disables com.apple.chronod and com.apple.announced.",
+  "0012 mounts /dev/wujiufs1 (SystemOS) read-only with MNT_UNION on / after the Cryptex mounts, as the official offline-owner-systemos-mount.patch does with XNU_OWNER_UNION_SYSTEMOS on UniXNU-sheng iPadOS 27; boot argument wuji-union=0 skips it.",
 ]
 procedure = [
   "Boot with rd=wujiufs0 and confirm the root mount, the Cryptex mount and the launchd start on the console.",
@@ -205,6 +206,7 @@ findings = [
   "A prelinked com.apple.filesystems.apfs collides with the built-in apfs VFS name and mis-binds vnop_*_desc in vfs_fsadd, so the prelink roots omit it.",
   "AppleKeyStoreState is ready with aks=1 aks-sls=3.",
   "With /private/var in tmpfs the Data volume is ephemeral. usermanagerd and keybagd read hw.ephemeral_storage before initializing persistent state; on 21H461 UniXNU-pudding saw usermanagerd abort with failed to load persona manifest until the value was 1.",
+  "Observed on the device with cb97792 (docs/HANDOFF.md, IMG_1843): with dyld_flags bit 3 libignition is skipped and launchd fails with Library not loaded: /usr/lib/libSystem.B.dylib (no such file, no dyld cache), because dyld then looks for the shared cache only under the root. The official non-union mode instead passes DYLD_SHARED_CACHE_DIR to launchd, which AMFI may refuse for a platform binary; 0012 follows the union mode sheng ships on iPadOS 27.",
   "In UniXNU-pudding runs SpringBoard blocked on a synchronous call to chronod (14 of 14 boots without chronod progress stalled, 15 of 15 with it reached the desktop) and announced drove an IPI storm; 0009 disables both.",
 ]
 completion = [
@@ -380,6 +382,7 @@ findings = [
   "After prelink, com.apple.security.sandbox keeps one unmapped GOT slot and com.apple.filesystems.tmpfs keeps 11 mis-bound vnop_*_desc slots; fix-wuji-prelink.py rebinds them to _thread_tid and the kernel descriptors.",
   "Package runs failed from 21b13fc to 12c57e4; cb97792 restored the build, and its CI run 49304638752 produced the image that was booted.",
   "The same sequence completes on a macOS host with Xcode 27.2 at cb97792: fix-wuji-prelink.py reports sandbox_slots=1 tmpfs_vnop_slots=11 and the spliced boot.img is 135495680 bytes.",
+  "The device series appends 0012 (SystemOS union mount) after 0011, so it runs after every wuji and official mount change.",
   "The RELEASE fileset reference is cached in CI because rebuilding it costs about 10 minutes. build-wuji-fileset-ref.py used to reuse any cached reference, including one built from older patches; it now reuses it only when its record matches the patched xnu-work source.",
   "Against the official 24A446 regression policy, wuji adds 11 missing tmpfs descriptor references, one stubbed kernel call (original 0xfffffe000ad94128) in sandbox, IOAVFamily, IOHDCPFamily and AppleM2ScalerCSCDriver, and one stubbed IOGPUFamily call (0xfffffe000ad94e9c), and lacks the IOHIDDevice::handleOpen adapter branch. wuji-prelink-regression.json records this baseline so new gaps fail the build.",
   "0004 previously fixed unixnu_kernel_stack_shift at 15 while stack_addr_mask stayed 16 KiB - 1, so original components that measure stack room as sp & 0x7fff misjudged it on half the stacks. It now carries the UniXNU-sheng 24A446 hunk: allocations align to roundup_pow2(kernel_stack_size + 3 pages) and the shift derives from that mask.",
