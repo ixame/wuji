@@ -4,7 +4,7 @@ schema_version = 1
 name = "wuji"
 soc = "SM8850"
 os_profile = "ipados-27.0.1-24A446"
-summary = "Lenovo Legion Y700 AI Infinite 5G (TB324ZC, SM8850-AC). Mu-Silicium UEFI, DarwinBoot and XNU entry through MMU enable observed on the panel; SMP, UFS root, legacy display and CPU frequency are implemented and await device results."
+summary = "Lenovo Legion Y700 AI Infinite 5G (TB324ZC, SM8850-AC). RAM-booted on the device: Mu-Silicium UEFI and DarwinBoot, 8-core SMP, 4.58 GiB managed memory, zero-wipe UFS root with APFS and Cryptex, GOP display and /sbin/launchd. The cb97792 build (libignition skip, CPU frequency) has been booted and awaits its screen result."
 
 [[area]]
 id = "configuration"
@@ -13,15 +13,17 @@ components = ["ArmDTPlatform"]
 paths = ["board.toml", "feeds.toml", "unixnu.lock", "configs/**", ".github/**", ".gitignore", "local.toml.example"]
 inputs = [
   "SoC feed sm8850 from https://github.com/Sunshineix/UniXNU-sm8850-common at 01dc053d5bc4a8590b4f66a65761bbb998de8066; UniXNU has no official SM8850 common repository.",
-  "Apple open-source and edk2 pins resolved by unixnu fetch in unixnu.lock (xnu d8b80295118ef25ac3a784134bcf95cd8e88109f, mu_basecore cfb93724a06ff86ff5ba971413368a7809ee42a5).",
-  "Firmware checkout uefi-wuji: the uefi-wuji branch of this repository, mirrored by the private ixame/uefi-wuji repository.",
+  "unixnu.lock records the iPadOS 27 sources resolved by unixnu fetch: xnu ac9718fb1af618d5ce8678d0dc6e8a58f252216f (xnu-12377.121.6), mu_basecore cfb93724a06ff86ff5ba971413368a7809ee42a5.",
+  "Firmware checkout uefi-wuji: the uefi-wuji branch of this repository, mirrored by the private ixame/uefi-wuji repository (acca9386f8ca6a9c3e485483a154439b5398ba30).",
+  "Reference repositories: UniXNU-sheng for iPadOS 27; UniXNU-pudding and data-a-live for SM8850 (Canoe).",
 ]
 configuration = [
   "board.toml [board]: name = wuji, soc = SM8850, soc_source = sm8850, os_profile = ipados-27.0.1-24A446, kit = wuji.",
   "board.toml [components].include = ArmDTPlatform, ArmCpu, XnuPrelink, DarwinBoot, GopFramebuffer, AppleKeyStoreState.",
   "Default kernel: defconfig wuji_ipados27_defconfig with arch common.config, soc sm8850.config and os ipados.config fragments.",
-  "Patch order: arch:patches/xnu/series, device:patches/xnu-12377/pre-os-series, os:patches/xnu/series, device:patches/xnu-12377/series.",
+  "Patch order: arch:patches/xnu/series, device:patches/xnu-12377/pre-os-series, os:patches/xnu/series, device:patches/xnu-12377/series (92 patches on xnu-12377.121.6).",
   "Fallback profile ipados-17.7.11-21H461 via [os_overrides]: wuji_ipados17_defconfig, ADT chip_id 207, SoftwareAES added, 64 MiB payload.",
+  "The package workflow pins UniXNU to 46e733132a52b16fb92f12802cfbe244814e6f2b.",
 ]
 procedure = [
   "python3 ../UniXNU/unixnu fetch -D . --os ipados-27.0.1-24A446",
@@ -29,9 +31,12 @@ procedure = [
   "Run Actions, package, os = 27 on the macos-26 runner with the UNIXNU_UNIQUE_CHIP_ID secret set.",
 ]
 findings = [
-  "xnu-12377 for arm64e needs Apple Clang (__ptrauth authenticates-null-values), so the iPadOS 27 profile builds on the macos-26 runner; the iPadOS 17 arm64 profile also builds on Linux.",
+  "xnu-12377 for arm64e needs Apple Clang (__ptrauth authenticates-null-values), so the iPadOS 27 profile builds on macOS; the iPadOS 17 arm64 profile also builds on Linux.",
+  "On a macOS host the kernel step needs Xcode as the developer directory: the Command Line Tools have no iPhoneOS platform, migcom or iig, and build-firehose.sh needs xcodebuild -runFirstLaunch to have completed. With Xcode 27.2 the kernel step at cb97792 completes locally.",
   "The private firmware repository cannot be checked out with the default token, so the workflow defaults to the same-repository uefi-wuji branch and accepts uefi_repo with UEFI_REPO_TOKEN.",
-  "The package workflow pins UniXNU to 46e733132a52b16fb92f12802cfbe244814e6f2b, the main revision used by the last successful run (8a3ed37) and by the failing runs after it, so upstream changes are adopted deliberately.",
+  "The repository is public so the package workflow runs on the free macos-26 runner; caching the RELEASE fileset reference and a shallow firmware checkout cut a run from about 24 to 12 minutes.",
+  "The package workflow pins UniXNU to 46e733132a52b16fb92f12802cfbe244814e6f2b, the main revision used by every package run from 8a3ed37 to cb97792, so upstream changes are adopted deliberately.",
+  "unixnu fetch rewrites unixnu.lock for the selected OS profile; cc7e906 records the iPadOS 27 resolution in place of the iPadOS 17 one.",
 ]
 completion = [
   "unixnu fetch resolves every source pin and scripts/package.sh --check passes for ipados-27.0.1-24A446.",
@@ -39,6 +44,7 @@ completion = [
 ]
 limits = [
   "The SM8850 SoC feed is a community repository outside the UniXNU organization.",
+  "unixnu.lock reflects the last fetched profile; an iPadOS 17 fetch rewrites it.",
 ]
 next_action = [
   "Advance the UniXNU pin only together with a green package run, and record the new revision here.",
@@ -46,7 +52,8 @@ next_action = [
 evidence = [
   { kind = "source", reference = "board.toml", result = "Board identity, component selection, kernel inputs and OS overrides." },
   { kind = "source", reference = "feeds.toml", result = "SM8850 SoC feed pin." },
-  { kind = "source", reference = "unixnu.lock", result = "Resolved source pins." },
+  { kind = "source", reference = "unixnu.lock", result = "Resolved iPadOS 27 source pins." },
+  { kind = "source", reference = ".github/workflows/package.yml", result = "Pinned UniXNU checkout and cached CI build." },
 ]
 
 [[area]]
@@ -55,8 +62,8 @@ status = "implemented"
 components = ["DarwinBoot"]
 paths = ["proprietary-files.txt"]
 inputs = [
-  "Unlocked bootloader; images are tested RAM-only with fastboot boot.",
-  "uefi-wuji (Mu-Silicium) platform Platforms/Lenovo/wujiPkg/wuji.dsc producing SILICIUM_UEFI.fd.",
+  "Unlocked bootloader; images are tested RAM-only with fastboot boot. Boot, userdata and other persistent partitions are never flashed.",
+  "uefi-wuji (Mu-Silicium) acca9386f8ca6a9c3e485483a154439b5398ba30, platform Platforms/Lenovo/wujiPkg/wuji.dsc producing SILICIUM_UEFI.fd.",
   "UEFI FD at 0xC6900000, size 0x00300000.",
 ]
 configuration = [
@@ -66,27 +73,27 @@ configuration = [
 ]
 procedure = [
   "Build the firmware and boot image with scripts/package.sh --os ipados-27.0.1-24A446 --uefi ../uefi-wuji.",
-  "fastboot boot boot.img",
+  "adb reboot bootloader, then fastboot boot boot.img over the bottom USB-C port.",
 ]
 findings = [
   "The TB324ZC ABL drops the ramdisk of a boot_img v4 header, so the board uses header_version 0.",
-  "The firmware path SimpleFbDxe, UniXNURamDiskDxe, UniXNU and DarwinBoot v2 loads kernel.macho at 0xE007C000 and reached XNU entry and MMU enable; the green, blue and magenta entry-probe squares were observed on the panel.",
+  "Only the bottom USB-C port enumerates in ABL fastboot; the side port works for adb under Android and drops in fastboot.",
+  "Observed on the device (docs/HANDOFF.md): uefi-wuji acca938 with SimpleFbDxe, UniXNURamDiskDxe and DarwinBoot hands off to XNU, which reaches the native kPETextScreen console.",
   "Crashing SPMI/PmicDxe blobs were removed; the firmware uses open-source Silicium/Mu DXEs only.",
-  "The boot partition limit is 96 MiB; the bring-up payload was sized to fit before the iPadOS 27 payload grew to 128 MiB.",
 ]
 completion = [
   "fastboot boot boot.img enters DarwinBoot, publishes the GOP framebuffer and hands off to XNU with the documented reservations.",
 ]
 limits = [
-  "The panel observation has no committed log or photo; record a device evidence entry with the image revision.",
+  "Device results are summarized in docs/HANDOFF.md without per-image console captures, so the area stays implemented rather than device-verified.",
   "Secure boot is disabled for bring-up.",
 ]
 next_action = [
-  "Capture the entry-probe result of the next package artifact with its commit and add device evidence.",
+  "Capture the console of the next booted image with its commit and add a device evidence entry.",
 ]
 evidence = [
   { kind = "source", reference = "board.toml", result = "Firmware, boot image and payload settings." },
-  { kind = "source", reference = "docs/PORTING_ROADMAP.md", result = "Verified memory map and boot-image header findings." },
+  { kind = "source", reference = "docs/HANDOFF.md", result = "Device boot results through the XNU console." },
 ]
 
 [[area]]
@@ -95,35 +102,38 @@ status = "implemented"
 components = ["ArmCpu"]
 paths = ["patches/xnu*/0002-*", "patches/xnu*/0003-*", "patches/xnu-12377/0005-*", "patches/xnu-12377/0011-*"]
 inputs = [
-  "8 Oryon cores: cpu0..cpu5 with Aff2 = 0 (MPIDR 0x0..0x500) and cpu6..cpu7 Prime 4.74 GHz with Aff2 = 1 (0x10000, 0x10100).",
+  "8 Oryon cores: cpu0..cpu5 with Aff2 = 0 (MPIDR 0x0..0x500) and cpu6..cpu7 Prime with Aff2 = 1 (0x10000, 0x10100).",
   "PAC (paca, pacg) is active, which permits the arm64e iPadOS 27 profile.",
   "XNU runs at EL1 under Gunyah.",
+  "SCMI performance domains through pdp-sram@81f08000 (checked against the live DTB).",
 ]
 configuration = [
   "dts/wuji.dts enables cpu0..cpu7.",
   "Kernel arguments include pandora_cpu=2.",
-  "Patches 0002 (DT interrupt null guards), 0003 (Aff2 MPIDR mask 0xFFFFFF), 0005 (virtual timer only) and 0011 (SM8850 CPUFreq).",
+  "Patches 0002 (DT interrupt null guards), 0003 (Aff2 MPIDR mask 0xFFFFFF), 0005 (virtual timer only) and 0011 (SM8850 CPUFreq: bsd/dev/wuji_cpu.c and osfmk/arm/wuji_cpu_idle.c).",
 ]
 procedure = [
-  "Boot with all cores enabled and read the wuji_fbcon log for each CPU entry and timer interrupt.",
+  "Boot and read the PANDORA CPU frequency report and per-CPU entry lines on the console.",
 ]
 findings = [
   "XNU masks MPIDR to Aff1:Aff0; the Prime cores differ only in Aff2, so 0003 widens the mask to Aff2:Aff1:Aff0.",
-  "Under Gunyah the kernel uses the virtual timer only (0005).",
-  "The CPUFreq patch calls pandora_cpu_init() rather than pandora_cpu_start() (4f70f45).",
+  "Observed on the device (docs/HANDOFF.md): all 8 cores come online with 0003, 0004 and 0005; under Gunyah the kernel uses the virtual timer only.",
+  "wuji_cpu.c was compiled out by an #if defined(PANDORA) guard, leaving pandora_cpu_init() unresolved for bsd_init.c; cb97792 builds it unconditionally and the kernel links.",
+  "Expected frequency domains: domain 0 (cpu0-5) 384 MHz to 3.63 GHz, domain 1 (cpu6-7) 768 MHz to 4.61 GHz.",
 ]
 completion = [
-  "Every enabled CPU reaches its entry checkpoint and timer and IPI handling work on each CPU.",
+  "Every enabled CPU reaches its entry checkpoint, timer and IPI handling work on each CPU, and both frequency domains report their tables.",
 ]
 limits = [
-  "SMP and CPU frequency scaling have no device result yet.",
+  "CPU frequency scaling (0011) is built into cb97792 but its device output has not been read yet.",
 ]
 next_action = [
-  "Boot a package artifact that includes 0011 and record the CPU count and frequency table observed on the console.",
+  "Read the PANDORA CPU report on the screen of the cb97792 image and record both domain tables.",
 ]
 evidence = [
   { kind = "source", reference = "patches/xnu-12377/0003-wuji-smp-oryon-aff2.patch", result = "Aff2 SMP support." },
-  { kind = "source", reference = "patches/xnu-12377/0011-wuji-sm8850-cpufreq.patch", result = "SM8850 8-core Oryon CPU frequency driver." },
+  { kind = "source", reference = "patches/xnu-12377/0011-wuji-sm8850-cpufreq.patch", result = "SM8850 8-core Oryon CPU frequency driver, built unconditionally since cb97792." },
+  { kind = "source", reference = "docs/HANDOFF.md", result = "8-core SMP result on the device." },
 ]
 
 [[area]]
@@ -144,24 +154,25 @@ configuration = [
   "dts/wuji.dts sets apps_smmu status = okay.",
 ]
 procedure = [
-  "Compare the UEFI memory map with the ADT memory nodes on each firmware change.",
+  "Compare the UEFI memory map with the ADT memory nodes and the page count XNU reports on each firmware change.",
 ]
 findings = [
   "An access at FAR 0xD887C000 raised an external abort; the TZ XPU range is unusable, so the kernel load window starts at 0xE0000000.",
   "The memory node dram-base is aligned to the 0xE0000000 HLOS_XNU window (be35b97).",
-  "uefi-wuji exposes a 5 GiB HLOS_High_RAM bank at 0x8C0000000 (uefi-wuji acca938).",
+  "Observed on the device (docs/HANDOFF.md): with uefi-wuji acca938 exposing 5 GiB at 0x8C0000000, XNU manages pages=0x1256a1 (about 4.58 GiB).",
 ]
 completion = [
   "All handoff regions are accounted for, and each enabled DMA engine accesses its allocated range with the documented cache policy.",
 ]
 limits = [
-  "SMMU translation for UFS DMA has no device result.",
+  "SMMU translation for UFS DMA is exercised by the root mount but not measured separately.",
 ]
 next_action = [
   "Record the kernel physical memory map printed at boot and compare it with the UEFI map.",
 ]
 evidence = [
   { kind = "source", reference = "dts/wuji.dts", result = "Memory, reservation and SMMU nodes." },
+  { kind = "source", reference = "docs/HANDOFF.md", result = "Managed page count on the device." },
 ]
 
 [[area]]
@@ -172,32 +183,38 @@ paths = ["patches/xnu-12377/0006-*", "patches/xnu-12377/0007-*", "patches/xnu-12
 inputs = [
   "ufshc@1d84000, ufsphy@1d80000, SMMU stream 0x60.",
   "GPT LUN0 userdata: LBA 5661992-123871226, 4096-byte LBAs (/dev/block/sda14).",
+  "Root image /data/unixnu/ipados27-root.img: an F2FS pinned file of 126 extents on sda14, so Android and its data are untouched.",
 ]
 configuration = [
   "board.toml [userdata] first_lba, last_lba, lba_bytes.",
   "Kernel argument rd=wujiufs0; CONFIG_XNU_NATIVE_UFS is not set.",
-  "Patches 0006 (pinned SHNGROOT UFS root), 0007 (read-only BSD APFS), 0008 (Cryptex mount), 0009 (/private/var tmpfs).",
+  "Patches 0006 (UFS 4.0 root over the 126 pinned extents), 0007 (read-only BSD APFS), 0008 (Cryptex mount), 0009 (/private/var and /private/preboot tmpfs).",
+  "Kernel arguments aks=1, aks-sls=3, owner-dataprotect=1.",
 ]
 procedure = [
-  "Boot with rd=wujiufs0 and confirm the root mount and launchd start on the console.",
+  "Boot with rd=wujiufs0 and confirm the root mount, the Cryptex mount and the launchd start on the console.",
 ]
 findings = [
+  "Observed on the device (docs/HANDOFF.md): wujiufs0 (9168 MiB SHNGROOT) mounts Rave24A446.J817J818J820J821OS with 223,361 files and no errors.",
+  "A 4 MiB tmpfs on /private/preboot with /dev/wujiufs1 mounted on /private/preboot/Cryptexes/OS makes the native /System/Cryptexes/OS link resolve; dyld_cache returns 0.",
+  "Mirroring the sealed /private/var recursively overflowed the 16 KiB kernel stack; 0009 uses a heap queue breadth-first copy (dirs=118 files=59 links=11 bytes=668198 on the device), swap turns on and /sbin/launchd starts without a panic.",
   "A prelinked com.apple.filesystems.apfs collides with the built-in apfs VFS name and mis-binds vnop_*_desc in vfs_fsadd, so the prelink roots omit it.",
-  "SystemCryptex mounts onto /private/preboot/Cryptexes/OS through tmpfs so the /System/Cryptexes/OS symlink resolves.",
-  "The sealed /private/var is mirrored into a writable tmpfs with an iterative heap breadth-first copy.",
+  "AppleKeyStoreState is ready with aks=1 aks-sls=3.",
 ]
 completion = [
   "SCSI capacity, GPT and known blocks read correctly; the root volume mounts and launchd starts; writes survive reboot within the Data region.",
 ]
 limits = [
+  "This deviates from official UniXNU: UniXNU-sheng and UniXNU-pudding prelink com.apple.filesystems.apfs and mount /private/var from a RamBlock Data seed (Payloads/scratch-data.img, sparse DBRDISK1 APFS).",
   "APFS is read-only and /private/var is tmpfs, so Data does not persist across reboots.",
 ]
 next_action = [
-  "Record the root mount and launchd start of a package artifact, then plan persistent Data.",
+  "If SpringBoard, ContainerManager or MobileInstallation reject tmpfs, restore the prelinked com.apple.filesystems.apfs (rebind its 4 vnop_*_desc slots), drop the 0007 and 0009 tmpfs paths and boot from RamBlock with a seed from make-data-seed.py and seed-data-skip-setup.py.",
 ]
 evidence = [
   { kind = "source", reference = "patches/xnu-12377/0006-wuji-sm8850-ufs-root.patch", result = "SM8850 UFS root driver." },
-  { kind = "source", reference = "patches/xnu-12377/0009-wuji-var-tmpfs.patch", result = "Writable /private/var tmpfs." },
+  { kind = "source", reference = "patches/xnu-12377/0009-wuji-var-tmpfs.patch", result = "Writable /private/var and /private/preboot tmpfs." },
+  { kind = "source", reference = "docs/HANDOFF.md", result = "Root, Cryptex and launchd results on the device." },
 ]
 
 [[area]]
@@ -218,6 +235,7 @@ procedure = [
   "Boot and confirm the console, then SpringBoard presentation on the GOP framebuffer.",
 ]
 findings = [
+  "Observed on the device (docs/HANDOFF.md): IOMobileFramebufferLegacy::start succeeds and the default IOSurface is 1600x2560, stride 6400, 16384000 bytes.",
   "LegacyDisplaySupport27 uses the exact 24A446 request layout offsets and concrete stubs for optional GPU, DPU and trace hooks.",
 ]
 completion = [
@@ -225,12 +243,14 @@ completion = [
 ]
 limits = [
   "Presentation is CPU-driven on the GOP framebuffer; there is no brightness control.",
+  "No SpringBoard frame has been observed yet.",
 ]
 next_action = [
-  "Record the first SpringBoard frame from a package artifact.",
+  "Check whether the cb97792 image reaches SpringBoard and record the first frame.",
 ]
 evidence = [
   { kind = "source", reference = "scripts/build-wuji-legacy-display-27.py", result = "iPadOS 27 legacy display archive." },
+  { kind = "source", reference = "docs/HANDOFF.md", result = "Legacy framebuffer start on the device." },
 ]
 
 [[area]]
@@ -239,15 +259,16 @@ status = "planned"
 components = []
 paths = ["firmware/touch/**", "package/*Touch*", "package/*Hid*", "patches/**/*touch*"]
 inputs = [
-  "Goodix gt9976n_thp on QUPv3 SPI at 30 MHz (vendor 0x27c6, product 0x0200 touch, 0x0210 stylus).",
+  "Goodix gt9976n_thp on QUPv3 SPI at 30 MHz (vendor 0x27c6, product 0x0200 touch, 0x0210 stylus); reset GPIO 7, interrupt GPIO 158 (0x9e), coordinate range 16000x25600.",
+  "Touch configuration goodix_config.cfgb (56 KiB) extracted from the device.",
   "vol_up on TLMM GPIO 101, active low; power and vol_down on PMK8850 PON.",
 ]
 configuration = ["Kernel argument offline-key-events=1."]
-procedure = ["Identify the SPI controller, interrupt pin and firmware path in the vendor DTB."]
-findings = ["No input driver is selected yet."]
+procedure = ["Port the SPI touch driver into IOHIDFamily using data-a-live pandora_touch.c and the UniXNU-sheng hid-device-24A446.json layout, then the PON and GPIO keys after UniXNU-pudding pudding_keys.c."]
+findings = ["The touch GPIOs and coordinate range were checked against the live DTB; no input driver is selected yet."]
 completion = ["Touch contacts and the volume and power keys reach the HID event system with correct coordinates."]
-limits = ["Touch firmware is not extracted (proprietary-files.txt marks it optional)."]
-next_action = ["Extract the gt9976n firmware and record the SPI bus and interrupt for the touch controller."]
+limits = ["The touch configuration is not committed or listed with a hash in proprietary-files.txt."]
+next_action = ["Add goodix_config.cfgb with its SHA-256 to proprietary-files.txt and start the SPI touch driver."]
 evidence = []
 
 [[area]]
@@ -256,16 +277,16 @@ status = "planned"
 components = []
 paths = ["firmware/gpufw/**", "package/*Adreno*", "patches/**/*gpu*"]
 inputs = [
-  "Adreno 840v2 (qcom,kgsl-3d0@3d00000, chipid 0x44050a01, ubwc-mode 6).",
+  "Adreno 840v2 (qcom,kgsl-3d0@3d00000, chipid 0x44050a01, ubwc-mode 6, kgsl_3d0_irq SPI 300, cx_host_irq SPI 80, qcom,actlr 0x32b).",
   "GMU at 0x3d37000, HFI SPI 0x130, GMU SPI 0x131.",
-  "Firmware gen80200_sqe.fw, gen80200_gmu.bin, gen80200_aqe.fw, gen80200_zap.mbn.",
+  "Firmware extracted from the device: gen80200_sqe.fw (119 KiB), gen80200_gmu.bin (110 KiB), gen80200_aqe.fw (26 KiB), gen80200_zap.mbn (12 KiB).",
 ]
 configuration = ["CONFIG_XNU_NATIVE_ADRENO is not set."]
-procedure = ["Fill the firmware SHA-256 values in proprietary-files.txt, then port the GMU and HFI start sequence."]
-findings = ["The SM8850 GMU, HFI, ZAP and submission patches of data-a-live are the porting reference."]
+procedure = ["Fill the firmware SHA-256 values in proprietary-files.txt, then port GPUCC, GMU, SMMU and the accelerator after data-a-live pandora_gpu.c and PandoraAdrenoGpu.cpp, with UniXNU AdrenoMetal for the frontend."]
+findings = ["The SM8850 GMU, HFI, ZAP and submission work of data-a-live (docs/GPU_PORT_MAP.md) is the porting reference."]
 completion = ["The GMU starts, the CP runs the SQE firmware and a submitted command buffer signals its fence."]
-limits = ["GPU firmware hashes are pending."]
-next_action = ["Extract the four GPU firmware files and record their SHA-256 values."]
+limits = ["GPU firmware hashes are still pending in proprietary-files.txt."]
+next_action = ["Record the SHA-256 of the four extracted GPU firmware files in proprietary-files.txt."]
 evidence = []
 
 [[area]]
@@ -315,14 +336,14 @@ id = "power"
 status = "planned"
 components = []
 paths = ["patches/xnu*/arm64-sleep-hook.patch", "patches/xnu-12377/platform-power-hook.patch"]
-inputs = ["PMK8850 PON for power key; battery and charger parts not yet recorded."]
+inputs = ["PMK8850 PON for the power key; battery and charger parts not yet recorded."]
 configuration = [
   "[adt.defaults.u32] sleep-disabled = 1.",
-  "Kernel argument disable-watchdogd=1.",
+  "Kernel argument disable-watchdogd=1; 0009 also disables com.apple.watchdogd through disabled.plist.",
   "arm64-sleep-hook.patch and platform-power-hook.patch provide the hooks ArmCpu and the boot-progress patch link against.",
 ]
 procedure = ["Record the regulators, battery gauge and charger from the vendor DTB."]
-findings = ["Sleep is disabled for bring-up; the hooks only satisfy link requirements."]
+findings = ["Sleep and watchdogd are disabled for bring-up; the hooks only satisfy link requirements."]
 completion = ["Battery level is reported and sleep and wake work."]
 limits = ["No power management is implemented."]
 next_action = ["Record the battery gauge and charger parts."]
@@ -334,21 +355,25 @@ status = "implemented"
 components = ["XnuPrelink"]
 paths = ["scripts/package.sh", "scripts/fix-wuji-prelink.py", "scripts/build-wuji-fileset-ref.py", "patches/xnu/series", "patches/xnu-12377/series", "patches/xnu-12377/pre-os-series", "patches/xnu-12377/0004-*", "patches/xnu-12377/0010-*", "package/.gitkeep"]
 inputs = [
-  "iPadOS 27.0.1 24A446 IPSW with its static and system trust caches.",
+  "iPadOS 27.0.1 24A446 IPSW; the trust cache bundle holds StaticTrustCache (3547 entries) and Cryptex1,SystemTrustCache (130 entries).",
   "ADT identity iPad17,3 (J820AP), chip_id 33090; platform seed from UNIXNU_UNIQUE_CHIP_ID.",
 ]
 configuration = [
   "CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y; CONFIG_XNU_CRYPTO_BOOTSTRAP = source.",
   "[os_overrides.\"ipados-27.0.1-24A446\".kernel.prelink] roots without com.apple.filesystems.apfs; kernel.prelink.regression_policy removed.",
   "[payload] size_mib = 128; [payload.adt] unique_chip_id = required.",
-  "Patches 0004 (exported _unixnu_kernel_stack_shift) and 0010 (Darwin 26 ABI: posix_spawnattr, lockdown_mode, 16K dyld pager, IOUserClient2022, dataprotect).",
+  "Patches 0004 (exported _unixnu_kernel_stack_shift) and 0010 (Darwin 26 ABI after UniXNU-sheng: psa_from_darwin26, security.mac.lockdown_mode_state_public, 16K dyld pager on the 4K kernel, IOUserClient2022, hw.pagesize sandbox exemption, wuji-exit: process exit log).",
+  "0009 seeds five skip-setup plists, disabled.plist and disabled.migrated, and sets commpage dyld_flags |= 8 to skip libignition.",
 ]
 procedure = [
   "scripts/package.sh --os ipados-27.0.1-24A446 --uefi ../uefi-wuji --trust-cache <bundle>",
   "python3 scripts/fix-wuji-prelink.py kernel.macho, rebuild the payload with unixnu payload, then fix-wuji-prelink.py --splice boot.img payload.img.",
+  "For boot-argument, trust cache or slot-only changes, rebuild the payload with unixnu payload and splice it into the boot.img ramdisk slot instead of rebuilding the kernel.",
 ]
 findings = [
   "After prelink, com.apple.security.sandbox keeps one unmapped GOT slot and com.apple.filesystems.tmpfs keeps 11 mis-bound vnop_*_desc slots; fix-wuji-prelink.py rebinds them to _thread_tid and the kernel descriptors.",
+  "Package runs failed from 21b13fc to 12c57e4; cb97792 restored the build, and its CI run 49304638752 produced the image that was booted.",
+  "The same sequence completes on a macOS host with Xcode 27.2 at cb97792: fix-wuji-prelink.py reports sandbox_slots=1 tmpfs_vnop_slots=11 and the spliced boot.img is 135495680 bytes.",
   "The RELEASE fileset reference is cached in CI because rebuilding it costs about 10 minutes.",
 ]
 completion = [
@@ -356,14 +381,14 @@ completion = [
 ]
 limits = [
   "fix-wuji-prelink.py hard-codes 24A446 symbol offsets and runs outside package.sh.",
-  "Package runs fail in the Build UniXNU package step from 21b13fc onward; the last success is 8a3ed37.",
 ]
 next_action = [
-  "Read the failing package log, restore a green run, then move the prelink fix into XnuPrelink or a board step.",
+  "Move the prelink fix into XnuPrelink or a board step, or drop it with the switch to the prelinked APFS described under storage.",
 ]
 evidence = [
   { kind = "source", reference = "scripts/fix-wuji-prelink.py", result = "Post-prelink GOT and vnop descriptor rebinding." },
   { kind = "source", reference = ".github/workflows/package.yml", result = "CI packaging sequence." },
+  { kind = "source", reference = "docs/HANDOFF.md", result = "CI run 49304638752 at cb97792 and the booted image." },
 ]
 
 [[area]]
@@ -375,12 +400,16 @@ inputs = ["Panel framebuffer only; no serial or USB debug transport is recorded.
 configuration = [
   "[payload] panic_screen = true (entry probe squares and panic screen).",
   "Kernel arguments -v, serial=3, debug=0x14e.",
+  "0010 prints wuji-exit: lines for exiting key processes.",
 ]
-procedure = ["Read the entry-probe colours and the wuji_fbcon log on the panel after fastboot boot."]
+procedure = [
+  "Read the entry-probe colours and the console on the panel after fastboot boot.",
+  "For the cb97792 image, look for wuji_var: set dyld_flags=0x8 (skip libignition), the absence of Darwin Ignition Sequence, the PANDORA CPU report and any wuji-exit: lines.",
+]
 findings = ["The entry probe confirmed loader handoff and MMU enable before the console existed."]
 completion = ["Every boot reports its last stage on the panel with the image revision."]
 limits = ["Logs are read from the screen; none are captured to a file."]
-next_action = ["Record each device test with the package artifact commit and a photo or transcript of the console."]
+next_action = ["Photograph or transcribe the console of each device test and commit it with the image commit."]
 evidence = [
   { kind = "source", reference = "board.toml", result = "Payload diagnostic settings." },
 ]
