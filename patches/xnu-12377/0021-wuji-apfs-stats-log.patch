@@ -1,0 +1,14 @@
+diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
+index a5b06b5..88ceb47 100644
+--- a/bsd/dev/wuji_cpu.c
++++ b/bsd/dev/wuji_cpu.c
+@@ -786,6 +786,9 @@ cpu_governor(void)
+ 		}
+ 		/* every 2 s: average busyness and clock per domain, changes, the firmware's limit and level */
+ 		if (now - last_log >= two) {
++			/* wuji: the root volume's read time and bytes at each log, to tell I/O from hashing in the dyld cache stall. */
++			extern void apfs_stats_print(void);
++			apfs_stats_print();
+ 			last_log = now;
+ 			if (round < 4000 || (round % 1250) < 125) {
+ 				uint64_t w = cpu_dom[0].windows ? cpu_dom[0].windows : 1;
