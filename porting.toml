@@ -21,7 +21,7 @@ configuration = [
   "board.toml [board]: name = wuji, soc = SM8850, soc_source = sm8850, os_profile = ipados-27.0.1-24A446, kit = wuji.",
   "board.toml [components].include = ArmDTPlatform, ArmCpu, XnuPrelink, DarwinBoot, GopFramebuffer, AppleKeyStoreState.",
   "Default kernel: defconfig wuji_ipados27_defconfig with arch common.config, soc sm8850.config and os ipados.config fragments.",
-  "Patch order: arch:patches/xnu/series, device:patches/xnu-12377/pre-os-series, os:patches/xnu/series, device:patches/xnu-12377/series (93 patches on xnu-12377.121.6; the device series ends with 0012).",
+  "Patch order: arch:patches/xnu/series, device:patches/xnu-12377/pre-os-series, os:patches/xnu/series, device:patches/xnu-12377/series (95 patches on xnu-12377.121.6; the device series ends with 0014).",
   "Fallback profile ipados-17.7.11-21H461 via [os_overrides]: wuji_ipados17_defconfig, ADT chip_id 207, SoftwareAES added, 64 MiB payload.",
   "The package workflow pins UniXNU to 46e733132a52b16fb92f12802cfbe244814e6f2b.",
 ]
@@ -102,7 +102,7 @@ evidence = [
 id = "cpu"
 status = "implemented"
 components = ["ArmCpu"]
-paths = ["patches/xnu*/0002-*", "patches/xnu*/0003-*", "patches/xnu-12377/0005-*", "patches/xnu-12377/0011-*"]
+paths = ["patches/xnu*/0002-*", "patches/xnu*/0003-*", "patches/xnu-12377/0005-*", "patches/xnu-12377/0011-*", "patches/xnu-12377/0014-*"]
 inputs = [
   "8 Oryon cores: cpu0..cpu5 with Aff2 = 0 (MPIDR 0x0..0x500) and cpu6..cpu7 Prime with Aff2 = 1 (0x10000, 0x10100).",
   "PAC (paca, pacg) is active, which permits the arm64e iPadOS 27 profile.",
@@ -121,6 +121,7 @@ findings = [
   "XNU masks MPIDR to Aff1:Aff0; the Prime cores differ only in Aff2, so 0003 widens the mask to Aff2:Aff1:Aff0.",
   "0003 only widens the MPIDR masks; it does not start cores. Without smp=1 ArmCpu::probe declines every secondary /cpus nub, so the e832e2c boot showed cpu1..cpu7 and defaults busy and unmatched in IOKit (IOKit busy 2) after launchd started, and the PANDORA CPU lines report only the device-tree topology. smp=1 lets ArmCpu claim the nubs and start the cores with PSCI CPU_ON, and armcpu-self-ipi=1 sends each starting core its own SGI 0, as UniXNU-sheng (iPadOS 27) and UniXNU-pudding (SM8850, 8 of 8 cores online) run.",
   "Under Gunyah the kernel uses the virtual timer only (0005).",
+  "pandora_cpu_inited only range-checked the CPU number, so the frequency thread bound itself to cpu6 before it ever started and stayed blocked (no at 3 s line after PANDORA IDLE). 0014 also requires the processor state to be idle to running, as UniXNU-pudding does; 0013 recovers a started core whose SIGPdisabled flag was left set.",
   "wuji_cpu.c was compiled out by an #if defined(PANDORA) guard, leaving pandora_cpu_init() unresolved for bsd_init.c; cb97792 builds it unconditionally and the kernel links.",
   "Expected frequency domains: domain 0 (cpu0-5) 384 MHz to 3.63 GHz, domain 1 (cpu6-7) 768 MHz to 4.61 GHz.",
   "armcpu-idle-latency-us=50 registers a 50 us power-gate latency with ArmCpu, so short deadlines spin instead of arming timers; UniXNU-pudding on SM8850 measured inter-processor interrupts falling from 4746 to 2407 with it.",
@@ -144,7 +145,7 @@ evidence = [
 id = "memory"
 status = "implemented"
 components = []
-paths = ["dts/**", "package/wuji.dtb"]
+paths = ["dts/**", "package/wuji.dtb", "patches/xnu-12377/0013-*"]
 inputs = [
   "16 GB SKU (MemTotal 15,584,684 kB).",
   "HLOS_XNU kernel window 0xE0000000-0xF3800000 (312 MiB).",
@@ -164,6 +165,7 @@ findings = [
   "An access at FAR 0xD887C000 raised an external abort; the TZ XPU range is unusable, so the kernel load window starts at 0xE0000000.",
   "The memory node dram-base is aligned to the 0xE0000000 HLOS_XNU window (be35b97).",
   "Observed on the device (docs/HANDOFF.md): with uefi-wuji acca938 exposing 5 GiB at 0x8C0000000, XNU manages pages=0x1256a1 (about 4.58 GiB).",
+  "The e832e2c boot reached launchd, which then exited with SIGSEGV (initproc failed to start, exit reason namespace 2 subcode 0xb). wuji lacked UniXNU-sheng's 47-bit user address space: arm64e user code expects pointer authentication codes above bit 46 (libobjc strips isa with a 43-bit mask), so a native 4K kernel needs four-level user tables at T0SZ_USER 17 and VM_USER_STRIP_MASK from it. 0013 carries those hunks of zzzz-sheng-ipados27-bringup.patch unchanged; 16-bit ASIDs (HAS_16BIT_ASID) stay off until Gunyah's ID_AA64MMFR0_EL1 is checked.",
 ]
 completion = [
   "All handoff regions are accounted for, and each enabled DMA engine accesses its allocated range with the documented cache policy.",
@@ -384,7 +386,7 @@ findings = [
   "After prelink, com.apple.security.sandbox keeps one unmapped GOT slot and com.apple.filesystems.tmpfs keeps 11 mis-bound vnop_*_desc slots; fix-wuji-prelink.py rebinds them to _thread_tid and the kernel descriptors.",
   "Package runs failed from 21b13fc to 12c57e4; cb97792 restored the build, and its CI run 49304638752 produced the image that was booted.",
   "The same sequence completes on a macOS host with Xcode 27.2 at cb97792: fix-wuji-prelink.py reports sandbox_slots=1 tmpfs_vnop_slots=11 and the spliced boot.img is 135495680 bytes.",
-  "The device series appends 0012 (SystemOS union mount) after 0011, so it runs after every wuji and official mount change.",
+  "The device series appends 0012 (SystemOS union mount), 0013 (47-bit user address space and SIGP recovery from UniXNU-sheng) and 0014 (started-CPU check) after 0011.",
   "The RELEASE fileset reference is cached in CI because rebuilding it costs about 10 minutes. build-wuji-fileset-ref.py used to reuse any cached reference, including one built from older patches; it now reuses it only when its record matches the patched xnu-work source.",
   "Against the official 24A446 regression policy, wuji adds 11 missing tmpfs descriptor references, one stubbed kernel call (original 0xfffffe000ad94128) in sandbox, IOAVFamily, IOHDCPFamily and AppleM2ScalerCSCDriver, and one stubbed IOGPUFamily call (0xfffffe000ad94e9c), and lacks the IOHIDDevice::handleOpen adapter branch. wuji-prelink-regression.json records this baseline so new gaps fail the build.",
   "0004 previously fixed unixnu_kernel_stack_shift at 15 while stack_addr_mask stayed 16 KiB - 1, so original components that measure stack room as sp & 0x7fff misjudged it on half the stacks. It now carries the UniXNU-sheng 24A446 hunk: allocations align to roundup_pow2(kernel_stack_size + 3 pages) and the shift derives from that mask.",

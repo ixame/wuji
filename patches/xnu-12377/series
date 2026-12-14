@@ -11,3 +11,5 @@ arm64-sleep-hook.patch
 0010-wuji-ipados27-abi.patch
 0011-wuji-sm8850-cpufreq.patch
 0012-wuji-systemos-union-root.patch
+0013-wuji-ipados27-user-va-47bit.patch
+0014-wuji-cpu-started-check.patch
