@@ -1,0 +1,153 @@
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -104,6 +104,85 @@
+ extern void reset_osvariant_status(void);
+ extern void reset_osreleasetype(void);
+ 
++extern size_t wuji_console_history_take(char *dst, size_t capacity);
++
++static const char *
++wuji_find_first(const char *text, size_t length, const char *needle)
++{
++	size_t n = strlen(needle);
++	for (size_t i = 0; i + n <= length; i++) {
++		if (memcmp(text + i, needle, n) == 0) {
++			return text + i;
++		}
++	}
++	return NULL;
++}
++
++/*
++ * wuji bring-up: print again the console lines around the start of launchd's shutdown (the first line that names the
++ * shutdown), which tell why it shuts down; by then they have scrolled away. wuji-replay-before=<lines> (default 34) and
++ * wuji-replay-after=<lines> (default 6) set how many lines are shown before and after that first shutdown line.
++ */
++static void
++wuji_reboot_replay(void)
++{
++	static const char *const marks[] = {"(shutdown)", "Event: shutdown]", "shutdown initiated", "Userspace reboot", "reboot initiated"};
++	const size_t capacity = 256 * 1024;
++	int before = 34, after = 6;
++	char *text = kalloc_data(capacity, Z_WAITOK);
++	if (text == NULL) {
++		printf("wuji-reboot: replay: no memory\n");
++		return;
++	}
++	size_t length = wuji_console_history_take(text, capacity);
++	const char *mark = NULL;
++	for (size_t m = 0; m < sizeof(marks) / sizeof(marks[0]); m++) {
++		const char *found = wuji_find_first(text, length, marks[m]);
++		if (found != NULL && (mark == NULL || found < mark)) {
++			mark = found;
++		}
++	}
++	(void)PE_parse_boot_argn("wuji-replay-before", &before, sizeof(before));
++	(void)PE_parse_boot_argn("wuji-replay-after", &after, sizeof(after));
++	if (mark == NULL) {
++		printf("wuji-reboot: replay: no shutdown line in the last %lu bytes, showing the oldest lines\n", (unsigned long)length);
++		mark = text;
++		before = 0;
++		after += 34;
++	}
++	const char *start = mark;
++	while (start > text && start[-1] != '\n') {
++		start--;
++	}
++	for (int lines = 0; lines < before && start > text; lines++) {
++		start--;
++		while (start > text && start[-1] != '\n') {
++			start--;
++		}
++	}
++	const char *stop = mark;
++	const char *limit = text + length;
++	for (int lines = 0; lines <= after && stop < limit; lines++) {
++		while (stop < limit && *stop != '\n') {
++			stop++;
++		}
++		if (stop < limit) {
++			stop++;
++		}
++	}
++	printf("\n\n===== wuji-reboot: console before launchd's shutdown (%d lines before the first shutdown line) =====\n", before);
++	for (const char *line = start; line < stop;) {
++		const char *end = line;
++		while (end < stop && *end != '\n') {
++			end++;
++		}
++		printf("%.*s\n", (int)MIN(end - line, 400), line);
++		line = end < stop ? end + 1 : end;
++	}
++	printf("===== wuji-reboot: replay end =====\n");
++	kfree_data(text, capacity);
++}
++
+ int
+ reboot(struct proc *p, struct reboot_args *uap, __unused int32_t *retval)
+ {
+@@ -142,6 +221,8 @@
+ 		printf("wuji-reboot: %s[%d] opt 0x%x: %s\n", p->p_name, proc_getpid(p), uap->opt, why[0] ? why : "(no message)");
+ 		(void)PE_parse_boot_argn("wuji-hold-reboot", &hold, sizeof(hold));
+ 		if (hold) {
++			wuji_reboot_replay();
++			printf("wuji-reboot: %s[%d] opt 0x%x: %s\n", p->p_name, proc_getpid(p), uap->opt, why[0] ? why : "(no message)");
+ 			printf("wuji-reboot: holding (wuji-hold-reboot=0 to reboot)\n");
+ 			for (;;) {
+ 				assert_wait((event_t)&hold, THREAD_UNINT);
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -114,6 +114,42 @@
+ extern int serial_getc(void);
+ extern void serial_putc_options(char, bool);
+ 
++/*
++ * wuji bring-up: keep the last WUJI_CONSOLE_HISTORY bytes written to the console (kernel printf and /dev/console alike), so
++ * the reboot hold in kern_xxx.c can print again the lines that scrolled away before user space asked for the reboot.
++ */
++#define WUJI_CONSOLE_HISTORY (256 * 1024)
++static char wuji_console_history[WUJI_CONSOLE_HISTORY];
++static uint64_t wuji_console_history_end;
++static bool wuji_console_history_frozen;
++
++static void
++wuji_console_history_add(const char *str, int size)
++{
++	if (size <= 0 || os_atomic_load(&wuji_console_history_frozen, relaxed)) {
++		return;
++	}
++	uint64_t at = os_atomic_add_orig(&wuji_console_history_end, (uint64_t)size, relaxed);
++	for (int i = 0; i < size; i++) {
++		wuji_console_history[(at + (uint64_t)i) % WUJI_CONSOLE_HISTORY] = str[i];
++	}
++}
++
++/* Stop recording and copy the recorded bytes, oldest first, into dst; returns the number copied. */
++size_t wuji_console_history_take(char *dst, size_t capacity);
++size_t
++wuji_console_history_take(char *dst, size_t capacity)
++{
++	os_atomic_store(&wuji_console_history_frozen, true, relaxed);
++	uint64_t end = os_atomic_load(&wuji_console_history_end, relaxed);
++	uint64_t length = MIN(end, (uint64_t)WUJI_CONSOLE_HISTORY);
++	length = MIN(length, (uint64_t)capacity);
++	for (uint64_t i = 0; i < length; i++) {
++		dst[i] = wuji_console_history[(end - length + i) % WUJI_CONSOLE_HISTORY];
++	}
++	return (size_t)length;
++}
++
+ #if DEBUG || DEVELOPMENT
+ TUNABLE(bool, allow_printf_from_interrupts_disabled_context, "nointr_consio", false);
+ #else
+@@ -530,6 +566,8 @@
+ 	}
+ 
+ 	assert(str != NULL);
++
++	wuji_console_history_add(str, size);
+ 
+ 	char *write_ptr = NULL;
+ 	int chunk_size = CPU_CONS_BUF_SIZE;

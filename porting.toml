@@ -21,7 +21,7 @@ configuration = [
   "board.toml [board]: name = wuji, soc = SM8850, soc_source = sm8850, os_profile = ipados-27.0.1-24A446, kit = wuji.",
   "board.toml [components].include = ArmDTPlatform, ArmCpu, XnuPrelink, DarwinBoot, GopFramebuffer, AppleKeyStoreState.",
   "Default kernel: defconfig wuji_ipados27_defconfig with arch common.config, soc sm8850.config and os ipados.config fragments.",
-  "Patch order: arch:patches/xnu/series, device:patches/xnu-12377/pre-os-series, os:patches/xnu/series, device:patches/xnu-12377/series (97 patches on xnu-12377.121.6; the device series ends with 0016).",
+  "Patch order: arch:patches/xnu/series, device:patches/xnu-12377/pre-os-series, os:patches/xnu/series, device:patches/xnu-12377/series (98 patches on xnu-12377.121.6; the device series ends with 0017).",
   "Fallback profile ipados-17.7.11-21H461 via [os_overrides]: wuji_ipados17_defconfig, ADT chip_id 207, SoftwareAES added, 64 MiB payload.",
   "The package workflow pins UniXNU to 46e733132a52b16fb92f12802cfbe244814e6f2b.",
 ]
@@ -390,7 +390,7 @@ findings = [
   "After prelink, com.apple.security.sandbox keeps one unmapped GOT slot and com.apple.filesystems.tmpfs keeps 11 mis-bound vnop_*_desc slots; fix-wuji-prelink.py rebinds them to _thread_tid and the kernel descriptors.",
   "Package runs failed from 21b13fc to 12c57e4; cb97792 restored the build, and its CI run 49304638752 produced the image that was booted.",
   "The same sequence completes on a macOS host with Xcode 27.2 at cb97792: fix-wuji-prelink.py reports sandbox_slots=1 tmpfs_vnop_slots=11 and the spliced boot.img is 135495680 bytes.",
-  "The device series appends 0012 (SystemOS union mount), 0013 (47-bit user address space and SIGP recovery from UniXNU-sheng), 0014 (started-CPU check), 0015 (governor log interval) and 0016 (reboot diagnostics) after 0011.",
+  "The device series appends 0012 (SystemOS union mount), 0013 (47-bit user address space and SIGP recovery from UniXNU-sheng), 0014 (started-CPU check), 0015 (governor log interval), 0016 (reboot diagnostics) and 0017 (console replay at the reboot hold) after 0011.",
   "AppleImage4 matches the device tree's defaults node and its start waits for an IOAESAccelerator without a limit while holding its expert lock, so defaults never finished matching and IOKit never went quiet (IOKit busy 1: defaults; launchd's boot continued only after about 240 s). SoftwareAesProbe registers UniXNU's software NativeAES as an IOAESAccelerator of the original IOCryptoAcceleratorFamily, as UniXNU-sheng does on macOS; its 181-slot vtable is checked slot for slot against software-aes-24A446.json.",
   "gen-software-aes-24A446.py derives that fixture from the stripped 24A446 kernelcache: the IOCryptoAcceleratorFamily vtable whose 181 diversities are IOService's 168 plus the 13 IOCryptoAccelerator/IOAESAccelerator method discriminators of the macOS fixture, the MetaClass constructor (instance size 0x120), the constructor that stores that vtable, the destructor branches next to slots 0 and 1, and gMetaClass from getMetaClass.",
   "The RELEASE fileset reference is cached in CI because rebuilding it costs about 10 minutes. build-wuji-fileset-ref.py used to reuse any cached reference, including one built from older patches; it now reuses it only when its record matches the patched xnu-work source.",
@@ -417,7 +417,7 @@ evidence = [
 id = "diagnostics"
 status = "implemented"
 components = []
-paths = ["scripts/*diag*", "scripts/*probe*", "patches/xnu-12377/0016-*"]
+paths = ["scripts/*diag*", "scripts/*probe*", "patches/xnu-12377/0016-*", "patches/xnu-12377/0017-*"]
 inputs = ["Panel framebuffer only; no serial or USB debug transport is recorded."]
 configuration = [
   "[payload] panic_screen = true (entry probe squares and panic screen).",
@@ -428,7 +428,7 @@ procedure = [
   "Read the entry-probe colours and the console on the panel after fastboot boot.",
   "For the cb97792 image, look for wuji_var: set dyld_flags=0x8 (skip libignition), the absence of Darwin Ignition Sequence, the PANDORA CPU report and any wuji-exit: lines.",
 ]
-findings = ["The entry probe confirmed loader handoff and MMU enable before the console existed.", "The 6d639da boot reached the Apple logo, then user space called reboot() and the kernel panicked in vfs_unmountall (vnode_rele_ext usecount -1 on a wuji APFS root directory, from vclean via vnode_update_identity). 0016 prints wuji-reboot: with the caller and its message and holds the caller (boot argument wuji-hold-reboot=0 reboots), so the console keeps the screen before the reboot."]
+findings = ["The entry probe confirmed loader handoff and MMU enable before the console existed.", "The 6d639da boot reached the Apple logo, then user space called reboot() and the kernel panicked in vfs_unmountall (vnode_rele_ext usecount -1 on a wuji APFS root directory, from vclean via vnode_update_identity). 0016 prints wuji-reboot: with the caller and its message and holds the caller (boot argument wuji-hold-reboot=0 reboots), so the console keeps the screen before the reboot.", "The 42a99fd boot held at wuji-reboot: launchd[1] opt 0x0: (no message) after launchd logged Rebooting to device recovery environment; the lines naming the cause had scrolled away. 0017 keeps the last 256 KiB of console output and, at the hold, prints again the lines before launchd's first shutdown line (wuji-replay-before, wuji-replay-after)."]
 completion = ["Every boot reports its last stage on the panel with the image revision."]
 limits = ["Logs are read from the screen; none are captured to a file."]
 next_action = ["Photograph or transcribe the console of each device test and commit it with the image commit."]
