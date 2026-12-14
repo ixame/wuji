@@ -101,7 +101,7 @@ new file mode 100644
 +#include <kern/cpu_number.h>
 +#include <string.h>
 +
-+#if defined(PANDORA)
++#if 1 /* wuji SM8850 */
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +extern void IOSleep(unsigned int milliseconds);
