@@ -26,3 +26,4 @@ arm64-sleep-hook.patch
 0025-wuji-ufs-smmu-identity.patch
 0026-wuji-exit-summary.patch
 0027-wuji-ufs-smmu-map.patch
+0028-wuji-quiet-after-hold.patch

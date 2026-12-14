@@ -1,0 +1,46 @@
+diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
+index a1110b7..ed40f00 100644
+--- a/bsd/dev/wuji_cpu.c
++++ b/bsd/dev/wuji_cpu.c
+@@ -785,10 +785,19 @@ cpu_governor(void)
+ 			}
+ 		}
+ 		/* every 2 s: average busyness and clock per domain, changes, the firmware's limit and level */
++		extern volatile int wuji_reboot_held;
++		if (wuji_reboot_held) {
++			/* The reboot hold keeps its replay on the screen: no more periodic lines. */
++			last_log = last_pctl = now;
++		}
+ 		if (now - last_log >= two) {
+ 			/* wuji: the root volume's read time and bytes at each log, to tell I/O from hashing in the dyld cache stall. */
+ 			extern void apfs_stats_print(void);
+-			apfs_stats_print();
++			/* The read statistics are about 40 lines: only for the first five logs (the dyld cache stall). */
++			static int wuji_stats_prints;
++			if (wuji_stats_prints++ < 5) {
++				apfs_stats_print();
++			}
+ 			extern char wuji_ufs_dma_status[];
+ 			printf("wuji-ufs: %s\n", wuji_ufs_dma_status);
+ 			last_log = now;
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+index b132296..6ceac07 100644
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -74,6 +74,8 @@
+ /* Abnormal exits, written by proc_prepareexit (bsd/kern/kern_exit.c). */
+ char wuji_exit_ring[48][72];
+ volatile uint32_t wuji_exit_ring_next;
++/* Set at the reboot hold: the periodic logs (bsd/dev/wuji_cpu.c) stop so the replay stays on the screen. */
++volatile int wuji_reboot_held;
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+ #include <sys/proc_internal.h>
+@@ -234,6 +236,7 @@ reboot(struct proc *p, struct reboot_args *uap, __unused int32_t *retval)
+ 		if (hold) {
+ 			wuji_reboot_replay();
+ 			printf("wuji-reboot: %s[%d] opt 0x%x: %s\n", p->p_name, proc_getpid(p), uap->opt, why[0] ? why : "(no message)");
++			wuji_reboot_held = 1;
+ 			printf("wuji-reboot: holding (wuji-hold-reboot=0 to reboot)\n");
+ 			for (;;) {
+ 				assert_wait((event_t)&hold, THREAD_UNINT);

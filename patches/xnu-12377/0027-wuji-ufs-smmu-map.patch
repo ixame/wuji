@@ -1,14 +1,14 @@
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
-index 20b55d3..a6d772c 100644
+index 20b55d3..9e7ef85 100644
 --- a/bsd/dev/wuji_ufs.c
 +++ b/bsd/dev/wuji_ufs.c
-@@ -1003,6 +1003,117 @@ ufs_smmu_fw_identity(uint64_t pa, uint64_t len, char *why, size_t why_size)
+@@ -1003,6 +1003,122 @@ ufs_smmu_fw_identity(uint64_t pa, uint64_t len, char *why, size_t why_size)
  	return TRUE;
  }
  
 +/*
 + * wuji-ufs-dma=3: add [pa, pa + len) one to one to the firmware's stage-1 context for the UFS stream. Missing tables
-+ * are new zeroed pages below 4 GiB (the SMMU walks tables by physical address); each new page entry copies the
++ * are new zeroed pages (the SMMU walks tables by physical address); each new page entry copies the
 + * attributes of the entry that maps like_pa (the firmware's own UFS list, which works); an entry that already maps
 + * something else stops it. Then the context's TLB is invalidated and the caller checks with ufs_smmu_fw_identity().
 + */
@@ -40,6 +40,11 @@ index 20b55d3..a6d772c 100644
 +	uint64_t ttbr = (uint64_t)ufs_smmu_read(cb + 0x20) | ((uint64_t)ufs_smmu_read(cb + 0x24) << 32);
 +	unsigned vabits = 64U - (tcr & 0x3fU), start = vabits > 39 ? 0 : (vabits > 30 ? 1 : 2);
 +	const uint64_t oa = 0x0000fffffffff000ULL;
++
++	if (vabits < 64 && pa + len > (1ULL << vabits)) {
++		snprintf(why, why_size, "map: 0x%llx beyond %u-bit iova", (unsigned long long)pa, vabits);
++		return FALSE;
++	}
 +
 +	/* The attributes of the firmware's working mapping. */
 +	uint64_t attrs = 0;
@@ -81,7 +86,7 @@ index 20b55d3..a6d772c 100644
 +					return FALSE;
 +				}
 +				vm_offset_t nva = 0;
-+				if (kmem_alloc_contig(kernel_map, &nva, 4096, 0, (ppnum_t)(0x100000000ULL >> 12) - 1, 0,
++				if (kmem_alloc_contig(kernel_map, &nva, 4096, 0, 0, 0,
 +				    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_BSD) != KERN_SUCCESS || nva == 0) {
 +					snprintf(why, why_size, "map: no table page");
 +					return FALSE;
@@ -120,12 +125,29 @@ index 20b55d3..a6d772c 100644
  static int
  ufs_smmu_retryable(const char *error)
  {
-@@ -1262,6 +1373,15 @@ wuji_ufs_adopt(void)
+@@ -1255,17 +1371,34 @@ wuji_ufs_adopt(void)
+ 		/* 1: only with the SMMU bypass in place; 2: also without it (may reset, as a fresh buffer once did). */
+ 		if (wuji_ufs.dma_blocks < DATA_BYTES / WUJI_UFS_BLOCK && big != 0) {
+ 			vm_offset_t data_va = 0;
+-			if (kmem_alloc_contig(kernel_map, &data_va, DATA_BYTES, 0x3fff, (ppnum_t)(0xF3800000ULL >> 12) - 1, 0,
+-			    KMA_DATA, VM_KERN_MEMORY_BSD) == KERN_SUCCESS && data_va != 0) {
++			/* Below 4 GiB first; XNU's managed memory is almost all in the high bank, so mode 3 (which maps the
++			 * buffer into the firmware's context at its own address) takes it anywhere. */
++			const uint64_t pa_limit = big == 3 ? (1ULL << 48) : 0x100000000ULL;
++			kern_return_t kr = kmem_alloc_contig(kernel_map, &data_va, DATA_BYTES, 0x3fff,
++			    (ppnum_t)(0xF3800000ULL >> 12) - 1, 0, KMA_DATA, VM_KERN_MEMORY_BSD);
++			if (kr != KERN_SUCCESS && big == 3) {
++				data_va = 0;
++				kr = kmem_alloc_contig(kernel_map, &data_va, DATA_BYTES, 0x3fff, 0, 0, KMA_DATA, VM_KERN_MEMORY_BSD);
++			}
++			if (kr == KERN_SUCCESS && data_va != 0) {
+ 				uint64_t data_pa = kvtophys(data_va);
+ 				char why[96] = "";
  				/* 1: with the bypass, or where the firmware's context maps the buffer one to one; 2: regardless. */
  				boolean_t reach = big == 2 || smmu_error == NULL ||
  				    (data_pa != 0 && ufs_smmu_fw_identity(data_pa, DATA_BYTES, why, sizeof(why)));
 +				/* 3: map it into the firmware's context first, then check again. */
-+				if (!reach && big == 3 && data_pa != 0 && data_pa + DATA_BYTES <= 0x100000000ULL) {
++				if (!reach && big == 3 && data_pa != 0 && data_pa + DATA_BYTES <= pa_limit) {
 +					char mapped[96] = "";
 +					if (ufs_smmu_fw_map(data_pa, DATA_BYTES, wuji_ufs.ctrl_pa, mapped, sizeof(mapped)) &&
 +					    ufs_smmu_fw_identity(data_pa, DATA_BYTES, why, sizeof(why))) {
@@ -136,3 +158,23 @@ index 20b55d3..a6d772c 100644
  				if (!reach) {
  					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u smmu %s: %s, 8 KiB kept", big,
  					    smmu_error ? smmu_error : "bypass ok", why);
+-				} else if (data_pa != 0 && data_pa + DATA_BYTES <= 0x100000000ULL) {
++				} else if (data_pa != 0 && data_pa + DATA_BYTES <= pa_limit) {
+ 					wuji_ufs.data = (uint8_t *)data_va;
+ 					wuji_ufs.data_pa = data_pa;
+ 					wuji_ufs.dma_blocks = DATA_BYTES / WUJI_UFS_BLOCK;
+@@ -1274,12 +1407,12 @@ wuji_ufs_adopt(void)
+ 					    big, smmu_error ? smmu_error : "bypass ok", why, (unsigned long long)data_pa);
+ 				} else {
+ 					wuji_ufs_hex("ufs: 128k data rejected pa", data_pa);
+-					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u: buffer pa 0x%llx above 4 GiB, 8 KiB kept",
++					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u: buffer pa 0x%llx above the limit, 8 KiB kept",
+ 					    big, (unsigned long long)data_pa);
+ 				}
+ 			} else {
+ 				wuji_fbcon_mark("ufs: no 128k data buffer below 4g\n");
+-				snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u: no 128 KiB buffer below 4 GiB, 8 KiB kept", big);
++				snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u: no 128 KiB contiguous buffer (kr %d), 8 KiB kept", big, (int)kr);
+ 			}
+ 		}
+ 	}
