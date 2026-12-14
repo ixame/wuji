@@ -1,0 +1,24 @@
+diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
+index 03e806b..a5b06b5 100644
+--- a/bsd/dev/wuji_cpu.c
++++ b/bsd/dev/wuji_cpu.c
+@@ -674,8 +674,17 @@ cpu_governor(void)
+ 	uint64_t now, last_log, two, last_pctl, ten;
+ 	uint64_t idle[8] = { 0 }, stamp;
+ 	int fix;
+-	nanoseconds_to_absolutetime(2000 * NSEC_PER_MSEC, &two);
+-	nanoseconds_to_absolutetime(10000 * NSEC_PER_MSEC, &ten);
++	/*
++	 * Console log interval of the governor and of the perf counters (boot-arg pandora_cpu_log=SECONDS, default 60):
++	 * every 2 s they filled the boot console and pushed launchd's and SpringBoard's lines off the screen.
++	 */
++	uint32_t log_s = 60;
++	(void)PE_parse_boot_argn("pandora_cpu_log", &log_s, sizeof(log_s));
++	if (log_s < 2) {
++		log_s = 2;
++	}
++	nanoseconds_to_absolutetime((uint64_t)log_s * NSEC_PER_SEC, &two);
++	nanoseconds_to_absolutetime((uint64_t)(log_s > 10 ? log_s : 10) * NSEC_PER_SEC, &ten);
+ 	for (uint32_t d = 0; d < 2; d++) {
+ 		struct cpu_domain *dm = &cpu_dom[d];
+ 		const uint32_t top = cpu_get(d, 0x3, 4);   /* sustained level */

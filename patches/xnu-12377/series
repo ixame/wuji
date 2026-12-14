@@ -13,3 +13,4 @@ arm64-sleep-hook.patch
 0012-wuji-systemos-union-root.patch
 0013-wuji-ipados27-user-va-47bit.patch
 0014-wuji-cpu-started-check.patch
+0015-wuji-cpu-log-interval.patch
