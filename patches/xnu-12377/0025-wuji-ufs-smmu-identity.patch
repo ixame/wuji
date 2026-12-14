@@ -1,0 +1,127 @@
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index b0ada90..20b55d3 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -917,6 +917,92 @@ ufs_smmu_plan_bank(unsigned bank_from_top)
+ 	return p;
+ }
+ 
++/*
++ * Whether the firmware's own SMMU context for the UFS stream maps [pa, pa + len) one to one (IOVA == PA), read only:
++ * when its stream mapping cannot be taken over ("conflict"), the controller only reaches what that context maps.
++ * Supports a stage-1 AArch64 context with a 4 KiB granule; anything else answers no, with the reason in why.
++ */
++static boolean_t
++ufs_smmu_fw_identity(uint64_t pa, uint64_t len, char *why, size_t why_size)
++{
++	uint32_t idr0 = ufs_smmu_read(0x20), idr1 = ufs_smmu_read(0x24);
++	uint32_t count = MIN(idr0 & 0xffU, 128U), pages = 1U << (((idr1 >> 28) & 7U) + 1);
++	int bank = -1;
++
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t smr = ufs_smmu_read(0x800 + 4 * i);
++		if (!(smr & 0x80000000U)) {
++			continue;
++		}
++		uint32_t mask = (smr >> 16) & 0x7fffU;
++		if (((smr ^ WUJI_UFS_STREAM) & 0xffffU & ~mask) != 0) {
++			continue;
++		}
++		uint32_t s2cr = ufs_smmu_read(0xc00 + 4 * i), type = (s2cr >> 16) & 3U;
++		if (type == 1) {
++			snprintf(why, why_size, "smr %u bypass", i);
++			return TRUE;
++		}
++		if (type != 0) {
++			snprintf(why, why_size, "smr %u fault", i);
++			return FALSE;
++		}
++		bank = (int)(s2cr & 0xffU);
++		break;
++	}
++	if (bank < 0) {
++		snprintf(why, why_size, "no smr");
++		return FALSE;
++	}
++	uint32_t cb = (pages + (uint32_t)bank) * 4096U, cbar = ufs_smmu_read(0x1000 + 4 * (uint32_t)bank);
++	uint32_t sctlr = ufs_smmu_read(cb), tcr = ufs_smmu_read(cb + 0x30);
++	if (!(sctlr & 1U)) {
++		snprintf(why, why_size, "bank %d off", bank);
++		return TRUE;
++	}
++	if (((cbar >> 16) & 3U) != 1U || ((tcr >> 14) & 3U) != 0U) {
++		snprintf(why, why_size, "bank %d cbar %x tcr %x", bank, cbar, tcr);
++		return FALSE;
++	}
++	uint64_t ttbr = (uint64_t)ufs_smmu_read(cb + 0x20) | ((uint64_t)ufs_smmu_read(cb + 0x24) << 32);
++	unsigned vabits = 64U - (tcr & 0x3fU), start = vabits > 39 ? 0 : (vabits > 30 ? 1 : 2);
++	uint64_t cached_pa = ~0ULL;
++	volatile uint64_t *table = NULL;
++
++	for (uint64_t off = 0; off < len; off += 4096) {
++		uint64_t va = pa + off, tpa = ttbr & 0x0000fffffffff000ULL, out = ~0ULL;
++		for (unsigned level = start; level <= 3; level++) {
++			if (tpa != cached_pa) {
++				table = (volatile uint64_t *)ml_io_map(tpa, 4096);
++				cached_pa = tpa;
++			}
++			if (table == NULL) {
++				snprintf(why, why_size, "bank %d table map", bank);
++				return FALSE;
++			}
++			uint64_t d = table[(va >> (39 - 9 * level)) & 0x1ffU];
++			if ((d & 1U) == 0) {
++				snprintf(why, why_size, "bank %d ttbr %llx: 0x%llx unmapped at L%u", bank, (unsigned long long)ttbr,
++				    (unsigned long long)va, level);
++				return FALSE;
++			}
++			if (level < 3 && (d & 3U) == 3U) {
++				tpa = d & 0x0000fffffffff000ULL;
++				continue;
++			}
++			uint64_t span = 1ULL << (39 - 9 * level);
++			out = (d & 0x0000fffffffff000ULL & ~(span - 1)) | (va & (span - 1));
++			break;
++		}
++		if (out != va) {
++			snprintf(why, why_size, "bank %d: 0x%llx maps to 0x%llx", bank, (unsigned long long)va, (unsigned long long)out);
++			return FALSE;
++		}
++	}
++	snprintf(why, why_size, "bank %d ttbr %llx identity", bank, (unsigned long long)ttbr);
++	return TRUE;
++}
++
+ static int
+ ufs_smmu_retryable(const char *error)
+ {
+@@ -1167,18 +1253,25 @@ wuji_ufs_adopt(void)
+ 		snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u smmu %s blocks %u", big,
+ 		    smmu_error ? smmu_error : "bypass ok", wuji_ufs.dma_blocks);
+ 		/* 1: only with the SMMU bypass in place; 2: also without it (may reset, as a fresh buffer once did). */
+-		if (wuji_ufs.dma_blocks < DATA_BYTES / WUJI_UFS_BLOCK && (big == 2 || (big == 1 && smmu_error == NULL))) {
++		if (wuji_ufs.dma_blocks < DATA_BYTES / WUJI_UFS_BLOCK && big != 0) {
+ 			vm_offset_t data_va = 0;
+ 			if (kmem_alloc_contig(kernel_map, &data_va, DATA_BYTES, 0x3fff, (ppnum_t)(0xF3800000ULL >> 12) - 1, 0,
+ 			    KMA_DATA, VM_KERN_MEMORY_BSD) == KERN_SUCCESS && data_va != 0) {
+ 				uint64_t data_pa = kvtophys(data_va);
+-				if (data_pa != 0 && data_pa + DATA_BYTES <= 0x100000000ULL) {
++				char why[96] = "";
++				/* 1: with the bypass, or where the firmware's context maps the buffer one to one; 2: regardless. */
++				boolean_t reach = big == 2 || smmu_error == NULL ||
++				    (data_pa != 0 && ufs_smmu_fw_identity(data_pa, DATA_BYTES, why, sizeof(why)));
++				if (!reach) {
++					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u smmu %s: %s, 8 KiB kept", big,
++					    smmu_error ? smmu_error : "bypass ok", why);
++				} else if (data_pa != 0 && data_pa + DATA_BYTES <= 0x100000000ULL) {
+ 					wuji_ufs.data = (uint8_t *)data_va;
+ 					wuji_ufs.data_pa = data_pa;
+ 					wuji_ufs.dma_blocks = DATA_BYTES / WUJI_UFS_BLOCK;
+ 					wuji_ufs_hex("ufs: 128k data pa", data_pa);
+-					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u smmu %s: 128 KiB data at 0x%llx",
+-					    big, smmu_error ? smmu_error : "bypass ok", (unsigned long long)data_pa);
++					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u smmu %s %s: 128 KiB data at 0x%llx",
++					    big, smmu_error ? smmu_error : "bypass ok", why, (unsigned long long)data_pa);
+ 				} else {
+ 					wuji_ufs_hex("ufs: 128k data rejected pa", data_pa);
+ 					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u: buffer pa 0x%llx above 4 GiB, 8 KiB kept",
