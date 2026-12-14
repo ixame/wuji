@@ -26,8 +26,8 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
  	{
  		extern int wuji_var_tmpfs_init(proc_t p);
  		(void)wuji_var_tmpfs_init(p);
-+		extern void pandora_cpu_start(void);
-+		pandora_cpu_start();
++		extern void pandora_cpu_init(void);
++		pandora_cpu_init();
  	}
  
  	vm_init_before_launchd();
@@ -107,7 +107,7 @@ new file mode 100644
 +extern void IOSleep(unsigned int milliseconds);
 +extern processor_t thread_bind(processor_t processor);   /* kern/sched_prim.h, not exported to BSD */
 +extern uint64_t pandora_cpu_idle_mach(int cpu);            /* osfmk/arm/pandora_cpu_idle.c */
-+extern bool pandora_cpu_started(int cpu);                   /* osfmk/arm/pandora_cpu_idle.c (0312) */
++extern bool pandora_cpu_inited(int cpu);                   /* osfmk/arm/pandora_cpu_idle.c (0312) */
 +static inline void pandora_perfctl_start(void) {}
 +static inline void pandora_perfctl_log(void) {}
 +extern void pandora_idle_start(void);                       /* osfmk/arm/pandora_cpu_idle.c (0215) */
@@ -300,7 +300,7 @@ new file mode 100644
 +static uint32_t
 +cpu_clock_on(int cpu)
 +{
-+	if (!pandora_cpu_started(cpu)) {
++	if (!pandora_cpu_inited(cpu)) {
 +		return 0;
 +	}
 +	processor_t p = cpu_to_processor(cpu);
@@ -918,9 +918,9 @@ new file mode 100644
 +#include <pexpert/pexpert.h>
 +
 +/* Patch 0312: whether CPU was started (boot-arg cpus may start fewer than the phone's 8; cpu_to_processor asserts). */
-+bool pandora_cpu_started(int cpu);
++bool pandora_cpu_inited(int cpu);
 +bool
-+pandora_cpu_started(int cpu)
++pandora_cpu_inited(int cpu)
 +{
 +	return cpu >= 0 && cpu <= ml_get_max_cpu_number();
 +}
@@ -929,7 +929,7 @@ new file mode 100644
 +uint64_t
 +pandora_cpu_idle_mach(int cpu)
 +{
-+	if (!pandora_cpu_started(cpu)) {
++	if (!pandora_cpu_inited(cpu)) {
 +		return 0;
 +	}
 +	processor_t p = cpu_to_processor(cpu);
