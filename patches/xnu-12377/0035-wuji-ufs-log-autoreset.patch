@@ -1,0 +1,430 @@
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index 2deb381..2b6fe55 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -36,6 +36,8 @@
+ #include <libkern/libkern.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
+ 
+ struct wuji_ufs_extent {
+ 	uint64_t file_block;
+@@ -2482,3 +2484,196 @@ wuji_var_tmpfs_init(proc_t p)
+ 	printf("wuji_var: tmpfs /private/var mount rc=%d dirs=%d\n", err, created);
+ 	return err;
+ }
++
++
++/*
++ * wuji bring-up: UniXNU's persistent log (docs/porting/log-capture "persistent logs"), kept in a pinned file of Android's
++ * userdata instead of a reserved region at its end, so nothing is repartitioned: /data/unixnu/wuji-log.img, 32 MiB, made by
++ * pinfile create (F2FS never moves a pinned file) and read back from Android with pinfile rawread, below the
++ * encryption layer. The extents are pinfile's FIEMAP output (4 KiB blocks, userdata-relative). Every write is checked
++ * against them right before it is issued. Block 0 is the header, blocks 1.. a ring of the console stream
++ * (osfmk/console/serial_console.c wuji_log_ring): stream byte n is at ring offset n % ring_bytes. wuji-log=0 turns it off.
++ */
++static const struct wuji_ufs_extent wuji_log_extents[] = {
++	{ 0ULL, 4916736ULL, 7680ULL },
++	{ 7680ULL, 4924928ULL, 512ULL },
++};
++#define WUJI_LOG_FILE_BLOCKS 8192ULL
++#define WUJI_LOG_RING_BLOCKS (WUJI_LOG_FILE_BLOCKS - 1)
++#define WUJI_LOG_MEM_BYTES (1024ULL * 1024ULL)        /* osfmk/console/serial_console.c WUJI_LOG_RING_BYTES */
++#define WUJI_LOG_MEM_SAFE (WUJI_LOG_MEM_BYTES - 64 * 1024)
++
++struct wuji_log_header {
++	char     magic[8];          /* "WUJILOG1" */
++	uint32_t version;           /* 1 */
++	uint32_t ring_bytes;
++	uint64_t total;             /* stream bytes written so far */
++	uint64_t seq;               /* flush count */
++	uint64_t boot_id;           /* mach_absolute_time at start */
++	uint64_t lost;              /* stream bytes that left the memory ring before they were flushed */
++	uint32_t errors;
++	uint32_t final;             /* 1 after the last flush before a reset */
++	char     tag[32];           /* boot-arg wuji-tag */
++};
++
++extern char *volatile wuji_log_ring;
++extern void wuji_log_ring_attach(char *ring);
++extern uint64_t wuji_log_ring_total;
++static LCK_MTX_DECLARE(wuji_log_lock, &wuji_ufs_lock_grp);
++static uint8_t *wuji_log_buf;               /* DATA_BYTES */
++static boolean_t wuji_log_on;
++static uint64_t wuji_log_flushed;           /* stream position of the first block not yet complete on UFS */
++static struct wuji_log_header wuji_log_hdr;
++
++/* One FUA WRITE(10) of `blocks` blocks at absolute LUN 0 block `lba` from src (at most one DMA buffer). */
++static int
++ufs_write_blocks_fua(uint64_t lba, uint32_t blocks, const void *src)
++{
++	if (blocks == 0 || blocks > wuji_ufs.dma_blocks || !wuji_ufs_device_blocks_valid ||
++	    lba > ~0ULL - blocks || lba + blocks > wuji_ufs_device_blocks) {
++		return EIO;
++	}
++	uint8_t cdb[10] = { 0x2a, 0x08,       /* WRITE(10), FUA */
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(blocks >> 8), (uint8_t)blocks, 0 };
++	uint32_t ocs = 0;
++	lck_mtx_lock(&wuji_ufs_cmd_lock);
++	memcpy(wuji_ufs.data, src, (size_t)blocks * WUJI_UFS_BLOCK);
++	int error = ufs_command_unlocked(0, cdb, sizeof(cdb), blocks * WUJI_UFS_BLOCK, TRUE, &ocs);
++	lck_mtx_unlock(&wuji_ufs_cmd_lock);
++	return error;
++}
++
++/* Write file blocks [file_block, file_block + blocks) of the log file, split at extent boundaries. */
++static int
++wuji_log_write(uint64_t file_block, uint32_t blocks, const uint8_t *src)
++{
++	if (!wuji_userdata_first_valid || file_block >= WUJI_LOG_FILE_BLOCKS || blocks > WUJI_LOG_FILE_BLOCKS - file_block) {
++		return EINVAL;
++	}
++	while (blocks) {
++		const struct wuji_ufs_extent *e = NULL;
++		for (unsigned i = 0; i < sizeof(wuji_log_extents) / sizeof(wuji_log_extents[0]); i++) {
++			if (file_block >= wuji_log_extents[i].file_block &&
++			    file_block < wuji_log_extents[i].file_block + wuji_log_extents[i].blocks) {
++				e = &wuji_log_extents[i];
++				break;
++			}
++		}
++		if (e == NULL) {
++			return EINVAL;
++		}
++		uint32_t run = (uint32_t)MIN((uint64_t)blocks, e->file_block + e->blocks - file_block);
++		run = MIN(run, wuji_ufs.dma_blocks);
++		uint64_t first = wuji_userdata_first + e->part_block, lba = first + (file_block - e->file_block);
++		/* inside this extent, inside userdata */
++		if (lba < first || lba + run > first + e->blocks || e->part_block + e->blocks > wuji_userdata_blocks) {
++			return EINVAL;
++		}
++		int error = ufs_write_blocks_fua(lba, run, src);
++		if (error) {
++			return error;
++		}
++		src += (size_t)run * WUJI_UFS_BLOCK;
++		file_block += run;
++		blocks -= run;
++	}
++	return 0;
++}
++
++static void
++wuji_log_flush(boolean_t final)
++{
++	lck_mtx_lock(&wuji_log_lock);
++	const uint64_t ring = WUJI_LOG_RING_BLOCKS * WUJI_UFS_BLOCK;
++	uint64_t total = os_atomic_load(&wuji_log_ring_total, relaxed);
++	uint64_t from = wuji_log_flushed & ~(uint64_t)(WUJI_UFS_BLOCK - 1);
++	uint64_t oldest = total > WUJI_LOG_MEM_SAFE ? total - WUJI_LOG_MEM_SAFE : 0;
++	oldest = (oldest + WUJI_UFS_BLOCK - 1) & ~(uint64_t)(WUJI_UFS_BLOCK - 1);
++	if (from < oldest) {
++		wuji_log_hdr.lost += oldest - from;
++		from = oldest;
++	}
++	if (total > ring && from < total - ring) {
++		from = (total - ring) & ~(uint64_t)(WUJI_UFS_BLOCK - 1);
++	}
++	int error = 0;
++	while (from < total && !error) {
++		uint64_t k = from / WUJI_UFS_BLOCK;
++		uint64_t slot = k % WUJI_LOG_RING_BLOCKS;
++		uint32_t run = (uint32_t)MIN((total - from + WUJI_UFS_BLOCK - 1) / WUJI_UFS_BLOCK, (uint64_t)(DATA_BYTES / WUJI_UFS_BLOCK));
++		run = (uint32_t)MIN((uint64_t)run, WUJI_LOG_RING_BLOCKS - slot);
++		for (uint64_t i = 0; i < (uint64_t)run * WUJI_UFS_BLOCK; i++) {
++			uint64_t pos = from + i;
++			wuji_log_buf[i] = pos < total ? (uint8_t)wuji_log_ring[pos % WUJI_LOG_MEM_BYTES] : 0;
++		}
++		error = wuji_log_write(1 + slot, run, wuji_log_buf);
++		from += (uint64_t)run * WUJI_UFS_BLOCK;
++	}
++	if (error) {
++		wuji_log_hdr.errors++;
++	} else {
++		wuji_log_flushed = total;
++	}
++	wuji_log_hdr.total = total;
++	wuji_log_hdr.seq++;
++	wuji_log_hdr.final = final ? 1 : 0;
++	bzero(wuji_log_buf, WUJI_UFS_BLOCK);
++	memcpy(wuji_log_buf, &wuji_log_hdr, sizeof(wuji_log_hdr));
++	if (wuji_log_write(0, 1, wuji_log_buf) != 0) {
++		wuji_log_hdr.errors++;
++	}
++	lck_mtx_unlock(&wuji_log_lock);
++}
++
++void wuji_log_flush_final(void);
++void
++wuji_log_flush_final(void)
++{
++	if (wuji_log_on) {
++		wuji_log_flush(TRUE);
++	}
++}
++
++static void
++wuji_log_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		assert_wait_timeout((event_t)&wuji_log_flushed, THREAD_UNINT, 1000, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++		wuji_log_flush(FALSE);
++	}
++}
++
++void wuji_log_start(void);
++void
++wuji_log_start(void)
++{
++	uint32_t on = 1;
++	(void)PE_parse_boot_argn("wuji-log", &on, sizeof(on));
++	if (!on || wuji_log_on || !wuji_ufs.ready || !wuji_userdata_first_valid) {
++		printf("wuji-log: off (arg %u, ufs %d)\n", on, wuji_ufs.ready);
++		return;
++	}
++	wuji_log_buf = (uint8_t *)kalloc_data(DATA_BYTES, Z_WAITOK | Z_ZERO);
++	char *ring = (char *)kalloc_data(WUJI_LOG_MEM_BYTES, Z_WAITOK | Z_ZERO);
++	if (wuji_log_buf == NULL || ring == NULL) {
++		printf("wuji-log: no memory\n");
++		return;
++	}
++	wuji_log_ring_attach(ring);
++	memcpy(wuji_log_hdr.magic, "WUJILOG1", 8);
++	wuji_log_hdr.version = 1;
++	wuji_log_hdr.ring_bytes = (uint32_t)(WUJI_LOG_RING_BLOCKS * WUJI_UFS_BLOCK);
++	wuji_log_hdr.boot_id = mach_absolute_time();
++	(void)PE_parse_boot_argn("wuji-tag", wuji_log_hdr.tag, sizeof(wuji_log_hdr.tag));
++	wuji_log_hdr.tag[sizeof(wuji_log_hdr.tag) - 1] = '\0';
++	wuji_log_on = TRUE;
++	printf("wuji-log: console to /data/unixnu/wuji-log.img (userdata+%llu, %llu blocks), tag %s\n",
++	    wuji_log_extents[0].part_block, WUJI_LOG_FILE_BLOCKS, wuji_log_hdr.tag[0] ? wuji_log_hdr.tag : "-");
++	wuji_log_flush(FALSE);
++	thread_t thread = THREAD_NULL;
++	if (kernel_thread_start(wuji_log_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 246f84a..392883a 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1168,6 +1168,9 @@ bsd_init(void)
+ 	}
+ #endif /* DEVFS */
+ 	{
++		/* wuji bring-up: console to ramoops and the unattended return path (bsd/kern/kern_xxx.c). */
++		extern void wuji_autoreset_start(void);
++		wuji_autoreset_start();
+ 		extern int wuji_ufs_mount_cryptex(void);
+ 		(void)wuji_ufs_mount_cryptex();
+ 	}
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+index b3f4f82..d4afd2c 100644
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -70,6 +70,8 @@
+ #include <sys/param.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
+ 
+ /* Abnormal exits, written by proc_prepareexit (bsd/kern/kern_exit.c). */
+ char wuji_exit_ring[48][72];
+@@ -78,6 +80,8 @@ char wuji_exit_why[48][120];
+ volatile uint32_t wuji_exit_ring_next;
+ /* Set at the reboot hold: the periodic logs (bsd/dev/wuji_cpu.c) stop so the replay stays on the screen. */
+ volatile int wuji_reboot_held;
++/* Set by wuji_snapshot; the autoreset thread resets 10 s later. */
++extern volatile int wuji_snapshot_taken;
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+ #include <sys/proc_internal.h>
+@@ -417,6 +421,7 @@ wuji_snapshot(void)
+ 	wuji_console_owner = current_thread();
+ 	wuji_console_frozen = 1;
+ 	wuji_reboot_held = 1;
++	wuji_snapshot_taken = 1;
+ 	delay(300 * 1000);
+ 
+ 	printf("\n\n===== wuji-snapshot: %u abnormal exits; the screen stays here (long-press power to leave) =====\n",
+@@ -474,6 +479,111 @@ wuji_snapshot(void)
+ 	wuji_console_owner = NULL;
+ }
+ 
++/*
++ * wuji bring-up: the return path of the unattended loop (UniXNU log-capture "automated cycle"). With wuji-autoreset=<s>
++ * the kernel resets itself, so that the device boots Android again (fastboot boot is one-shot) and the host reads this
++ * boot's console from the pinned log file (bsd/dev/wuji_ufs.c wuji_log): <s> seconds after boot, 10 s after the
++ * crash-loop snapshot, or 5 s after user space asks for a reboot. The reset is PSCI SYSTEM_RESET2 warm reset where the
++ * firmware offers it, else SYSTEM_RESET; the log is flushed to UFS first.
++ */
++volatile int wuji_snapshot_taken;
++static volatile uint64_t wuji_reboot_asked_ns;
++static int wuji_autoreset_secs;
++
++static uint64_t
++wuji_psci(uint64_t fid, uint64_t a1, uint64_t a2)
++{
++	register uint64_t x0 __asm__("x0") = fid;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory", "x4", "x5", "x6", "x7", "x8",
++	    "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
++	return x0;
++}
++
++static uint64_t
++wuji_uptime_ns(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns;
++}
++
++static void __attribute__((noreturn))
++wuji_autoreset_now(const char *why)
++{
++	const int64_t reset2 = (int64_t)wuji_psci(0x8400000aULL, 0xc4000012ULL, 0);
++	printf("wuji-autoreset: %s at %llu s; PSCI %s (features %lld)\n", why,
++	    (unsigned long long)(wuji_uptime_ns() / NSEC_PER_SEC), reset2 >= 0 ? "SYSTEM_RESET2 warm" : "SYSTEM_RESET",
++	    (long long)reset2);
++	printf("wuji-autoreset: end of log\n");
++	extern void wuji_log_flush_final(void);
++	wuji_log_flush_final();
++	delay(200 * 1000);
++	if (reset2 >= 0) {
++		(void)wuji_psci(0xc4000012ULL, 0, 0);
++	}
++	(void)wuji_psci(0x84000009ULL, 0, 0);
++	for (;;) {
++		__asm__ volatile ("wfe");
++	}
++}
++
++void wuji_autoreset_note_reboot(void);
++void
++wuji_autoreset_note_reboot(void)
++{
++	if (wuji_reboot_asked_ns == 0) {
++		wuji_reboot_asked_ns = wuji_uptime_ns();
++	}
++}
++
++static void
++wuji_autoreset_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t snapshot_ns = 0;
++	for (;;) {
++		assert_wait_timeout((event_t)&wuji_autoreset_secs, THREAD_UNINT, 1000, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++		uint64_t now = wuji_uptime_ns();
++		if (wuji_snapshot_taken && snapshot_ns == 0) {
++			snapshot_ns = now;
++		}
++		if (snapshot_ns && now - snapshot_ns >= 10 * NSEC_PER_SEC) {
++			wuji_autoreset_now("crash-loop snapshot");
++		}
++		if (wuji_reboot_asked_ns && now - wuji_reboot_asked_ns >= 5 * NSEC_PER_SEC) {
++			wuji_autoreset_now("user space asked for a reboot");
++		}
++		if (now >= (uint64_t)wuji_autoreset_secs * NSEC_PER_SEC) {
++			if (!wuji_snapshot_taken) {
++				wuji_snapshot();
++			}
++			wuji_autoreset_now("timeout");
++		}
++	}
++}
++
++void wuji_autoreset_start(void);
++void
++wuji_autoreset_start(void)
++{
++	extern void wuji_log_start(void);
++	wuji_log_start();
++	(void)PE_parse_boot_argn("wuji-autoreset", &wuji_autoreset_secs, sizeof(wuji_autoreset_secs));
++	if (wuji_autoreset_secs <= 0) {
++		return;
++	}
++	const uint64_t ver = wuji_psci(0x84000000ULL, 0, 0);
++	printf("wuji-autoreset: armed, %d s; PSCI version 0x%llx, SYSTEM_RESET2 features %lld\n", wuji_autoreset_secs,
++	    (unsigned long long)ver, (long long)(int64_t)wuji_psci(0x8400000aULL, 0xc4000012ULL, 0));
++	thread_t thread = THREAD_NULL;
++	if (kernel_thread_start(wuji_autoreset_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ int
+ reboot(struct proc *p, struct reboot_args *uap, __unused int32_t *retval)
+ {
+@@ -522,6 +632,7 @@ reboot(struct proc *p, struct reboot_args *uap, __unused int32_t *retval)
+ 				printf("wuji-reboot: %s[%d] opt 0x%x: %s\n", p->p_name, proc_getpid(p), uap->opt, why[0] ? why : "(no message)");
+ 				wuji_reboot_held = 1;
+ 				printf("wuji-reboot: holding (wuji-hold-reboot=0 to reboot)\n");
++				wuji_autoreset_note_reboot();
+ 			}
+ 			for (;;) {
+ 				assert_wait((event_t)&hold, THREAD_UNINT);
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 833984a..de034d1 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -138,6 +138,43 @@ wuji_console_history_add(const char *str, int size)
+ 	}
+ }
+ 
++/*
++ * wuji bring-up: every console byte also goes into a 1 MiB ring that bsd/dev/wuji_ufs.c copies, about once a second, into
++ * the pinned log file /data/unixnu/wuji-log.img on UFS (UniXNU's persistent log, kept inside Android's userdata without
++ * repartitioning). Byte n of the stream is at wuji_log_ring[n % WUJI_LOG_RING_BYTES]. The ring is allocated when the log
++ * starts (a static 1 MiB pushed the kernel's __DATA into a retained prelink segment) and begins with the console history.
++ */
++#define WUJI_LOG_RING_BYTES (1024 * 1024)
++char *volatile wuji_log_ring;
++uint64_t wuji_log_ring_total;
++
++static void
++wuji_log_ring_put(const char *str, int size)
++{
++	char *ring = os_atomic_load(&wuji_log_ring, acquire);
++	if (ring == NULL || size <= 0) {
++		return;
++	}
++	uint64_t at = os_atomic_add_orig(&wuji_log_ring_total, (uint64_t)size, relaxed);
++	for (int i = 0; i < size; i++) {
++		ring[(at + (uint64_t)i) % WUJI_LOG_RING_BYTES] = str[i];
++	}
++}
++
++/* Publish ring (WUJI_LOG_RING_BYTES) after copying the console history into it. */
++void wuji_log_ring_attach(char *ring);
++void
++wuji_log_ring_attach(char *ring)
++{
++	uint64_t end = os_atomic_load(&wuji_console_history_end, relaxed);
++	uint64_t have = MIN(end, (uint64_t)WUJI_CONSOLE_HISTORY);
++	for (uint64_t i = 0; i < have; i++) {
++		ring[i] = wuji_console_history[(end - have + i) % WUJI_CONSOLE_HISTORY];
++	}
++	os_atomic_store(&wuji_log_ring_total, have, relaxed);
++	os_atomic_store(&wuji_log_ring, ring, release);
++}
++
+ /* Stop recording and copy the recorded bytes, oldest first, into dst; returns the number copied. */
+ size_t wuji_console_history_take(char *dst, size_t capacity);
+ size_t
+@@ -568,6 +605,7 @@ console_write(char *str, int size)
+ 		return;
+ 	}
+ 
++	wuji_log_ring_put(str, size);
+ 	/* wuji bring-up: the snapshot (bsd/kern/kern_xxx.c) keeps the screen; only its own thread still writes. */
+ 	if (__improbable(wuji_console_frozen) && current_thread() != wuji_console_owner) {
+ 		return;

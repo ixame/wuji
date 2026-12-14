@@ -31,4 +31,4 @@ arm64-sleep-hook.patch
 0032-wuji-strace-snapshot.patch
 0033-wuji-var-owners-off.patch
 0034-wuji-renamex-swap-emulation.patch
-0035-wuji-ramoops-autoreset.patch
+0035-wuji-ufs-log-autoreset.patch
