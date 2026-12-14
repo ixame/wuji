@@ -39,7 +39,7 @@ index ed40f00..f801edf 100644
  			/* The reboot hold keeps its replay on the screen: no more periodic lines. */
  			last_log = last_pctl = now;
 diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
-index 8b13fc6..6e11163 100644
+index 8b13fc6..8cdb314 100644
 --- a/bsd/kern/kern_xxx.c
 +++ b/bsd/kern/kern_xxx.c
 @@ -198,6 +198,276 @@ wuji_reboot_replay(void)
@@ -48,7 +48,7 @@ index 8b13fc6..6e11163 100644
  
 +/*
 + * wuji bring-up: the failed system calls of the daemons named by wuji-strace=<name>[,<name>...] (default
-+ * containermanagerd,usermanagerd; wuji-strace=0 turns it off), each distinct call, error and path once. The 1456b83 boot
++ * containermanagerd,containermanagerd_system,usermanagerd; wuji-strace=0 turns it off), each distinct call, error and path once. The 1456b83 boot
 + * had appprotectiond, pkd, assetsd and lsd abort because containermanagerd returned no container, and containermanagerd
 + * itself does not crash, so its failing calls are the evidence. ENOENT, frequent in normal probing, has its own short list.
 + */
@@ -61,7 +61,7 @@ index 8b13fc6..6e11163 100644
 +static volatile SInt32 wuji_strace_noent_next;
 +static uint32_t wuji_strace_seen[WUJI_STRACE_SEEN];
 +static volatile SInt32 wuji_strace_seen_next;
-+static char wuji_strace_names[4][MAXCOMLEN + 1];
++static char wuji_strace_names[4][2 * MAXCOMLEN + 1];
 +static volatile SInt32 wuji_strace_failures[4];
 +static volatile SInt32 wuji_strace_last_pid[4];
 +static int wuji_strace_names_count = -1;
@@ -126,7 +126,7 @@ index 8b13fc6..6e11163 100644
 +		return;
 +	}
 +	if (wuji_strace_names_count < 0) {
-+		char list[128] = "containermanagerd,usermanagerd";
++		char list[128] = "containermanagerd,containermanagerd_system,usermanagerd";
 +		(void)PE_parse_boot_argn("wuji-strace", list, sizeof(list));
 +		list[sizeof(list) - 1] = '\0';
 +		int n = 0;
@@ -137,7 +137,7 @@ index 8b13fc6..6e11163 100644
 +				while (*e && *e != ',') {
 +					e++;
 +				}
-+				size_t len = MIN((size_t)(e - s), (size_t)MAXCOMLEN);
++				size_t len = MIN((size_t)(e - s), (size_t)(2 * MAXCOMLEN));
 +				if (len > 0) {
 +					memcpy(wuji_strace_names[n], s, len);
 +					wuji_strace_names[n][len] = '\0';
@@ -150,7 +150,7 @@ index 8b13fc6..6e11163 100644
 +	}
 +	int who = -1;
 +	for (int i = 0; i < wuji_strace_names_count; i++) {
-+		if (strncmp(p->p_comm, wuji_strace_names[i], MAXCOMLEN) == 0) {
++		if (strncmp(p->p_name, wuji_strace_names[i], 2 * MAXCOMLEN) == 0) {
 +			who = i;
 +			break;
 +		}
@@ -213,10 +213,10 @@ index 8b13fc6..6e11163 100644
 +	const char *shown = plen > 72 ? path + plen - 72 : path;
 +	char row[120];
 +	if (code == 54 || code == 92 || code == 242 || code == 245 || code == 494) {
-+		snprintf(row, sizeof(row), "%.12s %s(%d) e%d 0x%llx %s", p->p_comm, wuji_strace_call_name(code), code, error,
++		snprintf(row, sizeof(row), "%.24s %s(%d) e%d 0x%llx %s", p->p_name, wuji_strace_call_name(code), code, error,
 +		    (unsigned long long)cmd, shown);
 +	} else {
-+		snprintf(row, sizeof(row), "%.12s %s(%d) e%d %s%s", p->p_comm, wuji_strace_call_name(code), code, error,
++		snprintf(row, sizeof(row), "%.24s %s(%d) e%d %s%s", p->p_name, wuji_strace_call_name(code), code, error,
 +		    plen > 72 ? ".." : "", shown);
 +	}
 +	if (error == ENOENT) {

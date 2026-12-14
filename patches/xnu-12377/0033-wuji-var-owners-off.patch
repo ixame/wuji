@@ -1,0 +1,40 @@
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index 884c9c2..2deb381 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -2450,6 +2450,35 @@ wuji_var_tmpfs_init(proc_t p)
+ 		printf("wuji_var: set dyld_flags=0x%llx (skip libignition)\n", (unsigned long long)dyld_flags);
+ 	}
+ #endif
++	if (err == 0) {
++		/*
++		 * Owners off, as UniXNU's iPadOS Data volume: its seed is written with owners off and mounted with the
++		 * anonymous owner 99 (offline-owner-systemos-mount.patch), so a process that is not root sees itself as the
++		 * owner of every Data item. The mirror above keeps the sealed volume's owners and modes, under which the
++		 * mobile daemons (appprotectiond, pkd, assetsd, lsd) got no container on the 1456b83 boot. Root still sees the
++		 * recorded owners. wuji-var-owners=1 keeps ownership enforced.
++		 */
++		int owners = 0;
++		(void)PE_parse_boot_argn("wuji-var-owners", &owners, sizeof(owners));
++		vnode_t var = NULLVP;
++		int lrc = owners ? 0 : vnode_lookup("/private/var", 0, &var, ctx);
++		if (!owners && lrc == 0) {
++			mount_t mp = vnode_mount(var);
++			if (mp != NULL && strcmp(vfs_statfs(mp)->f_fstypename, "tmpfs") == 0) {
++				mount_lock(mp);
++				mp->mnt_fsowner = 99;
++				mp->mnt_fsgroup = 99;
++				mp->mnt_flag |= MNT_IGNORE_OWNERSHIP;
++				mount_unlock(mp);
++				printf("wuji_var: /private/var owners off (anonymous owner 99, as UniXNU Data)\n");
++			} else {
++				printf("wuji_var: /private/var is %s, owners left on\n", mp ? vfs_statfs(mp)->f_fstypename : "?");
++			}
++			vnode_put(var);
++		} else if (!owners) {
++			printf("wuji_var: owners off: lookup rc=%d\n", lrc);
++		}
++	}
+ 	printf("wuji_var: tmpfs /private/var mount rc=%d dirs=%d\n", err, created);
+ 	return err;
+ }
