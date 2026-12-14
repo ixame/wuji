@@ -9,6 +9,7 @@ reference names the kernelcache functions after an older kernel.
 import argparse
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -33,6 +34,11 @@ def main():
                 and saved["sha256"] == reference.file_hash(final))
     except (OSError, ValueError, KeyError):
         same = False
+    if not same and os.environ.get("WUJI_FAST_REF") == "1" and final.is_file():
+        # Local iteration only: a reference of older patches still names every function the change did not touch.
+        # The prelink regression policy fails the build if that leaves a new gap; CI never sets this.
+        print(f"wuji-fileset-ref: WUJI_FAST_REF=1, reusing the reference of an earlier source: {final}")
+        return
     if same:
         print(f"wuji-fileset-ref: cached RELEASE reference matches the patched source: {final}")
         return
