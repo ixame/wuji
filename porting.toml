@@ -1,189 +1,386 @@
 schema_version = 1
 
 [device]
-name = "example"
-soc = "SM8550"
-os_profile = "ipados-17.7.11-21H461"
-summary = "Device template. Complete each area with board-specific inputs and evidence."
+name = "wuji"
+soc = "SM8850"
+os_profile = "ipados-27.0.1-24A446"
+summary = "Lenovo Legion Y700 AI Infinite 5G (TB324ZC, SM8850-AC). Mu-Silicium UEFI, DarwinBoot and XNU entry through MMU enable observed on the panel; SMP, UFS root, legacy display and CPU frequency are implemented and await device results."
 
 [[area]]
 id = "configuration"
-status = "planned"
-components = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
-paths = ["board.toml", "feeds.toml", "configs/**", ".gitmodules", ".github/**", ".gitignore"]
-inputs = ["Identify the configuration hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for configuration."]
-procedure = ["Follow the configuration stage in the porting guide and record the actual commands."]
-findings = ["Collect the first configuration observation, its cause when established, and the resulting implementation decision."]
-completion = ["All source pins resolve; every selected component has a record; status shows the intended overrides and patch order."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required configuration inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["ArmDTPlatform"]
+paths = ["board.toml", "feeds.toml", "unixnu.lock", "configs/**", ".github/**", ".gitignore", "local.toml.example"]
+inputs = [
+  "SoC feed sm8850 from https://github.com/Sunshineix/UniXNU-sm8850-common at 01dc053d5bc4a8590b4f66a65761bbb998de8066; UniXNU has no official SM8850 common repository.",
+  "Apple open-source and edk2 pins resolved by unixnu fetch in unixnu.lock (xnu d8b80295118ef25ac3a784134bcf95cd8e88109f, mu_basecore cfb93724a06ff86ff5ba971413368a7809ee42a5).",
+  "Firmware checkout uefi-wuji: the uefi-wuji branch of this repository, mirrored by the private ixame/uefi-wuji repository.",
+]
+configuration = [
+  "board.toml [board]: name = wuji, soc = SM8850, soc_source = sm8850, os_profile = ipados-27.0.1-24A446, kit = wuji.",
+  "board.toml [components].include = ArmDTPlatform, ArmCpu, XnuPrelink, DarwinBoot, GopFramebuffer, AppleKeyStoreState.",
+  "Default kernel: defconfig wuji_ipados27_defconfig with arch common.config, soc sm8850.config and os ipados.config fragments.",
+  "Patch order: arch:patches/xnu/series, device:patches/xnu-12377/pre-os-series, os:patches/xnu/series, device:patches/xnu-12377/series.",
+  "Fallback profile ipados-17.7.11-21H461 via [os_overrides]: wuji_ipados17_defconfig, ADT chip_id 207, SoftwareAES added, 64 MiB payload.",
+]
+procedure = [
+  "python3 ../UniXNU/unixnu fetch -D . --os ipados-27.0.1-24A446",
+  "scripts/package.sh --check --os ipados-27.0.1-24A446",
+  "Run Actions, package, os = 27 on the macos-26 runner with the UNIXNU_UNIQUE_CHIP_ID secret set.",
+]
+findings = [
+  "xnu-12377 for arm64e needs Apple Clang (__ptrauth authenticates-null-values), so the iPadOS 27 profile builds on the macos-26 runner; the iPadOS 17 arm64 profile also builds on Linux.",
+  "The private firmware repository cannot be checked out with the default token, so the workflow defaults to the same-repository uefi-wuji branch and accepts uefi_repo with UEFI_REPO_TOKEN.",
+  "The package workflow pins UniXNU to 46e733132a52b16fb92f12802cfbe244814e6f2b, the main revision used by the last successful run (8a3ed37) and by the failing runs after it, so upstream changes are adopted deliberately.",
+]
+completion = [
+  "unixnu fetch resolves every source pin and scripts/package.sh --check passes for ipados-27.0.1-24A446.",
+  "The package workflow uploads boot.img, kernel.macho and package.manifest.json for os = 27.",
+]
+limits = [
+  "The SM8850 SoC feed is a community repository outside the UniXNU organization.",
+]
+next_action = [
+  "Advance the UniXNU pin only together with a green package run, and record the new revision here.",
+]
+evidence = [
+  { kind = "source", reference = "board.toml", result = "Board identity, component selection, kernel inputs and OS overrides." },
+  { kind = "source", reference = "feeds.toml", result = "SM8850 SoC feed pin." },
+  { kind = "source", reference = "unixnu.lock", result = "Resolved source pins." },
+]
 
 [[area]]
 id = "firmware"
-status = "planned"
-components = []
-paths = ["proprietary-files.txt", "scripts/extract-files.py", "scripts/gen-touch-firmware.py"]
-inputs = ["Identify the firmware and boot hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for firmware and boot."]
-procedure = ["Follow the firmware and boot stage in the porting guide and record the actual commands."]
-findings = ["Collect the first firmware and boot observation, its cause when established, and the resulting implementation decision."]
-completion = ["Firmware image builds, enters UniXNU, publishes the framebuffer and preserves the documented memory reservations."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required firmware and boot inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["DarwinBoot"]
+paths = ["proprietary-files.txt"]
+inputs = [
+  "Unlocked bootloader; images are tested RAM-only with fastboot boot.",
+  "uefi-wuji (Mu-Silicium) platform Platforms/Lenovo/wujiPkg/wuji.dsc producing SILICIUM_UEFI.fd.",
+  "UEFI FD at 0xC6900000, size 0x00300000.",
+]
+configuration = [
+  "board.toml [firmware]: config = wuji, dsc = Platforms/Lenovo/wujiPkg/wuji.dsc; defines ENABLE_SECUREBOOT = 0, MEMORY_PROTECTION = TRUE, SHIP_MODE = FALSE, BUILDID_STRING = wuji-bringup.",
+  "Boot image header_version 0 with the payload as ramdisk; [bootimg] adds /reserved-memory/splash_region (cont_splash_region, 0xFC800000, 0x2B00000) to kits/wuji/wuji.dtb.",
+  "[payload]: volume WUJIESP, loader = firmware, timeout = 3.",
+]
+procedure = [
+  "Build the firmware and boot image with scripts/package.sh --os ipados-27.0.1-24A446 --uefi ../uefi-wuji.",
+  "fastboot boot boot.img",
+]
+findings = [
+  "The TB324ZC ABL drops the ramdisk of a boot_img v4 header, so the board uses header_version 0.",
+  "The firmware path SimpleFbDxe, UniXNURamDiskDxe, UniXNU and DarwinBoot v2 loads kernel.macho at 0xE007C000 and reached XNU entry and MMU enable; the green, blue and magenta entry-probe squares were observed on the panel.",
+  "Crashing SPMI/PmicDxe blobs were removed; the firmware uses open-source Silicium/Mu DXEs only.",
+  "The boot partition limit is 96 MiB; the bring-up payload was sized to fit before the iPadOS 27 payload grew to 128 MiB.",
+]
+completion = [
+  "fastboot boot boot.img enters DarwinBoot, publishes the GOP framebuffer and hands off to XNU with the documented reservations.",
+]
+limits = [
+  "The panel observation has no committed log or photo; record a device evidence entry with the image revision.",
+  "Secure boot is disabled for bring-up.",
+]
+next_action = [
+  "Capture the entry-probe result of the next package artifact with its commit and add device evidence.",
+]
+evidence = [
+  { kind = "source", reference = "board.toml", result = "Firmware, boot image and payload settings." },
+  { kind = "source", reference = "docs/PORTING_ROADMAP.md", result = "Verified memory map and boot-image header findings." },
+]
 
 [[area]]
 id = "cpu"
-status = "planned"
-components = []
-paths = ["package/CpuFreq*", "scripts/*armcpu*"]
-inputs = ["Identify the cpu and interrupts hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for cpu and interrupts."]
-procedure = ["Follow the cpu and interrupts stage in the porting guide and record the actual commands."]
-findings = ["Collect the first cpu and interrupts observation, its cause when established, and the resulting implementation decision."]
-completion = ["Every enabled CPU reaches its entry checkpoint and timer/IPI handling works on each enabled CPU."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required cpu and interrupts inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["ArmCpu"]
+paths = ["patches/xnu*/0002-*", "patches/xnu*/0003-*", "patches/xnu-12377/0005-*", "patches/xnu-12377/0011-*"]
+inputs = [
+  "8 Oryon cores: cpu0..cpu5 with Aff2 = 0 (MPIDR 0x0..0x500) and cpu6..cpu7 Prime 4.74 GHz with Aff2 = 1 (0x10000, 0x10100).",
+  "PAC (paca, pacg) is active, which permits the arm64e iPadOS 27 profile.",
+  "XNU runs at EL1 under Gunyah.",
+]
+configuration = [
+  "dts/wuji.dts enables cpu0..cpu7.",
+  "Kernel arguments include pandora_cpu=2.",
+  "Patches 0002 (DT interrupt null guards), 0003 (Aff2 MPIDR mask 0xFFFFFF), 0005 (virtual timer only) and 0011 (SM8850 CPUFreq).",
+]
+procedure = [
+  "Boot with all cores enabled and read the wuji_fbcon log for each CPU entry and timer interrupt.",
+]
+findings = [
+  "XNU masks MPIDR to Aff1:Aff0; the Prime cores differ only in Aff2, so 0003 widens the mask to Aff2:Aff1:Aff0.",
+  "Under Gunyah the kernel uses the virtual timer only (0005).",
+  "The CPUFreq patch calls pandora_cpu_init() rather than pandora_cpu_start() (4f70f45).",
+]
+completion = [
+  "Every enabled CPU reaches its entry checkpoint and timer and IPI handling work on each CPU.",
+]
+limits = [
+  "SMP and CPU frequency scaling have no device result yet.",
+]
+next_action = [
+  "Boot a package artifact that includes 0011 and record the CPU count and frequency table observed on the console.",
+]
+evidence = [
+  { kind = "source", reference = "patches/xnu-12377/0003-wuji-smp-oryon-aff2.patch", result = "Aff2 SMP support." },
+  { kind = "source", reference = "patches/xnu-12377/0011-wuji-sm8850-cpufreq.patch", result = "SM8850 8-core Oryon CPU frequency driver." },
+]
 
 [[area]]
 id = "memory"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["dts/**", "package/*Smmu*", "package/*Memory*", "scripts/*smmu*", "scripts/*memory*"]
-inputs = ["Identify the memory and dma hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for memory and dma."]
-procedure = ["Follow the memory and dma stage in the porting guide and record the actual commands."]
-findings = ["Collect the first memory and dma observation, its cause when established, and the resulting implementation decision."]
-completion = ["All handoff regions are accounted for and each enabled DMA engine accesses its allocated range with the documented cache policy."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required memory and dma inputs before implementation."]
-evidence = []
+paths = ["dts/**", "package/wuji.dtb"]
+inputs = [
+  "16 GB SKU (MemTotal 15,584,684 kB).",
+  "HLOS_XNU kernel window 0xE0000000-0xF3800000 (312 MiB).",
+  "TZ_XPU_Gap 0xD8800000-0xE0000000 is protected.",
+  "Display_Reserved 0xFC800000, size 0x02B00000.",
+  "apps-smmu@15000000 (qcom,qsmmu-v500), UFS stream ID 0x60.",
+]
+configuration = [
+  "dts/wuji.dts memory@0 reg = <0x8 0xc0000000 0x1 0x40000000> (high bank 0x8C0000000, 5 GiB).",
+  "[payload.adt] owned_memory_size = 0x130000000.",
+  "dts/wuji.dts sets apps_smmu status = okay.",
+]
+procedure = [
+  "Compare the UEFI memory map with the ADT memory nodes on each firmware change.",
+]
+findings = [
+  "An access at FAR 0xD887C000 raised an external abort; the TZ XPU range is unusable, so the kernel load window starts at 0xE0000000.",
+  "The memory node dram-base is aligned to the 0xE0000000 HLOS_XNU window (be35b97).",
+  "uefi-wuji exposes a 5 GiB HLOS_High_RAM bank at 0x8C0000000 (uefi-wuji acca938).",
+]
+completion = [
+  "All handoff regions are accounted for, and each enabled DMA engine accesses its allocated range with the documented cache policy.",
+]
+limits = [
+  "SMMU translation for UFS DMA has no device result.",
+]
+next_action = [
+  "Record the kernel physical memory map printed at boot and compare it with the UEFI map.",
+]
+evidence = [
+  { kind = "source", reference = "dts/wuji.dts", result = "Memory, reservation and SMMU nodes." },
+]
 
 [[area]]
 id = "storage"
-status = "planned"
-components = []
-paths = ["drivers/ShengUfs", "scripts/*ufs*", "scripts/*storage*", "scripts/*userdata*", "scripts/*root*"]
-inputs = ["Identify the storage and root hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for storage and root."]
-procedure = ["Follow the storage and root stage in the porting guide and record the actual commands."]
-findings = ["Collect the first storage and root observation, its cause when established, and the resulting implementation decision."]
-completion = ["Host: register, clock, link and SMMU facts match the board inventory.", "Reads: SCSI capacity, GPT and known blocks are correct; OS/SystemOS windows stay within userdata.", "Root: the configured volume mounts and launchd starts. Persistence: writes survive reboot within the allocated Data region."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required storage and root inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["AppleKeyStoreState"]
+paths = ["patches/xnu-12377/0006-*", "patches/xnu-12377/0007-*", "patches/xnu-12377/0008-*", "patches/xnu-12377/0009-*", "package/KeyStoreProbe.cpp"]
+inputs = [
+  "ufshc@1d84000, ufsphy@1d80000, SMMU stream 0x60.",
+  "GPT LUN0 userdata: LBA 5661992-123871226, 4096-byte LBAs (/dev/block/sda14).",
+]
+configuration = [
+  "board.toml [userdata] first_lba, last_lba, lba_bytes.",
+  "Kernel argument rd=wujiufs0; CONFIG_XNU_NATIVE_UFS is not set.",
+  "Patches 0006 (pinned SHNGROOT UFS root), 0007 (read-only BSD APFS), 0008 (Cryptex mount), 0009 (/private/var tmpfs).",
+]
+procedure = [
+  "Boot with rd=wujiufs0 and confirm the root mount and launchd start on the console.",
+]
+findings = [
+  "A prelinked com.apple.filesystems.apfs collides with the built-in apfs VFS name and mis-binds vnop_*_desc in vfs_fsadd, so the prelink roots omit it.",
+  "SystemCryptex mounts onto /private/preboot/Cryptexes/OS through tmpfs so the /System/Cryptexes/OS symlink resolves.",
+  "The sealed /private/var is mirrored into a writable tmpfs with an iterative heap breadth-first copy.",
+]
+completion = [
+  "SCSI capacity, GPT and known blocks read correctly; the root volume mounts and launchd starts; writes survive reboot within the Data region.",
+]
+limits = [
+  "APFS is read-only and /private/var is tmpfs, so Data does not persist across reboots.",
+]
+next_action = [
+  "Record the root mount and launchd start of a package artifact, then plan persistent Data.",
+]
+evidence = [
+  { kind = "source", reference = "patches/xnu-12377/0006-wuji-sm8850-ufs-root.patch", result = "SM8850 UFS root driver." },
+  { kind = "source", reference = "patches/xnu-12377/0009-wuji-var-tmpfs.patch", result = "Writable /private/var tmpfs." },
+]
 
 [[area]]
 id = "display"
-status = "planned"
-components = []
-paths = ["package/*Display*", "package/*Framebuffer*", "package/*Backlight*", "package/AppleARMBacklight.cpp", "package/GeniI2c*", "scripts/*display*", "scripts/*gop*", "scripts/*framebuffer*"]
-inputs = ["Identify the display hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for display."]
-procedure = ["Follow the display stage in the porting guide and record the actual commands."]
-findings = ["Collect the first display observation, its cause when established, and the resulting implementation decision."]
-completion = ["A known frame appears with correct geometry and colors, then userland presentation and backlight controls work."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required display inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["GopFramebuffer"]
+paths = ["patches/xnu*/0001-*", "scripts/build-wuji-legacy-display-27.py", "scripts/legacy-display-24A446.json", "package/LegacyDisplayProbe.cpp"]
+inputs = [
+  "Tianma RM693A0 AMOLED, DSC command mode, 1600x2560.",
+  "UEFI GOP framebuffer at 0xFC800000, 32 bpp, stride 6400.",
+]
+configuration = [
+  "CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y; archive build-wuji-legacy-display-27.py.",
+  "Kernel arguments offline-legacy-gop=1, offline-legacy-unit-scale=2, vsync=60, vsync-fixed=1.",
+  "Patch 0001 adds the wuji_fbcon text console (scale 2, 100x80).",
+]
+procedure = [
+  "Boot and confirm the console, then SpringBoard presentation on the GOP framebuffer.",
+]
+findings = [
+  "LegacyDisplaySupport27 uses the exact 24A446 request layout offsets and concrete stubs for optional GPU, DPU and trace hooks.",
+]
+completion = [
+  "The panel shows the console and the iPadOS UI at 1600x2560 without tearing or offset.",
+]
+limits = [
+  "Presentation is CPU-driven on the GOP framebuffer; there is no brightness control.",
+]
+next_action = [
+  "Record the first SpringBoard frame from a package artifact.",
+]
+evidence = [
+  { kind = "source", reference = "scripts/build-wuji-legacy-display-27.py", result = "iPadOS 27 legacy display archive." },
+]
 
 [[area]]
 id = "input"
 status = "planned"
 components = []
-paths = ["drivers/ShengHidInput", "drivers/ShengNovatekTouch", "package/*Touch*", "package/*Button*", "scripts/*touch*", "scripts/*hid*"]
-inputs = ["Identify the input hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for input."]
-procedure = ["Follow the input stage in the porting guide and record the actual commands."]
-findings = ["Collect the first input observation, its cause when established, and the resulting implementation decision."]
-completion = ["Touches map to the display, simultaneous contacts keep stable IDs, release events arrive, and buttons produce expected HID reports."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required input inputs before implementation."]
+paths = ["firmware/touch/**", "package/*Touch*", "package/*Hid*", "patches/**/*touch*"]
+inputs = [
+  "Goodix gt9976n_thp on QUPv3 SPI at 30 MHz (vendor 0x27c6, product 0x0200 touch, 0x0210 stylus).",
+  "vol_up on TLMM GPIO 101, active low; power and vol_down on PMK8850 PON.",
+]
+configuration = ["Kernel argument offline-key-events=1."]
+procedure = ["Identify the SPI controller, interrupt pin and firmware path in the vendor DTB."]
+findings = ["No input driver is selected yet."]
+completion = ["Touch contacts and the volume and power keys reach the HID event system with correct coordinates."]
+limits = ["Touch firmware is not extracted (proprietary-files.txt marks it optional)."]
+next_action = ["Extract the gt9976n firmware and record the SPI bus and interrupt for the touch controller."]
 evidence = []
 
 [[area]]
 id = "gpu"
 status = "planned"
 components = []
-paths = ["package/*Gpu*", "package/*Gmu*", "package/*Adreno*", "scripts/*adreno*", "scripts/*gpu*", "scripts/*metal*", "scripts/*turnip*", "scripts/*air*"]
-inputs = ["Identify the gpu hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for gpu."]
-procedure = ["Follow the gpu stage in the porting guide and record the actual commands."]
-findings = ["Collect the first gpu observation, its cause when established, and the resulting implementation decision."]
-completion = ["GPU submissions complete, mapping/fence handling is correct, a known image renders, and the selected Metal client presents it."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required gpu inputs before implementation."]
+paths = ["firmware/gpufw/**", "package/*Adreno*", "patches/**/*gpu*"]
+inputs = [
+  "Adreno 840v2 (qcom,kgsl-3d0@3d00000, chipid 0x44050a01, ubwc-mode 6).",
+  "GMU at 0x3d37000, HFI SPI 0x130, GMU SPI 0x131.",
+  "Firmware gen80200_sqe.fw, gen80200_gmu.bin, gen80200_aqe.fw, gen80200_zap.mbn.",
+]
+configuration = ["CONFIG_XNU_NATIVE_ADRENO is not set."]
+procedure = ["Fill the firmware SHA-256 values in proprietary-files.txt, then port the GMU and HFI start sequence."]
+findings = ["The SM8850 GMU, HFI, ZAP and submission patches of data-a-live are the porting reference."]
+completion = ["The GMU starts, the CP runs the SQE firmware and a submitted command buffer signals its fence."]
+limits = ["GPU firmware hashes are pending."]
+next_action = ["Extract the four GPU firmware files and record their SHA-256 values."]
 evidence = []
 
 [[area]]
 id = "network"
 status = "planned"
 components = []
-paths = ["drivers/Ath12kWifi", "package/*Wifi*", "package/MhiBoot*", "scripts/*wifi*", "scripts/*mhi*"]
-inputs = ["Identify the network hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for network."]
-procedure = ["Follow the network stage in the porting guide and record the actual commands."]
-findings = ["Collect the first network observation, its cause when established, and the resulting implementation decision."]
-completion = ["Scanning, association, address configuration and sustained receive/transmit traffic pass with the selected firmware."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required network inputs before implementation."]
+paths = ["package/*Wifi*", "package/*Bluetooth*", "patches/**/*wifi*"]
+inputs = ["Wi-Fi and Bluetooth module not yet identified."]
+configuration = ["No network component is selected."]
+procedure = ["Identify the Wi-Fi and Bluetooth module, bus and firmware from the vendor DTB."]
+findings = ["No network work has started."]
+completion = ["The interface associates and transfers packets."]
+limits = ["Outside the current bring-up scope."]
+next_action = ["Record the Wi-Fi and Bluetooth chip and its firmware files."]
+evidence = []
+
+[[area]]
+id = "cellular"
+status = "planned"
+components = []
+paths = ["package/*Modem*", "package/*Qmi*"]
+inputs = ["The 5G SKU has a modem; its firmware and interfaces are not yet recorded."]
+configuration = ["No cellular component is selected."]
+procedure = ["Identify the modem firmware partitions and QRTR services."]
+findings = ["No cellular work has started."]
+completion = ["The modem boots, registers on a network and carries a data session."]
+limits = ["Outside the current bring-up scope."]
+next_action = ["Record the modem firmware partitions of TB324ZC."]
 evidence = []
 
 [[area]]
 id = "audio"
 status = "planned"
 components = []
-paths = ["package/*Adsp*", "package/*Audio*", "package/*Gpr*", "package/QcomGlink*", "package/QcomMdt*", "package/QcomSmem*", "package/QcomSmp2p*", "scripts/*adsp*", "scripts/*audio*", "scripts/*gpr*"]
-inputs = ["Identify the audio hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for audio."]
-procedure = ["Follow the audio stage in the porting guide and record the actual commands."]
-findings = ["Collect the first audio observation, its cause when established, and the resulting implementation decision."]
-completion = ["Each declared route carries the selected audio format through playback or capture and handles start/stop correctly."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required audio inputs before implementation."]
+paths = ["firmware/adsp/**", "package/*Audio*"]
+inputs = ["ADSP firmware under /vendor/firmware_mnt/image."]
+configuration = ["No audio component is selected."]
+procedure = ["Identify the codec, amplifiers and ADSP services from the vendor DTB."]
+findings = ["No audio work has started."]
+completion = ["Playback and capture work through the DSP route."]
+limits = ["Outside the current bring-up scope."]
+next_action = ["Record the codec and amplifier parts and their buses."]
 evidence = []
 
 [[area]]
 id = "power"
 status = "planned"
 components = []
-paths = ["package/*Battery*", "package/*Battmgr*", "package/*Power*", "package/*PlatformPower*", "package/QcomQmp*", "package/QcomRpmh*", "package/QcomScm.h", "scripts/*power*", "scripts/*battery*", "scripts/*pmgr*"]
-inputs = ["Identify the power hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for power."]
-procedure = ["Follow the power stage in the porting guide and record the actual commands."]
-findings = ["Collect the first power observation, its cause when established, and the resulting implementation decision."]
-completion = ["Declared power controls and battery readings match observations; each claimed sleep/resume transition restores its dependent peripherals."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required power inputs before implementation."]
+paths = ["patches/xnu*/arm64-sleep-hook.patch", "patches/xnu-12377/platform-power-hook.patch"]
+inputs = ["PMK8850 PON for power key; battery and charger parts not yet recorded."]
+configuration = [
+  "[adt.defaults.u32] sleep-disabled = 1.",
+  "Kernel argument disable-watchdogd=1.",
+  "arm64-sleep-hook.patch and platform-power-hook.patch provide the hooks ArmCpu and the boot-progress patch link against.",
+]
+procedure = ["Record the regulators, battery gauge and charger from the vendor DTB."]
+findings = ["Sleep is disabled for bring-up; the hooks only satisfy link requirements."]
+completion = ["Battery level is reported and sleep and wake work."]
+limits = ["No power management is implemented."]
+next_action = ["Record the battery gauge and charger parts."]
 evidence = []
 
 [[area]]
 id = "packaging"
-status = "planned"
-components = []
-paths = ["scripts/*payload*", "scripts/*image*", "scripts/*flash*", "patches/**", "package/Kit.toml"]
-inputs = ["Identify the image assembly hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for image assembly."]
-procedure = ["Follow the image assembly stage in the porting guide and record the actual commands."]
-findings = ["Collect the first image assembly observation, its cause when established, and the resulting implementation decision."]
-completion = ["Kernel and prelink succeed, payload contains all declared inputs, and the boot image matches the bootloader format and size limit."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required image assembly inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["XnuPrelink"]
+paths = ["scripts/package.sh", "scripts/fix-wuji-prelink.py", "scripts/build-wuji-fileset-ref.py", "patches/xnu/series", "patches/xnu-12377/series", "patches/xnu-12377/pre-os-series", "patches/xnu-12377/0004-*", "patches/xnu-12377/0010-*", "package/.gitkeep"]
+inputs = [
+  "iPadOS 27.0.1 24A446 IPSW with its static and system trust caches.",
+  "ADT identity iPad17,3 (J820AP), chip_id 33090; platform seed from UNIXNU_UNIQUE_CHIP_ID.",
+]
+configuration = [
+  "CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y; CONFIG_XNU_CRYPTO_BOOTSTRAP = source.",
+  "[os_overrides.\"ipados-27.0.1-24A446\".kernel.prelink] roots without com.apple.filesystems.apfs; kernel.prelink.regression_policy removed.",
+  "[payload] size_mib = 128; [payload.adt] unique_chip_id = required.",
+  "Patches 0004 (exported _unixnu_kernel_stack_shift) and 0010 (Darwin 26 ABI: posix_spawnattr, lockdown_mode, 16K dyld pager, IOUserClient2022, dataprotect).",
+]
+procedure = [
+  "scripts/package.sh --os ipados-27.0.1-24A446 --uefi ../uefi-wuji --trust-cache <bundle>",
+  "python3 scripts/fix-wuji-prelink.py kernel.macho, rebuild the payload with unixnu payload, then fix-wuji-prelink.py --splice boot.img payload.img.",
+]
+findings = [
+  "After prelink, com.apple.security.sandbox keeps one unmapped GOT slot and com.apple.filesystems.tmpfs keeps 11 mis-bound vnop_*_desc slots; fix-wuji-prelink.py rebinds them to _thread_tid and the kernel descriptors.",
+  "The RELEASE fileset reference is cached in CI because rebuilding it costs about 10 minutes.",
+]
+completion = [
+  "scripts/package.sh alone produces a bootable boot.img for os = 27 without post-processing.",
+]
+limits = [
+  "fix-wuji-prelink.py hard-codes 24A446 symbol offsets and runs outside package.sh.",
+  "Package runs fail in the Build UniXNU package step from 21b13fc onward; the last success is 8a3ed37.",
+]
+next_action = [
+  "Read the failing package log, restore a green run, then move the prelink fix into XnuPrelink or a board step.",
+]
+evidence = [
+  { kind = "source", reference = "scripts/fix-wuji-prelink.py", result = "Post-prelink GOT and vnop descriptor rebinding." },
+  { kind = "source", reference = ".github/workflows/package.yml", result = "CI packaging sequence." },
+]
 
 [[area]]
 id = "diagnostics"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["scripts/check-*", "scripts/probe-*", "scripts/audit-*", "scripts/read-*", "scripts/prepare-*", "scripts/data/**", "package/tests/**", "package/*Tests*", "package/*Diagnostic*", "package/*Probe*", "package/Boot*", "package/linux-log/**", "unixnu.lock"]
-inputs = ["Identify the diagnostics hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for diagnostics."]
-procedure = ["Follow the diagnostics stage in the porting guide and record the actual commands."]
-findings = ["Collect the first diagnostics observation, its cause when established, and the resulting implementation decision."]
-completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required diagnostics inputs before implementation."]
-evidence = []
+paths = ["scripts/*diag*", "scripts/*probe*"]
+inputs = ["Panel framebuffer only; no serial or USB debug transport is recorded."]
+configuration = [
+  "[payload] panic_screen = true (entry probe squares and panic screen).",
+  "Kernel arguments -v, serial=3, debug=0x14e.",
+]
+procedure = ["Read the entry-probe colours and the wuji_fbcon log on the panel after fastboot boot."]
+findings = ["The entry probe confirmed loader handoff and MMU enable before the console existed."]
+completion = ["Every boot reports its last stage on the panel with the image revision."]
+limits = ["Logs are read from the screen; none are captured to a file."]
+next_action = ["Record each device test with the package artifact commit and a photo or transcript of the console."]
+evidence = [
+  { kind = "source", reference = "board.toml", result = "Payload diagnostic settings." },
+]
