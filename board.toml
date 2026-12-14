@@ -9,7 +9,7 @@ description = "Lenovo Legion Y700 AI Infinite 5G (TB324ZC, wuji, qcom,canoe, SM8
 kit = "wuji"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "SoftwareAES"]
 
 [kernel]
 defconfig = "wuji_ipados27_defconfig"
@@ -22,6 +22,7 @@ archives = [
   "component:ArmCpu",
   "build-libpthread-kernel.py",
   "component:AppleKeyStoreState",
+  "component:SoftwareAES",
   "build-wuji-legacy-display-27.py",
   "build-wuji-fileset-ref.py --tree . --lto",
 ]

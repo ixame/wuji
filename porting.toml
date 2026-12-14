@@ -39,6 +39,7 @@ findings = [
   "unixnu fetch rewrites unixnu.lock for the selected OS profile; cc7e906 records the iPadOS 27 resolution in place of the iPadOS 17 one.",
   "The package workflow keys the RELEASE reference cache on the arch, OS, UniXNU and wuji xnu-12377 patches, so a patch change no longer restores a reference under the same key.",
   "[adt.defaults.u32] kern.maxvnodes = 32768: the 4021aaa boot reached userspace (daemons, Apple logo) and then looped on vnode: table is full (1024 desired) with memorystatus killing daemons for vnode-limit; UniXNU-sheng sets the same value.",
+  "[components] adds SoftwareAES and [kernel] archives component:SoftwareAES before build-wuji-legacy-display-27.py, as UniXNU-sheng's macOS profile does.",
   "board.toml kernel_args add smp=1 and armcpu-self-ipi=1 (official ArmCpu secondary start, see cpu); the payload changes without a kernel rebuild.",
 ]
 completion = [
@@ -250,6 +251,7 @@ procedure = [
 ]
 findings = [
   "Observed on the device (docs/HANDOFF.md): IOMobileFramebufferLegacy::start succeeds and the default IOSurface is 1600x2560, stride 6400, 16384000 bytes.",
+  "native_legacy_display_late_probe starts the software AES provider (wuji_software_aes_probe) before the keystore probe, so AppleImage4 can finish on defaults.",
   "LegacyDisplaySupport27 uses the exact 24A446 request layout offsets and concrete stubs for optional GPU, DPU and trace hooks.",
 ]
 completion = [
@@ -366,8 +368,8 @@ evidence = []
 [[area]]
 id = "packaging"
 status = "implemented"
-components = ["XnuPrelink"]
-paths = ["scripts/package.sh", "scripts/fix-wuji-prelink.py", "scripts/build-wuji-fileset-ref.py", "scripts/policies/**", "patches/xnu/series", "patches/xnu-12377/series", "patches/xnu-12377/pre-os-series", "patches/xnu-12377/0004-*", "patches/xnu-12377/0010-*", "package/.gitkeep"]
+components = ["XnuPrelink", "SoftwareAES"]
+paths = ["scripts/package.sh", "scripts/gen-software-aes-24A446.py", "scripts/software-aes-24A446.json", "package/SoftwareAesProbe.cpp", "scripts/fix-wuji-prelink.py", "scripts/build-wuji-fileset-ref.py", "scripts/policies/**", "patches/xnu/series", "patches/xnu-12377/series", "patches/xnu-12377/pre-os-series", "patches/xnu-12377/0004-*", "patches/xnu-12377/0010-*", "package/.gitkeep"]
 inputs = [
   "iPadOS 27.0.1 24A446 IPSW; the trust cache bundle holds StaticTrustCache (3547 entries) and Cryptex1,SystemTrustCache (130 entries).",
   "ADT identity iPad17,3 (J820AP), chip_id 33090; platform seed from UNIXNU_UNIQUE_CHIP_ID.",
@@ -389,6 +391,8 @@ findings = [
   "Package runs failed from 21b13fc to 12c57e4; cb97792 restored the build, and its CI run 49304638752 produced the image that was booted.",
   "The same sequence completes on a macOS host with Xcode 27.2 at cb97792: fix-wuji-prelink.py reports sandbox_slots=1 tmpfs_vnop_slots=11 and the spliced boot.img is 135495680 bytes.",
   "The device series appends 0012 (SystemOS union mount), 0013 (47-bit user address space and SIGP recovery from UniXNU-sheng), 0014 (started-CPU check), 0015 (governor log interval) and 0016 (reboot diagnostics) after 0011.",
+  "AppleImage4 matches the device tree's defaults node and its start waits for an IOAESAccelerator without a limit while holding its expert lock, so defaults never finished matching and IOKit never went quiet (IOKit busy 1: defaults; launchd's boot continued only after about 240 s). SoftwareAesProbe registers UniXNU's software NativeAES as an IOAESAccelerator of the original IOCryptoAcceleratorFamily, as UniXNU-sheng does on macOS; its 181-slot vtable is checked slot for slot against software-aes-24A446.json.",
+  "gen-software-aes-24A446.py derives that fixture from the stripped 24A446 kernelcache: the IOCryptoAcceleratorFamily vtable whose 181 diversities are IOService's 168 plus the 13 IOCryptoAccelerator/IOAESAccelerator method discriminators of the macOS fixture, the MetaClass constructor (instance size 0x120), the constructor that stores that vtable, the destructor branches next to slots 0 and 1, and gMetaClass from getMetaClass.",
   "The RELEASE fileset reference is cached in CI because rebuilding it costs about 10 minutes. build-wuji-fileset-ref.py used to reuse any cached reference, including one built from older patches; it now reuses it only when its record matches the patched xnu-work source.",
   "Against the official 24A446 regression policy, wuji adds 11 missing tmpfs descriptor references, one stubbed kernel call (original 0xfffffe000ad94128) in sandbox, IOAVFamily, IOHDCPFamily and AppleM2ScalerCSCDriver, and one stubbed IOGPUFamily call (0xfffffe000ad94e9c), and lacks the IOHIDDevice::handleOpen adapter branch. wuji-prelink-regression.json records this baseline so new gaps fail the build.",
   "0004 previously fixed unixnu_kernel_stack_shift at 15 while stack_addr_mask stayed 16 KiB - 1, so original components that measure stack room as sp & 0x7fff misjudged it on half the stacks. It now carries the UniXNU-sheng 24A446 hunk: allocations align to roundup_pow2(kernel_stack_size + 3 pages) and the shift derives from that mask.",
@@ -398,6 +402,7 @@ completion = [
 ]
 limits = [
   "fix-wuji-prelink.py hard-codes 24A446 symbol offsets and runs outside package.sh.",
+  "The software AES provider is host-verified only; whether AppleImage4 then finishes on the device is not yet observed.",
 ]
 next_action = [
   "Move the prelink fix into XnuPrelink or a board step, or drop it with the switch to the prelinked APFS described under storage.",
