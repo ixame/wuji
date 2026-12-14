@@ -18,8 +18,6 @@ arm64-sleep-hook.patch
 0017-wuji-reboot-console-replay.patch
 0018-wuji-exit-crash-info.patch
 0019-wuji-kthread-report.patch
-0020-wuji-root-busy-trace.patch
-0021-wuji-apfs-stats-log.patch
 0022-wuji-apfs-vget-path.patch
 0023-wuji-ufs-128k-dma.patch
 0024-wuji-exit-all-abnormal.patch
@@ -33,3 +31,4 @@ arm64-sleep-hook.patch
 0032-wuji-strace-snapshot.patch
 0033-wuji-var-owners-off.patch
 0034-wuji-renamex-swap-emulation.patch
+0035-wuji-ramoops-autoreset.patch

@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
-index a1110b7..ed40f00 100644
+index a5b06b5..3dbc74f 100644
 --- a/bsd/dev/wuji_cpu.c
 +++ b/bsd/dev/wuji_cpu.c
-@@ -785,10 +785,19 @@ cpu_governor(void)
+@@ -785,6 +785,11 @@ cpu_governor(void)
  			}
  		}
  		/* every 2 s: average busyness and clock per domain, changes, the firmware's limit and level */
@@ -12,17 +12,8 @@ index a1110b7..ed40f00 100644
 +			last_log = last_pctl = now;
 +		}
  		if (now - last_log >= two) {
- 			/* wuji: the root volume's read time and bytes at each log, to tell I/O from hashing in the dyld cache stall. */
- 			extern void apfs_stats_print(void);
--			apfs_stats_print();
-+			/* The read statistics are about 40 lines: only for the first five logs (the dyld cache stall). */
-+			static int wuji_stats_prints;
-+			if (wuji_stats_prints++ < 5) {
-+				apfs_stats_print();
-+			}
- 			extern char wuji_ufs_dma_status[];
- 			printf("wuji-ufs: %s\n", wuji_ufs_dma_status);
  			last_log = now;
+ 			if (round < 4000 || (round % 1250) < 125) {
 diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
 index b132296..6fe5a45 100644
 --- a/bsd/kern/kern_xxx.c

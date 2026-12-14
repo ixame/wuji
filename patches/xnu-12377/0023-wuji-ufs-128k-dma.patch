@@ -1,16 +1,3 @@
-diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
-index 88ceb47..a1110b7 100644
---- a/bsd/dev/wuji_cpu.c
-+++ b/bsd/dev/wuji_cpu.c
-@@ -789,6 +789,8 @@ cpu_governor(void)
- 			/* wuji: the root volume's read time and bytes at each log, to tell I/O from hashing in the dyld cache stall. */
- 			extern void apfs_stats_print(void);
- 			apfs_stats_print();
-+			extern char wuji_ufs_dma_status[];
-+			printf("wuji-ufs: %s\n", wuji_ufs_dma_status);
- 			last_log = now;
- 			if (round < 4000 || (round % 1250) < 125) {
- 				uint64_t w = cpu_dom[0].windows ? cpu_dom[0].windows : 1;
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
 index 868c296..b0ada90 100644
 --- a/bsd/dev/wuji_ufs.c

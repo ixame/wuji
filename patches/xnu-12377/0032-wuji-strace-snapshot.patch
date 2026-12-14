@@ -15,7 +15,7 @@ index 0906700..5165702 100644
  #if CONFIG_MACF
  skip_syscall:
 diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
-index ed40f00..f801edf 100644
+index 3dbc74f..b0365bc 100644
 --- a/bsd/dev/wuji_cpu.c
 +++ b/bsd/dev/wuji_cpu.c
 @@ -786,6 +786,19 @@ cpu_governor(void)
