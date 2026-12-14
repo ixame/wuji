@@ -100,3 +100,18 @@
 ### Step 5（可选提速 & 安全收尾）
 - **本机 20 核编译**：本机 WSL 有 20 核 / 14 GiB 可用内存 / 904 GiB 空闲空间，可从 CI 导出一次 `iPhoneOS SDK` 后启用 `UniXNU/scripts/linux/setup-toolchain.py`，将增量编核时间压至 30～60 秒。
 - **安全清理**：交接或迭代结束后，请立即在 GitHub 后台**吊销/轮换**本次对话中临时提供的 Fine-grained PAT，并根据需要将 `ixame/wuji` 仓库权限按需调整。
+---
+
+## 六、最新实机结果补充（`cb97792` / `IMG_1843.HEIC`，2026-12-14 22:58）
+
+- **`commpage_update_dyld_flags(dyld_flags | 8)` 实机生效**：彻底跳过了 `libignition`，`dyld` 直接进入 `/sbin/launchd` 动态链接阶段。
+- **精确报错**：
+  ```
+  initproc failed to start -- exit reason namespace 6 subcode 0x1 description: Library not loaded: /usr/lib/libSystem.B.dylib
+  Referenced from: <CA54230D-4005-3131-8DC3-CCB7E7EF18E6> /sbin/launchd
+  Reason: tried: '/usr/lib/libSystem.B.dylib' (no such file, no dyld cache)
+  ```
+- **明确根因**：跳过 `libignition` 后，`dyld` 默认只查 `/` 下的 `/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e`，不会自动查 `/System/Cryptexes/OS/...`。按官方 `UniXNU/patches/xnu-12377/offline-owner-systemos-mount.patch`，只需二选一（推荐 ①）：
+  1. **官方标准方案**：将 `/dev/wujiufs1` (`SystemOS`) 以 `MNT_RDONLY | MNT_UNION` 联合挂载到 `/`，使 `/System/Library/Caches/com.apple.dyld/` 与 `/usr/lib/` 直接叠在根目录下；
+  2. **环境变量方案**：在 `load_init_program_at_path` 的 `envp` 传入 `DYLD_SHARED_CACHE_DIR=/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld`（以及 `DYLD_FALLBACK_LIBRARY_PATH=/private/preboot/Cryptexes/OS/usr/lib`）。
+- **额外观察**：本轮 panic 时显示 `pages=0x12566a free=0x000000000000091d`（此前 `IMG_1839` 为 `free=0x122ead`），下一轮同步排查空闲页骤降原因。
