@@ -114,7 +114,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: UniXNU/out/wuji/ipados-27.0.1-24A446/wuji_ipados27/tree/build/xnu/fileset-reference
-          key: wuji-xnu-ref-${{ inputs.os }}-${{ hashFiles('UniXNU/profiles/arch/arm64e/patches/xnu/series', 'UniXNU/profiles/os/ipados-27.0.1-24A446/patches/xnu/series') }}
+          key: wuji-xnu-ref-${{ inputs.os }}-${{ hashFiles('UniXNU/profiles/arch/arm64e/patches/xnu/**', 'UniXNU/profiles/os/ipados-27.0.1-24A446/patches/xnu/**', 'UniXNU/patches/xnu-12377/**', 'device/patches/xnu-12377/**') }}
           restore-keys: |
             wuji-xnu-ref-${{ inputs.os }}-
 

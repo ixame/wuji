@@ -80,7 +80,7 @@ loader = "firmware"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
 timeout = 3
 panic_screen = true
-kernel_args = ["-v", "serial=3", "debug=0x14e", "rd=wujiufs0", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "vsync=60", "vsync-fixed=1", "owner-dataprotect=1", "pandora_cpu=2", "disable-watchdogd=1"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "rd=wujiufs0", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "vsync=60", "vsync-fixed=1", "owner-dataprotect=1", "pandora_cpu=2", "armcpu-idle-latency-us=50", "disable-watchdogd=1"]
 
 [package]
 unixnu = "../UniXNU"
@@ -105,6 +105,10 @@ vmm-present = 1
 
 [adt.chosen.u32]
 kernel-ctrr-to-be-enabled = 0
+# /private/var is a RAM tmpfs (0009), so the Data volume is ephemeral. XNU publishes this as
+# hw.ephemeral_storage; without it usermanagerd aborts ("failed to load persona manifest") and
+# keybagd initializes a persistent store (UniXNU-pudding, 21H461 device runs).
+ephemeral-storage = 1
 
 # Secondary fallback profile: iPadOS 17.7.11 (arm64, no PAC required)
 [os_overrides."ipados-17.7.11-21H461".kernel]
@@ -130,10 +134,10 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot",
 [os_overrides."ipados-17.7.11-21H461".payload]
 size_mib = 64
 
-[os_overrides."ipados-27.0.1-24A446"]
-remove = ["kernel.prelink.regression_policy"]
-
 [os_overrides."ipados-27.0.1-24A446".kernel.prelink]
+# The profile's policy is the sheng baseline. wuji's own baseline adds the references it does not
+# resolve yet (the prelinked tmpfs descriptors and two kernel calls) so new gaps still fail the build.
+regression_policy = "scripts/policies/ipados-27.0.1-24A446/wuji-prelink-regression.json"
 # Built-in read-only BSD APFS VFS (0007-wuji-bsd-apfs.patch) mounts /dev/wujiufs0 and
 # /dev/wujiufs1 directly; omitting prelinked com.apple.filesystems.apfs prevents both
 # VFS name collision ("apfs") and XnuPrelink vnop_*_desc rebinding mismatch in vfs_fsadd.
