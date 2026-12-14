@@ -32,3 +32,4 @@ arm64-sleep-hook.patch
 0031-wuji-official-data-skeleton.patch
 0032-wuji-strace-snapshot.patch
 0033-wuji-var-owners-off.patch
+0034-wuji-renamex-swap-emulation.patch
