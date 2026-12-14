@@ -394,8 +394,9 @@ extern "C" void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bo
 extern "C" void native_adreno_disarm_display_watch(void) {}
 extern "C" int native_gpu_trace_enabled(void) { return 0; }
 extern "C" void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
-extern "C" uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
-extern "C" volatile uint32_t native_ufs_dpu_state = 0;
+// Weak: UniXNU's ShengUfs (the source storage archive) defines the real ones; DPU scanout stays off on wuji.
+extern "C" __attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
+extern "C" __attribute__((weak)) volatile uint32_t native_ufs_dpu_state = 0;
 extern "C" const unsigned native_legacy_request_layout[6] = {
     17, 81, 984, 996, 1008, 2944
 };

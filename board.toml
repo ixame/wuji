@@ -9,7 +9,7 @@ description = "Lenovo Legion Y700 AI Infinite 5G (TB324ZC, wuji, qcom,canoe, SM8
 kit = "wuji"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "SoftwareAES"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "SoftwareAES", "RamBlock", "VerifiedRoot", "VirtioMmioBlock"]
 
 [kernel]
 defconfig = "wuji_ipados27_defconfig"
@@ -21,6 +21,9 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
+  "component:VirtioMmioBlock",
+  "build-wuji-source-storage.py --policy-dir scripts/policies/ipados-27.0.1-24A446",
+  "component:RamBlock",
   "component:AppleKeyStoreState",
   "component:SoftwareAES",
   "build-wuji-legacy-display-27.py",
@@ -78,10 +81,13 @@ lba_bytes = 4096
 volume = "WUJIESP"
 size_mib = 128
 loader = "firmware"
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
 timeout = 3
-panic_screen = true
-kernel_args = ["-v", "serial=3", "debug=0x14e", "rd=wujiufs0", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "vsync=60", "vsync-fixed=1", "owner-dataprotect=1", "pandora_cpu=2", "wuji-ufs-dma=3", "smp=1", "armcpu-self-ipi=1", "armcpu-idle-latency-us=50", "disable-watchdogd=1", "wuji-autoreset=300"]
+# The UniXNU panic screen (0xa47 bytes with the BootLog diagnostics) no longer fits the kernel entry padding (0xa30); off
+# until it does. XNU still prints a panic on the console.
+panic_screen = false
+kernel_args = ["-v", "serial=3", "debug=0x14e", "native-source-storage=1", "native-ufs-root=1", "log=1", "wuji-log=0", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "vsync=60", "vsync-fixed=1", "owner-dataprotect=1", "pandora_cpu=2", "wuji-ufs-dma=3", "smp=1", "armcpu-self-ipi=1", "armcpu-idle-latency-us=50", "disable-watchdogd=1", "wuji-autoreset=300"]
 
 [package]
 unixnu = "../UniXNU"
@@ -95,6 +101,11 @@ unixnu = "../UniXNU"
 chip_id = "33090"
 owned_memory_size = "0x130000000"
 unique_chip_id = "required"
+# UniXNU's Data seed (scripts/make-data-seed.py, passed as --data-ramdisk) on RamBlock; not persistent yet.
+packed_data_ramdisk = true
+# As UniXNU-sheng: no /chosen/ephemeral-storage (it selects shared-iPad storage paths, which made SpringBoard and others
+# abort on 7c65954). Data stays in RAM all the same: nothing is written back without the data-persist boot argument.
+persistent_data = true
 
 [adt.product.string]
 model = "lenovo,wuji"
@@ -146,6 +157,7 @@ regression_policy = "scripts/policies/ipados-27.0.1-24A446/wuji-prelink-regressi
 roots = [
   "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
   "com.apple.driver.AppleARMPlatform",
+  "com.apple.filesystems.apfs",
   "com.apple.driver.AppleARMWatchdogTimer",
   "com.apple.driver.AppleAudioClockLibs",
   "com.apple.driver.AppleEffaceableStorage",

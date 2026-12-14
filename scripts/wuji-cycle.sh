@@ -54,11 +54,23 @@ for _ in $(seq 1 120); do
 done
 adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawread /data/unixnu/wuji-log.img /dev/block/by-name/userdata 2>/dev/null'" > "$OUT/log.bin" 2>/dev/null
 adb -s "$serial" shell 'getprop ro.boot.bootreason; getprop sys.boot.reason' > "$OUT/bootreason.txt" 2>&1
-header=$(python3 "$HERE/wuji-log-read.py" "$OUT/log.bin" "$OUT/console.txt")
+magic=$(head -c 8 "$OUT/log.bin" 2>/dev/null)
+if [ "$magic" = "SHLOG001" ]; then
+  # UniXNU's BootLog (log=1) writes this file through ShengUfs: decode with UniXNU-sheng's reader.
+  python3 "$HERE/read-sheng-log.py" --decode "$OUT/log.bin" --out "$OUT/decoded" > "$OUT/decode.txt" 2>&1
+  run=$(ls -d "$OUT"/decoded/*/ 2>/dev/null | head -1)
+  boot_id=$(grep -m1 '^boot_id=' "$run/header.txt" 2>/dev/null | cut -d= -f2)
+  before_id=$(python3 -c "import struct,sys; b=open(sys.argv[1],'rb').read(); print(struct.unpack_from('<Q',b,16)[0] if b[:8]==b'SHLOG001' else 0)" "$OUT/before.bin" 2>/dev/null)
+  cat "$run"/*.txt > "$OUT/console.txt" 2>/dev/null
+  header="{\"format\":\"SHLOG001\",\"boot_id\":${boot_id:-0},\"decoded\":\"${run}\"}"
+  fresh=false; [ -n "$boot_id" ] && [ "$boot_id" != "${before_id:-0}" ] && fresh=true
+else
+  header=$(python3 "$HERE/wuji-log-read.py" "$OUT/log.bin" "$OUT/console.txt")
+  boot_id=$(echo "$header" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("boot_id",0))')
+  fresh=false
+  [ "$boot_id" != "0" ] && [ "$boot_id" != "${before:-0}" ] && fresh=true
+fi
 echo "$header" > "$OUT/header.json"
-boot_id=$(echo "$header" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("boot_id",0))')
-fresh=false
-[ "$boot_id" != "0" ] && [ "$boot_id" != "${before:-0}" ] && fresh=true
 bytes=$(wc -c < "$OUT/console.txt" 2>/dev/null | tr -d ' ')
 ended=$(grep -a -o 'wuji-autoreset: [^;]*' "$OUT/console.txt" 2>/dev/null | grep -v armed | tail -1)
 log "log header $header"

@@ -1,6 +1,6 @@
 {
   "kernelcache_sha256": "38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a",
-  "description": "wuji baseline of the 24A446 prelink at cb97792: the official UniXNU policy plus the references wuji does not resolve yet (tmpfs descriptors; one thread call in sandbox, IOAV, IOHDCP and M2Scaler; one IOGPUFamily call). It bounds regressions; remove entries as they resolve. The IOHIDDevice::handleOpen adapter branch of the sheng baseline is not required until wuji selects a HID input driver.",
+  "description": "wuji baseline of the 24A446 prelink at cb97792: the official UniXNU policy plus the references wuji does not resolve yet (the vnop_*_desc descriptors of tmpfs and, since 0036 prelinks it, apfs, which scripts/fix-wuji-prelink.py rebinds; one thread call in sandbox, IOAV, IOHDCP and M2Scaler; one IOGPUFamily call). It bounds regressions; remove entries as they resolve. The IOHIDDevice::handleOpen adapter branch of the sheng baseline is not required until wuji selects a HID input driver.",
   "required_original_branches": [
     "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass"
   ],
@@ -18,6 +18,14 @@
     },
     "com.apple.iokit.IOHIDFamily": {
       "0xfffffe000b8b3ce8": 1
+    },
+    "com.apple.filesystems.apfs": {
+      "0xfffffe000b898c10": 6,
+      "0xfffffe000b898c50": 6,
+      "0xfffffe000b898d10": 3,
+      "0xfffffe000b898e10": 4,
+      "0xfffffe000b898e90": 5,
+      "0xfffffe000b898f10": 4
     }
   },
   "stubbed": {
@@ -76,6 +84,9 @@
       "0xfffffe000b2a1798": 1
     },
     "com.apple.security.sandbox": {
+      "0xfffffe000ad94128": 1
+    },
+    "com.apple.filesystems.apfs": {
       "0xfffffe000ad94128": 1
     }
   }

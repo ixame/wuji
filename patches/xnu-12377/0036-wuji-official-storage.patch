@@ -1,0 +1,371 @@
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index 2b6fe55..c48fc3b 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -2094,6 +2094,14 @@ wuji_var_tmpfs_init(proc_t p)
+ 	if (!wuji_ufs.ready) {
+ 		return 0;
+ 	}
++	{
++		/* The tmpfs /private/var, cryptex and SystemOS union belong to wuji's own root (rd=wujiufs0) only; with
++		 * native-source-storage=1 UniXNU's owner mounts do this from the APFS Data seed. */
++		char rd[32] = "";
++		if (!PE_parse_boot_argn("rd", rd, sizeof(rd)) || strcmp(rd, "wujiufs0") != 0) {
++			return 0;
++		}
++	}
+ 	int kext_rc = wuji_load_tmpfs_kext();
+ 	printf("wuji_var: load com.apple.filesystems.tmpfs rc=%d\n", kext_rc);
+ 
+@@ -2677,3 +2685,168 @@ wuji_log_start(void)
+ 		thread_deallocate(thread);
+ 	}
+ }
++
++/*
++ * wuji: the virtual userdata disk (VUD) that UniXNU's ShengUfs reads instead of a userdata partition (its wuji transport,
++ * WUJI_TRANSPORT in drivers/ShengUfs). The pinned root, vroot-table and log files of Android's /data are joined into one
++ * disk by the segment table of scripts/wuji-vud.py; LBA WUJI_VUD_BASE is its block 0. Below that base the LBA is a
++ * physical one, for reads only (ShengUfs's GPT checks). Only the log file's segments are writable.
++ */
++struct wuji_vud_segment {
++	uint64_t vud_first;
++	uint64_t part_first;          /* userdata-relative */
++	uint64_t blocks;
++	int      writable;
++};
++#include "wuji_vud.h"
++#define WUJI_VUD_BASE 0x40000000ULL
++
++static const struct wuji_vud_segment *
++wuji_vud_find(uint64_t vblock)
++{
++	for (unsigned i = 0; i < WUJI_VUD_SEGMENTS; i++) {
++		if (vblock >= wuji_vud[i].vud_first && vblock - wuji_vud[i].vud_first < wuji_vud[i].blocks) {
++			return &wuji_vud[i];
++		}
++	}
++	return NULL;
++}
++
++int wuji_ufs_vready(void);
++int
++wuji_ufs_vready(void)
++{
++	if (!wuji_ufs.ready) {
++		/* ShengUfs starts (bsd_init, after vfsinit) before IOFindBSDRoot would probe the controller. */
++		lck_mtx_lock(&wuji_ufs_lock);
++		if (!wuji_ufs.probed) {
++			wuji_ufs.probed = TRUE;
++			int error = wuji_ufs_probe();
++			printf("wuji-vud: UFS probe %d, virtual userdata %llu blocks at LBA 0x%llx\n", error, WUJI_VUD_BLOCKS, WUJI_VUD_BASE);
++		}
++		lck_mtx_unlock(&wuji_ufs_lock);
++	}
++	return wuji_ufs.ready && wuji_userdata_first_valid && wuji_ufs_device_blocks_valid;
++}
++
++int wuji_ufs_vgeometry(uint64_t *first, uint64_t *blocks);
++int
++wuji_ufs_vgeometry(uint64_t *first, uint64_t *blocks)
++{
++	if (!wuji_ufs_vready() || first == NULL || blocks == NULL) {
++		return 0;
++	}
++	*first = WUJI_VUD_BASE;
++	*blocks = WUJI_VUD_BLOCKS;
++	return 1;
++}
++
++/* One segment-bounded run: its absolute LUN 0 block and length, or NULL. */
++static const struct wuji_vud_segment *
++wuji_vud_run(uint64_t lba, uint32_t blocks, uint64_t *physical, uint32_t *run)
++{
++	if (lba < WUJI_VUD_BASE || lba - WUJI_VUD_BASE >= WUJI_VUD_BLOCKS) {
++		return NULL;
++	}
++	uint64_t v = lba - WUJI_VUD_BASE;
++	const struct wuji_vud_segment *s = wuji_vud_find(v);
++	if (s == NULL || s->part_first + s->blocks > wuji_userdata_blocks) {
++		return NULL;
++	}
++	*run = (uint32_t)MIN((uint64_t)blocks, s->blocks - (v - s->vud_first));
++	*run = MIN(*run, wuji_ufs.dma_blocks);
++	*physical = wuji_userdata_first + s->part_first + (v - s->vud_first);
++	return s;
++}
++
++int wuji_ufs_vread(uint64_t lba, uint32_t blocks, void *dst);
++int
++wuji_ufs_vread(uint64_t lba, uint32_t blocks, void *dst)
++{
++	uint8_t *out = (uint8_t *)dst;
++	if (!wuji_ufs_vready() || dst == NULL) {
++		return EIO;
++	}
++	if (lba < WUJI_VUD_BASE) {
++		return ufs_read_blocks(lba, blocks, dst);
++	}
++	while (blocks) {
++		uint64_t physical;
++		uint32_t run;
++		if (wuji_vud_run(lba, blocks, &physical, &run) == NULL) {
++			return EIO;
++		}
++		int error = ufs_read_blocks(physical, run, out);
++		if (error) {
++			return error;
++		}
++		out += (size_t)run * WUJI_UFS_BLOCK;
++		lba += run;
++		blocks -= run;
++	}
++	return 0;
++}
++
++int wuji_ufs_vwrite(uint64_t lba, uint32_t blocks, const void *src, int fua);
++int
++wuji_ufs_vwrite(uint64_t lba, uint32_t blocks, const void *src, int fua)
++{
++	const uint8_t *in = (const uint8_t *)src;
++	if (!wuji_ufs_vready() || src == NULL) {
++		return EIO;
++	}
++	while (blocks) {
++		uint64_t physical;
++		uint32_t run;
++		const struct wuji_vud_segment *s = wuji_vud_run(lba, blocks, &physical, &run);
++		if (s == NULL || !s->writable) {
++			printf("wuji-vud: write refused at VUD block %llu\n", lba - WUJI_VUD_BASE);
++			return EPERM;
++		}
++		uint8_t cdb[10] = { 0x2a, (uint8_t)(fua ? 0x08 : 0),
++			(uint8_t)(physical >> 24), (uint8_t)(physical >> 16), (uint8_t)(physical >> 8), (uint8_t)physical,
++			0, (uint8_t)(run >> 8), (uint8_t)run, 0 };
++		uint32_t ocs = 0;
++		lck_mtx_lock(&wuji_ufs_cmd_lock);
++		memcpy(wuji_ufs.data, in, (size_t)run * WUJI_UFS_BLOCK);
++		int error = ufs_command_unlocked(0, cdb, sizeof(cdb), run * WUJI_UFS_BLOCK, TRUE, &ocs);
++		lck_mtx_unlock(&wuji_ufs_cmd_lock);
++		if (error) {
++			return error;
++		}
++		in += (size_t)run * WUJI_UFS_BLOCK;
++		lba += run;
++		blocks -= run;
++	}
++	return 0;
++}
++
++int wuji_ufs_vsync(void);
++int
++wuji_ufs_vsync(void)
++{
++	uint8_t cdb[10] = { 0x35 };
++	uint32_t ocs = 0;
++	if (!wuji_ufs_vready()) {
++		return EIO;
++	}
++	return ufs_command(0, cdb, sizeof(cdb), 0, FALSE, &ocs);
++}
++
++/* Remove wuji's built-in read-only "apfs" (0007) from the file system table; it has no mounts with native-source-storage=1. */
++extern struct vfsops wuji_apfs_vfsops;
++void wuji_retire_builtin_apfs(void);
++void
++wuji_retire_builtin_apfs(void)
++{
++	struct vfstable *entry;
++	mount_list_lock();
++	for (entry = vfsconf; entry != NULL; entry = entry->vfc_next) {
++		if (entry->vfc_vfsops == &wuji_apfs_vfsops) {
++			break;
++		}
++	}
++	mount_list_unlock();
++	int error = entry ? vfs_fsremove((vfstable_t)entry) : ENOENT;
++	printf("wuji-vud: built-in apfs retired: %d\n", error);
++}
+diff --git a/bsd/dev/wuji_vud.h b/bsd/dev/wuji_vud.h
+new file mode 100644
+index 0000000..959b2a3
+--- /dev/null
++++ b/bsd/dev/wuji_vud.h
+@@ -0,0 +1,136 @@
++/* Generated by scripts/wuji-vud.py: the virtual userdata disk of the pinned root, vroot and log files. */
++#define WUJI_VUD_BLOCKS 4109524ULL
++#define WUJI_VUD_SEGMENTS 131
++static const struct wuji_vud_segment wuji_vud[WUJI_VUD_SEGMENTS] = {
++	{ 0ULL, 533504ULL, 1ULL, 0 },
++	{ 1ULL, 686593ULL, 56831ULL, 0 },
++	{ 56832ULL, 743936ULL, 2048ULL, 0 },
++	{ 58880ULL, 746496ULL, 25600ULL, 0 },
++	{ 84480ULL, 772608ULL, 3072ULL, 0 },
++	{ 87552ULL, 776192ULL, 45056ULL, 0 },
++	{ 132608ULL, 821760ULL, 25088ULL, 0 },
++	{ 157696ULL, 847360ULL, 512ULL, 0 },
++	{ 158208ULL, 848384ULL, 512ULL, 0 },
++	{ 158720ULL, 849408ULL, 16384ULL, 0 },
++	{ 175104ULL, 866304ULL, 18944ULL, 0 },
++	{ 194048ULL, 885760ULL, 43520ULL, 0 },
++	{ 237568ULL, 929792ULL, 28160ULL, 0 },
++	{ 265728ULL, 958464ULL, 6144ULL, 0 },
++	{ 271872ULL, 965120ULL, 9728ULL, 0 },
++	{ 281600ULL, 975360ULL, 43520ULL, 0 },
++	{ 325120ULL, 1019392ULL, 17920ULL, 0 },
++	{ 343040ULL, 1037824ULL, 19968ULL, 0 },
++	{ 363008ULL, 1058304ULL, 512ULL, 0 },
++	{ 363520ULL, 1059328ULL, 21504ULL, 0 },
++	{ 385024ULL, 1081344ULL, 4608ULL, 0 },
++	{ 389632ULL, 1086464ULL, 27136ULL, 0 },
++	{ 416768ULL, 1114112ULL, 37888ULL, 0 },
++	{ 454656ULL, 1152512ULL, 5120ULL, 0 },
++	{ 459776ULL, 1158656ULL, 26624ULL, 0 },
++	{ 486400ULL, 1185792ULL, 3072ULL, 0 },
++	{ 489472ULL, 1189376ULL, 10752ULL, 0 },
++	{ 500224ULL, 1200640ULL, 14848ULL, 0 },
++	{ 515072ULL, 1216000ULL, 54272ULL, 0 },
++	{ 569344ULL, 1270784ULL, 3584ULL, 0 },
++	{ 572928ULL, 1274880ULL, 13312ULL, 0 },
++	{ 586240ULL, 1289216ULL, 1536ULL, 0 },
++	{ 587776ULL, 1291264ULL, 4608ULL, 0 },
++	{ 592384ULL, 1296384ULL, 17408ULL, 0 },
++	{ 609792ULL, 1314304ULL, 5120ULL, 0 },
++	{ 614912ULL, 1319936ULL, 2560ULL, 0 },
++	{ 617472ULL, 1323008ULL, 52224ULL, 0 },
++	{ 669696ULL, 1375744ULL, 17920ULL, 0 },
++	{ 687616ULL, 1394176ULL, 22528ULL, 0 },
++	{ 710144ULL, 1417216ULL, 7680ULL, 0 },
++	{ 717824ULL, 1425408ULL, 107008ULL, 0 },
++	{ 824832ULL, 1532928ULL, 24576ULL, 0 },
++	{ 849408ULL, 1558016ULL, 5632ULL, 0 },
++	{ 855040ULL, 1564160ULL, 12288ULL, 0 },
++	{ 867328ULL, 1576960ULL, 45568ULL, 0 },
++	{ 912896ULL, 1623040ULL, 24064ULL, 0 },
++	{ 936960ULL, 1647616ULL, 18432ULL, 0 },
++	{ 955392ULL, 1666560ULL, 24576ULL, 0 },
++	{ 979968ULL, 1691648ULL, 18944ULL, 0 },
++	{ 998912ULL, 1711104ULL, 512ULL, 0 },
++	{ 999424ULL, 1712128ULL, 14336ULL, 0 },
++	{ 1013760ULL, 1726976ULL, 1536ULL, 0 },
++	{ 1015296ULL, 1729024ULL, 10240ULL, 0 },
++	{ 1025536ULL, 1739776ULL, 27648ULL, 0 },
++	{ 1053184ULL, 1767936ULL, 10240ULL, 0 },
++	{ 1063424ULL, 1778688ULL, 34816ULL, 0 },
++	{ 1098240ULL, 1814016ULL, 5120ULL, 0 },
++	{ 1103360ULL, 1819648ULL, 3584ULL, 0 },
++	{ 1106944ULL, 1823744ULL, 92672ULL, 0 },
++	{ 1199616ULL, 1925120ULL, 12800ULL, 0 },
++	{ 1212416ULL, 1938432ULL, 37376ULL, 0 },
++	{ 1249792ULL, 1980928ULL, 17920ULL, 0 },
++	{ 1267712ULL, 1999360ULL, 7680ULL, 0 },
++	{ 1275392ULL, 2007552ULL, 42496ULL, 0 },
++	{ 1317888ULL, 2050560ULL, 29184ULL, 0 },
++	{ 1347072ULL, 2080768ULL, 3072ULL, 0 },
++	{ 1350144ULL, 2084352ULL, 11264ULL, 0 },
++	{ 1361408ULL, 2096640ULL, 23040ULL, 0 },
++	{ 1384448ULL, 2120192ULL, 9728ULL, 0 },
++	{ 1394176ULL, 2131456ULL, 7680ULL, 0 },
++	{ 1401856ULL, 2139648ULL, 2560ULL, 0 },
++	{ 1404416ULL, 2143232ULL, 17920ULL, 0 },
++	{ 1422336ULL, 2161664ULL, 15360ULL, 0 },
++	{ 1437696ULL, 2178048ULL, 7168ULL, 0 },
++	{ 1444864ULL, 2186240ULL, 11776ULL, 0 },
++	{ 1456640ULL, 2199040ULL, 512ULL, 0 },
++	{ 1457152ULL, 2200576ULL, 4096ULL, 0 },
++	{ 1461248ULL, 2205184ULL, 1536ULL, 0 },
++	{ 1462784ULL, 2207232ULL, 1024ULL, 0 },
++	{ 1463808ULL, 2208768ULL, 4096ULL, 0 },
++	{ 1467904ULL, 2213888ULL, 1536ULL, 0 },
++	{ 1469440ULL, 2215936ULL, 8704ULL, 0 },
++	{ 1478144ULL, 2226176ULL, 1536ULL, 0 },
++	{ 1479680ULL, 2228736ULL, 512ULL, 0 },
++	{ 1480192ULL, 2229760ULL, 13312ULL, 0 },
++	{ 1493504ULL, 2244096ULL, 1024ULL, 0 },
++	{ 1494528ULL, 2246144ULL, 512ULL, 0 },
++	{ 1495040ULL, 2247680ULL, 512ULL, 0 },
++	{ 1495552ULL, 2248704ULL, 1536ULL, 0 },
++	{ 1497088ULL, 2250752ULL, 512ULL, 0 },
++	{ 1497600ULL, 2251776ULL, 512ULL, 0 },
++	{ 1498112ULL, 2260480ULL, 512ULL, 0 },
++	{ 1498624ULL, 2263040ULL, 1024ULL, 0 },
++	{ 1499648ULL, 2266112ULL, 26624ULL, 0 },
++	{ 1526272ULL, 2294272ULL, 1536ULL, 0 },
++	{ 1527808ULL, 2297856ULL, 7168ULL, 0 },
++	{ 1534976ULL, 2305536ULL, 4608ULL, 0 },
++	{ 1539584ULL, 2315264ULL, 1024ULL, 0 },
++	{ 1540608ULL, 2317312ULL, 1024ULL, 0 },
++	{ 1541632ULL, 2319360ULL, 1024ULL, 0 },
++	{ 1542656ULL, 2321408ULL, 1024ULL, 0 },
++	{ 1543680ULL, 2324992ULL, 512ULL, 0 },
++	{ 1544192ULL, 2326528ULL, 1024ULL, 0 },
++	{ 1545216ULL, 2337280ULL, 512ULL, 0 },
++	{ 1545728ULL, 2338304ULL, 512ULL, 0 },
++	{ 1546240ULL, 2341376ULL, 1536ULL, 0 },
++	{ 1547776ULL, 2343424ULL, 512ULL, 0 },
++	{ 1548288ULL, 2344960ULL, 1024ULL, 0 },
++	{ 1549312ULL, 2347520ULL, 512ULL, 0 },
++	{ 1549824ULL, 2348544ULL, 512ULL, 0 },
++	{ 1550336ULL, 2350592ULL, 2048ULL, 0 },
++	{ 1552384ULL, 2353152ULL, 1024ULL, 0 },
++	{ 1553408ULL, 2354688ULL, 512ULL, 0 },
++	{ 1553920ULL, 2361856ULL, 1024ULL, 0 },
++	{ 1554944ULL, 2363904ULL, 512ULL, 0 },
++	{ 1555456ULL, 2364928ULL, 2560ULL, 0 },
++	{ 1558016ULL, 2378240ULL, 512ULL, 0 },
++	{ 1558528ULL, 2379264ULL, 20480ULL, 0 },
++	{ 1579008ULL, 2401792ULL, 512ULL, 0 },
++	{ 1579520ULL, 2424832ULL, 512ULL, 0 },
++	{ 1580032ULL, 2425856ULL, 512ULL, 0 },
++	{ 1580544ULL, 2438656ULL, 512ULL, 0 },
++	{ 1581056ULL, 2443264ULL, 1853952ULL, 0 },
++	{ 3435008ULL, 4297728ULL, 14848ULL, 0 },
++	{ 3449856ULL, 4313088ULL, 24064ULL, 0 },
++	{ 3473920ULL, 2427904ULL, 1024ULL, 0 },
++	{ 3474944ULL, 4341248ULL, 341504ULL, 0 },
++	{ 3816448ULL, 533505ULL, 511ULL, 0 },
++	{ 3816959ULL, 4937216ULL, 29397ULL, 0 },
++	{ 4101332ULL, 4916736ULL, 7680ULL, 1 },
++	{ 4109012ULL, 4924928ULL, 512ULL, 1 },
++};
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 392883a..7bab5fa 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -794,6 +794,22 @@ bsd_init(void)
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
++	{
++		/*
++		 * wuji: UniXNU's source storage (ShengUfs root windows, Apple APFS, RamBlock Data) with native-source-storage=1,
++		 * as UniXNU-sheng's source-storage-runtime.patch. wuji's own read-only "apfs" (rd=wujiufs0, 0007) is retired first,
++		 * so that the original com.apple.filesystems.apfs can register under that name.
++		 */
++		uint32_t source_storage = 0;
++		if (PE_parse_boot_argn("native-source-storage", &source_storage, sizeof(source_storage)) && source_storage == 1) {
++			extern void wuji_retire_builtin_apfs(void);
++			wuji_retire_builtin_apfs();
++			extern void native_source_storage_start(void) __attribute__((weak_import));
++			if (&native_source_storage_start) {
++				native_source_storage_start();
++			}
++		}
++	}
+ #if DEVELOPMENT || DEBUG
+ 	native_apfs_load_probe();
+ 	native_mobile_graphics_load_probe();
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index de034d1..b56a8f6 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -118,7 +118,8 @@ extern void serial_putc_options(char, bool);
+  * wuji bring-up: keep the last WUJI_CONSOLE_HISTORY bytes written to the console (kernel printf and /dev/console alike), so
+  * the reboot hold in kern_xxx.c can print again the lines that scrolled away before user space asked for the reboot.
+  */
+-#define WUJI_CONSOLE_HISTORY (256 * 1024)
++/* 16 KiB: the kernel __DATA must fit below the retained kexts once the source storage archive is linked (0036). */
++#define WUJI_CONSOLE_HISTORY (16 * 1024)
+ static char wuji_console_history[WUJI_CONSOLE_HISTORY];
+ /* Set by wuji_snapshot (bsd/kern/kern_xxx.c): console_write drops every line but those of wuji_console_owner. */
+ volatile int wuji_console_frozen;

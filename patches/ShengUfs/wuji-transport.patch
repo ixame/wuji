@@ -1,0 +1,158 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 4560ea7..15c428f 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1,6 +1,10 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Native sheng SM8550 UFS bring-up. Default-off: no MMIO is touched unless
+ // native-ufs-probe=1 is present. This is a register probe, not a storage driver.
++// wuji (UniXNU-wuji patches/ShengUfs/wuji-transport.patch): blocks move through the kernel's wuji UFS transport.
++#define WUJI_TRANSPORT 1
++// The controller-owning transport below stays compiled unchanged but has no caller in this mode.
++#pragma clang diagnostic ignored "-Wunused-function"
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/storage/IOBlockStorageDevice.h>
+@@ -1209,6 +1213,21 @@ static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
+ // Bring the live controller up for reading: map, SMMU pass-through for the UFS stream, take over
+ // the request list, wake the device from UFS-PowerDown and wait for LUN 0 to be ready.
+ // `why` receives a short reason on failure.
++#if defined(WUJI_TRANSPORT) && WUJI_TRANSPORT
++extern "C" int wuji_ufs_vready (void);
++static bool hostBringUp (const char **why)
++{
++  if (gHost.ready) return true;
++  if (!wuji_ufs_vready ()) {
++    *why = "wuji UFS transport not ready";
++    return false;
++  }
++  gHost.lock = IOLockAlloc ();
++  gHost.ready = gHost.lock != nullptr;
++  if (!gHost.ready) *why = "lock";
++  return gHost.ready;
++}
++#else
+ static bool hostBringUp (const char **why)
+ {
+   if (gHost.poisoned) {
+@@ -1504,6 +1523,7 @@ static bool hostBringUp (const char **why)
+   *why = "LUN 0 not ready";
+   return false;
+ }
++#endif
+ }
+ 
+ namespace {
+@@ -1873,7 +1893,7 @@ extern "C" int native_ufs_export_write (uint64_t rel, uint32_t blocks, const voi
+ // UIC command at a time. Returns 1 with *value, 0 on refusal, timeout or a nonzero result code (*value then holds 0xffff0000 | code).
+ extern "C" int native_ufs_dme_get (uint32_t attribute, uint32_t selector, uint32_t *value)
+ {
+-  if (!gHost.ready || !value || gHostPanic) return 0;
++  if (!gHost.ready || !value || gHostPanic || !gHost.hc) return 0;
+   IOLockLock (gHost.lock);
+   int ok = 0;
+   *value = 0xffffffffU;
+diff --git a/RootCommands.h b/RootCommands.h
+index 3115036..42a0e4e 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -479,6 +479,22 @@ static unsigned hostBuildPrds (const void *buffer, uint64_t bytes, UfsPrd *prd)
+   return count;
+ }
+ 
++#if defined(WUJI_TRANSPORT) && WUJI_TRANSPORT
++// wuji (SM8850, zero-wipe dual boot): the root image, its vroot tables and the log are pinned files of Android's userdata,
++// joined into one virtual userdata disk at LBA WUJI virtual base (bsd/dev/wuji_ufs.c). The kernel's UFS transport, which
++// adopts the firmware's request list and SMMU mapping, moves the blocks; it refuses writes outside the log file's extents.
++extern "C" int wuji_ufs_vread (uint64_t lba, uint32_t blocks, void *dst);
++extern "C" int wuji_ufs_vwrite (uint64_t lba, uint32_t blocks, const void *src, int fua);
++extern "C" int wuji_ufs_vsync (void);
++static bool hostInWindow (uint64_t lba, uint32_t blocks);
++static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
++{
++  if (!gHost.ready || !dst || !blocks || lun != 0) return kIOReturnBadArgument;
++  gRootDiagnostic.lba = lba;
++  __atomic_fetch_add (&gStagedCommands, 1, __ATOMIC_RELAXED);
++  return wuji_ufs_vread (lba, blocks, dst) == 0 ? kIOReturnSuccess : kIOReturnIOError;
++}
++#else
+ // Read `blocks` 4096-byte blocks of LUN `lun` starting at `lba` into dst: one command of up to kXferMax straight into dst when it
+ // qualifies for zero copy, else commands of up to kDataMax through the slot's data area.
+ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+@@ -516,6 +532,7 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
+   hostSlotGive (slot, pooled);
+   return status;
+ }
++#endif
+ 
+ // ---- Persistent store and log windows ------------------------------------------------------------------------------
+ // The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
+@@ -550,6 +567,20 @@ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
+   return true;
+ }
+ 
++#if defined(WUJI_TRANSPORT) && WUJI_TRANSPORT
++static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
++{
++  if (!gHost.ready || !src || !blocks || lun != 0 || !hostInWindow (lba, blocks)) return kIOReturnBadArgument;
++  gRootDiagnostic.lba = lba;
++  return wuji_ufs_vwrite (lba, blocks, src, fua ? 1 : 0) == 0 ? kIOReturnSuccess : kIOReturnIOError;
++}
++
++static IOReturn hostSyncCache (void)
++{
++  if (!gHost.ready || (!gStoreOpen && !gLogOpen)) return kIOReturnNotReady;
++  return wuji_ufs_vsync () == 0 ? kIOReturnSuccess : kIOReturnIOError;
++}
++#else
+ // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
+ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
+ {
+@@ -599,6 +630,7 @@ static IOReturn hostSyncCache (void)
+   hostSlotGive (slot, pooled);
+   return status;
+ }
++#endif
+ 
+ // Runtime UFS Read Descriptor (opcode 0x01) on a pooled slot: safe alongside active block I/O.
+ static IOReturn hostQueryReadDesc (uint8_t idn, uint8_t index, void *dst, uint32_t maxBytes, uint32_t *actualBytes)
+diff --git a/RootLayout.h b/RootLayout.h
+index 82851d6..5196453 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -58,10 +58,27 @@ static bool rootEntryUsed (const uint8_t *entry)
+ 
+ // Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
+ // manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
++#if defined(WUJI_TRANSPORT) && WUJI_TRANSPORT
++extern "C" int wuji_ufs_vgeometry (uint64_t *first, uint64_t *blocks);
++#endif
+ static bool findRootLayout (RootLayout *layout, const char **why)
+ {
+   gRootDiagnostic.stage = "GPT header";
+   bzero (layout, sizeof (*layout));
++#if defined(WUJI_TRANSPORT) && WUJI_TRANSPORT
++  // No GPT partition: the virtual userdata disk of the pinned root, table and log files (bsd/dev/wuji_ufs.c).
++  bool found = false;
++  {
++    uint64_t first = 0, blocks = 0;
++    if (!wuji_ufs_vgeometry (&first, &blocks) || !blocks) {
++      *why = "no wuji virtual userdata";
++      return false;
++    }
++    layout->userdataFirst = first;
++    layout->userdataLast = first + blocks - 1;
++    found = true;
++  }
++#else
+   if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
+     *why = "GPT header read";
+     return false;
+@@ -139,6 +156,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+       found = true;
+     }
+   }
++#endif
+   if (!found || layout->userdataLast < layout->userdataFirst) {
+     *why = "no userdata partition";
+     return false;
