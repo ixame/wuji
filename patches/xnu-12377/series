@@ -29,3 +29,4 @@ arm64-sleep-hook.patch
 0028-wuji-quiet-after-hold.patch
 0029-wuji-exit-skip-sigkill.patch
 0030-wuji-exit-summary-why.patch
+0031-wuji-official-data-skeleton.patch

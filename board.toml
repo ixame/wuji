@@ -109,10 +109,8 @@ vmm-present = 1
 
 [adt.chosen.u32]
 kernel-ctrr-to-be-enabled = 0
-# /private/var is a RAM tmpfs (0009), so the Data volume is ephemeral. XNU publishes this as
-# hw.ephemeral_storage; without it usermanagerd aborts ("failed to load persona manifest") and
-# keybagd initializes a persistent store (UniXNU-pudding, 21H461 device runs).
-ephemeral-storage = 1
+# No /chosen/ephemeral-storage: it puts iPadOS in shared-iPad storage paths (SpringBoard, installcoordinationd and
+# others aborted with it). As UniXNU-sheng, usermanagerd gets the Data skeleton instead (0031).
 
 # Secondary fallback profile: iPadOS 17.7.11 (arm64, no PAC required)
 [os_overrides."ipados-17.7.11-21H461".kernel]
