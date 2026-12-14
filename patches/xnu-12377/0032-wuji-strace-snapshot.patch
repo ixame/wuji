@@ -1,0 +1,347 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 0906700..5165702 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -180,6 +180,11 @@ unix_syscall(
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++	if (__improbable(error != 0)) {
++		/* wuji bring-up: failed calls of the daemons named by wuji-strace (bsd/kern/kern_xxx.c). */
++		extern void wuji_strace(struct proc *p, int code, int error, const uint64_t *args);
++		wuji_strace(proc, code, error, &uthread->uu_arg[0]);
++	}
+ 
+ #if CONFIG_MACF
+ skip_syscall:
+diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
+index ed40f00..f801edf 100644
+--- a/bsd/dev/wuji_cpu.c
++++ b/bsd/dev/wuji_cpu.c
+@@ -786,6 +786,19 @@ cpu_governor(void)
+ 		}
+ 		/* every 2 s: average busyness and clock per domain, changes, the firmware's limit and level */
+ 		extern volatile int wuji_reboot_held;
++		{
++			/* wuji bring-up: a crash loop freezes the screen on its summary (bsd/kern/kern_xxx.c wuji_snapshot). */
++			static int snapshot_exits = -1;
++			extern volatile uint32_t wuji_exit_ring_next;
++			if (snapshot_exits < 0) {
++				snapshot_exits = 40;
++				(void)PE_parse_boot_argn("wuji-snapshot-exits", &snapshot_exits, sizeof(snapshot_exits));
++			}
++			if (snapshot_exits > 0 && !wuji_reboot_held && wuji_exit_ring_next >= (uint32_t)snapshot_exits) {
++				extern void wuji_snapshot(void);
++				wuji_snapshot();
++			}
++		}
+ 		if (wuji_reboot_held) {
+ 			/* The reboot hold keeps its replay on the screen: no more periodic lines. */
+ 			last_log = last_pctl = now;
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+index 8b13fc6..6e11163 100644
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -198,6 +198,276 @@ wuji_reboot_replay(void)
+ 	kfree_data(text, capacity);
+ }
+ 
++/*
++ * wuji bring-up: the failed system calls of the daemons named by wuji-strace=<name>[,<name>...] (default
++ * containermanagerd,usermanagerd; wuji-strace=0 turns it off), each distinct call, error and path once. The 1456b83 boot
++ * had appprotectiond, pkd, assetsd and lsd abort because containermanagerd returned no container, and containermanagerd
++ * itself does not crash, so its failing calls are the evidence. ENOENT, frequent in normal probing, has its own short list.
++ */
++#define WUJI_STRACE_ROWS 40
++#define WUJI_STRACE_NOENT_ROWS 12
++#define WUJI_STRACE_SEEN 512
++static char wuji_strace_rows[WUJI_STRACE_ROWS][120];
++static volatile SInt32 wuji_strace_next;
++static char wuji_strace_noent[WUJI_STRACE_NOENT_ROWS][120];
++static volatile SInt32 wuji_strace_noent_next;
++static uint32_t wuji_strace_seen[WUJI_STRACE_SEEN];
++static volatile SInt32 wuji_strace_seen_next;
++static char wuji_strace_names[4][MAXCOMLEN + 1];
++static volatile SInt32 wuji_strace_failures[4];
++static volatile SInt32 wuji_strace_last_pid[4];
++static int wuji_strace_names_count = -1;
++
++/* The argument that holds a path for the calls that take one, or -1. */
++static int
++wuji_strace_path_arg(int code)
++{
++	switch (code) {
++	case 5: case 10: case 15: case 16: case 33: case 34: case 58: case 128: case 136: case 137: case 138: case 157:
++	case 188: case 190: case 191: case 200: case 220: case 221: case 234: case 236: case 238: case 240: case 242:
++	case 338: case 340: case 345: case 398:
++		return 0;
++	case 462: case 463: case 464: case 465: case 466: case 467: case 468: case 470: case 471: case 472: case 473:
++	case 475: case 476: case 488: case 524:
++		return 1;
++	default:
++		return -1;
++	}
++}
++
++static const char *
++wuji_strace_call_name(int code)
++{
++	switch (code) {
++	case 5: return "open";
++	case 33: return "access";
++	case 54: return "ioctl";
++	case 92: return "fcntl";
++	case 136: return "mkdir";
++	case 157: return "statfs";
++	case 220: return "getattrlist";
++	case 221: return "setattrlist";
++	case 228: return "fgetattrlist";
++	case 234: return "getxattr";
++	case 236: return "setxattr";
++	case 237: return "fsetxattr";
++	case 242: return "fsctl";
++	case 245: return "ffsctl";
++	case 338: return "stat64";
++	case 340: return "lstat64";
++	case 345: return "statfs64";
++	case 398: return "open";
++	case 462: return "clonefileat";
++	case 463: return "openat";
++	case 464: return "openat";
++	case 466: return "faccessat";
++	case 470: return "fstatat64";
++	case 475: return "mkdirat";
++	case 476: return "getattrlistat";
++	case 494: return "persona";
++	case 524: return "setattrlistat";
++	default: return "sys";
++	}
++}
++
++void wuji_strace(struct proc *p, int code, int error, const uint64_t *args);
++void
++wuji_strace(struct proc *p, int code, int error, const uint64_t *args)
++{
++	if (error == ERESTART || error == EJUSTRETURN || error == EINTR || error == EAGAIN || error == ETIMEDOUT) {
++		return;
++	}
++	if (wuji_strace_names_count < 0) {
++		char list[128] = "containermanagerd,usermanagerd";
++		(void)PE_parse_boot_argn("wuji-strace", list, sizeof(list));
++		list[sizeof(list) - 1] = '\0';
++		int n = 0;
++		if (strcmp(list, "0") != 0) {
++			char *s = list;
++			while (*s && n < 4) {
++				char *e = s;
++				while (*e && *e != ',') {
++					e++;
++				}
++				size_t len = MIN((size_t)(e - s), (size_t)MAXCOMLEN);
++				if (len > 0) {
++					memcpy(wuji_strace_names[n], s, len);
++					wuji_strace_names[n][len] = '\0';
++					n++;
++				}
++				s = *e ? e + 1 : e;
++			}
++		}
++		wuji_strace_names_count = n;
++	}
++	int who = -1;
++	for (int i = 0; i < wuji_strace_names_count; i++) {
++		if (strncmp(p->p_comm, wuji_strace_names[i], MAXCOMLEN) == 0) {
++			who = i;
++			break;
++		}
++	}
++	if (who < 0) {
++		return;
++	}
++	OSIncrementAtomic(&wuji_strace_failures[who]);
++	wuji_strace_last_pid[who] = proc_getpid(p);
++
++	char path[256] = "";
++	int at = wuji_strace_path_arg(code);
++	if (at >= 0) {
++		size_t got = 0;
++		int err = copyinstr((user_addr_t)args[at], path, sizeof(path), &got);
++		if (err != 0 && err != ENAMETOOLONG) {
++			strlcpy(path, "(path unreadable)", sizeof(path));
++		}
++		path[sizeof(path) - 1] = '\0';
++	}
++	uint64_t cmd = 0;
++	if (code == 54 || code == 92 || code == 242 || code == 245) {
++		cmd = args[1];
++	} else if (code == 494) {
++		cmd = args[0];
++	} else if (code == 234 || code == 236 || code == 237 || code == 238) {
++		/* the attribute name goes after the path */
++		char name[64] = "";
++		size_t got = 0;
++		if (copyinstr((user_addr_t)args[1], name, sizeof(name), &got) == 0) {
++			strlcat(path, " @", sizeof(path));
++			strlcat(path, name, sizeof(path));
++		}
++	}
++
++	uint32_t h = 2166136261u;
++#define WUJI_MIX(v) do { h ^= (uint32_t)(v); h *= 16777619u; } while (0)
++	WUJI_MIX(who);
++	WUJI_MIX(code);
++	WUJI_MIX(error);
++	WUJI_MIX(cmd);
++	WUJI_MIX(cmd >> 32);
++	for (const char *c = path; *c; c++) {
++		WUJI_MIX(*c);
++	}
++#undef WUJI_MIX
++	uint32_t seen = MIN((uint32_t)wuji_strace_seen_next, (uint32_t)WUJI_STRACE_SEEN);
++	for (uint32_t i = 0; i < seen; i++) {
++		if (wuji_strace_seen[i] == h) {
++			return;
++		}
++	}
++	SInt32 slot = OSIncrementAtomic(&wuji_strace_seen_next);
++	if (slot < WUJI_STRACE_SEEN) {
++		wuji_strace_seen[slot] = h;
++	}
++
++	/* A long path keeps its end, which names the item. */
++	size_t plen = strlen(path);
++	const char *shown = plen > 72 ? path + plen - 72 : path;
++	char row[120];
++	if (code == 54 || code == 92 || code == 242 || code == 245 || code == 494) {
++		snprintf(row, sizeof(row), "%.12s %s(%d) e%d 0x%llx %s", p->p_comm, wuji_strace_call_name(code), code, error,
++		    (unsigned long long)cmd, shown);
++	} else {
++		snprintf(row, sizeof(row), "%.12s %s(%d) e%d %s%s", p->p_comm, wuji_strace_call_name(code), code, error,
++		    plen > 72 ? ".." : "", shown);
++	}
++	if (error == ENOENT) {
++		SInt32 n = OSIncrementAtomic(&wuji_strace_noent_next);
++		if (n < WUJI_STRACE_NOENT_ROWS) {
++			strlcpy(wuji_strace_noent[n], row, sizeof(wuji_strace_noent[n]));
++		}
++	} else {
++		SInt32 n = OSIncrementAtomic(&wuji_strace_next);
++		if (n < WUJI_STRACE_ROWS) {
++			strlcpy(wuji_strace_rows[n], row, sizeof(wuji_strace_rows[n]));
++		}
++	}
++}
++
++/*
++ * wuji bring-up: once user space is in a crash loop (wuji-snapshot-exits=<n> abnormal exits, default 40, 0 = never;
++ * checked by the governor in bsd/dev/wuji_cpu.c), print the exits grouped by process and the wuji-strace calls, then
++ * keep them on the screen: the console drops every later line. A boot that reaches the home screen has no crash loop and
++ * never freezes.
++ */
++static size_t
++wuji_name_length(const char *s)
++{
++	size_t n = 0;
++	while (s[n] && s[n] != '[') {
++		n++;
++	}
++	return n;
++}
++
++extern void delay(int usec);
++
++void wuji_snapshot(void);
++void
++wuji_snapshot(void)
++{
++	extern volatile int wuji_console_frozen;
++	extern thread_t volatile wuji_console_owner;
++	wuji_console_owner = current_thread();
++	wuji_console_frozen = 1;
++	wuji_reboot_held = 1;
++	delay(300 * 1000);
++
++	printf("\n\n===== wuji-snapshot: %u abnormal exits; the screen stays here (long-press power to leave) =====\n",
++	    wuji_exit_ring_next);
++	{
++		/* group the last 48 by process name, with the first crash message of each */
++		uint32_t n = wuji_exit_ring_next, first = n > 48 ? n - 48 : 0;
++		bool done[48] = { false };
++		for (uint32_t i = first; i < n; i++) {
++			if (done[i % 48]) {
++				continue;
++			}
++			const char *a = wuji_exit_ring[i % 48];
++			size_t alen = wuji_name_length(a);
++			int count = 0;
++			const char *why = "";
++			for (uint32_t j = i; j < n; j++) {
++				const char *b = wuji_exit_ring[j % 48];
++				if (!done[j % 48] && wuji_name_length(b) == alen && strncmp(a, b, alen) == 0) {
++					done[j % 48] = true;
++					count++;
++					if (!why[0] && wuji_exit_why[j % 48][0]) {
++						why = wuji_exit_why[j % 48];
++					}
++				}
++			}
++			printf("  x%-2d %.60s | %.90s\n", count, a, why);
++		}
++	}
++	printf("===== wuji-snapshot: failed calls (wuji-strace) =====\n");
++	for (int i = 0; i < wuji_strace_names_count; i++) {
++		printf("  %s: %d failed calls, last pid %d\n", wuji_strace_names[i], wuji_strace_failures[i], wuji_strace_last_pid[i]);
++	}
++	{
++		uint32_t n = MIN((uint32_t)wuji_strace_next, (uint32_t)WUJI_STRACE_ROWS);
++		for (uint32_t i = 0; i < n; i++) {
++			printf("  %s\n", wuji_strace_rows[i]);
++		}
++		if ((uint32_t)wuji_strace_next > n) {
++			printf("  (%u more distinct failures not kept)\n", (uint32_t)wuji_strace_next - n);
++		}
++	}
++	printf("----- ENOENT -----\n");
++	{
++		uint32_t n = MIN((uint32_t)wuji_strace_noent_next, (uint32_t)WUJI_STRACE_NOENT_ROWS);
++		for (uint32_t i = 0; i < n; i++) {
++			printf("  %s\n", wuji_strace_noent[i]);
++		}
++		if ((uint32_t)wuji_strace_noent_next > n) {
++			printf("  (%u more distinct ENOENT not kept)\n", (uint32_t)wuji_strace_noent_next - n);
++		}
++	}
++	printf("===== wuji-snapshot: end =====\n");
++	delay(300 * 1000);
++	wuji_console_owner = NULL;
++}
++
+ int
+ reboot(struct proc *p, struct reboot_args *uap, __unused int32_t *retval)
+ {
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 3b3ec80..833984a 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -120,6 +120,9 @@ extern void serial_putc_options(char, bool);
+  */
+ #define WUJI_CONSOLE_HISTORY (256 * 1024)
+ static char wuji_console_history[WUJI_CONSOLE_HISTORY];
++/* Set by wuji_snapshot (bsd/kern/kern_xxx.c): console_write drops every line but those of wuji_console_owner. */
++volatile int wuji_console_frozen;
++thread_t volatile wuji_console_owner;
+ static uint64_t wuji_console_history_end;
+ static bool wuji_console_history_frozen;
+ 
+@@ -565,6 +568,11 @@ console_write(char *str, int size)
+ 		return;
+ 	}
+ 
++	/* wuji bring-up: the snapshot (bsd/kern/kern_xxx.c) keeps the screen; only its own thread still writes. */
++	if (__improbable(wuji_console_frozen) && current_thread() != wuji_console_owner) {
++		return;
++	}
++
+ 	assert(str != NULL);
+ 
+ 	wuji_console_history_add(str, size);
