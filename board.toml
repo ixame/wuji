@@ -102,6 +102,9 @@ artwork-display-gamut = "sRGB"
 [adt.defaults.u32]
 sleep-disabled = 1
 vmm-present = 1
+# The kernel is built with CONFIG_VNODES=1024; XNU reads this before it clips desiredvnodes. Without it the 4021aaa boot
+# hit "vnode: table is full" and memorystatus killed daemons for vnode-limit (UniXNU-sheng uses the same value).
+"kern.maxvnodes" = 32768
 
 [adt.chosen.u32]
 kernel-ctrr-to-be-enabled = 0

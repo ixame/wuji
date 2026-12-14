@@ -38,6 +38,7 @@ findings = [
   "The package workflow pins UniXNU to 46e733132a52b16fb92f12802cfbe244814e6f2b, the main revision used by every package run from 8a3ed37 to cb97792, so upstream changes are adopted deliberately.",
   "unixnu fetch rewrites unixnu.lock for the selected OS profile; cc7e906 records the iPadOS 27 resolution in place of the iPadOS 17 one.",
   "The package workflow keys the RELEASE reference cache on the arch, OS, UniXNU and wuji xnu-12377 patches, so a patch change no longer restores a reference under the same key.",
+  "[adt.defaults.u32] kern.maxvnodes = 32768: the 4021aaa boot reached userspace (daemons, Apple logo) and then looped on vnode: table is full (1024 desired) with memorystatus killing daemons for vnode-limit; UniXNU-sheng sets the same value.",
   "board.toml kernel_args add smp=1 and armcpu-self-ipi=1 (official ArmCpu secondary start, see cpu); the payload changes without a kernel rebuild.",
 ]
 completion = [
