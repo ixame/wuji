@@ -28,3 +28,4 @@ arm64-sleep-hook.patch
 0027-wuji-ufs-smmu-map.patch
 0028-wuji-quiet-after-hold.patch
 0029-wuji-exit-skip-sigkill.patch
+0030-wuji-exit-summary-why.patch
