@@ -1,0 +1,84 @@
+diff --git a/bsd/miscfs/apfs/apfs_vfsops.c b/bsd/miscfs/apfs/apfs_vfsops.c
+index 3fd26c4..a801848 100644
+--- a/bsd/miscfs/apfs/apfs_vfsops.c
++++ b/bsd/miscfs/apfs/apfs_vfsops.c
+@@ -1537,10 +1537,77 @@ apfs_root(mount_t mp, vnode_t *vpp, __unused vfs_context_t ctx)
+ 	return apfs_node_vnode(am, am->am_root_id, NULLVP, NULL, vpp);
+ }
+ 
++/* The name of FIND->id in the directory being read: stops the walk (EEXIST) once found. */
++struct apfs_vget_find {
++	uint64_t id;
++	size_t   len;
++	char     name[256];
++};
++
++static int
++apfs_vget_find_cb(void *ctx, const char *name, size_t name_len, uint64_t file_id, __unused uint8_t d_type)
++{
++	struct apfs_vget_find *find = ctx;
++
++	if (file_id != find->id || name_len == 0 || name_len >= sizeof(find->name)) {
++		return 0;
++	}
++	memcpy(find->name, name, name_len);
++	find->name[name_len] = '\0';
++	find->len = name_len;
++	return EEXIST;
++}
++
++/*
++ * Lookup by object ID (fsgetpath, /.vol): build_path() needs every vnode on the way to the root to carry its name
++ * and parent, and gives ENOENT for a nameless one. A vnode made here without a lookup had neither, so
++ * LaunchServices could not turn a bundle's file ID back into a path: SpringBoard's FBSApplicationLibrary found no
++ * record for com.apple.springboard and SpringBoard aborted ("Got nil for _systemAppInfo."). Give such a vnode its
++ * parent (by ID, recursively) and its name (from the parent's directory records), as UniXNU-sheng's bindfs_vget
++ * returns a named and parented vnode. Depth is bounded by the path's depth.
++ */
++static int
++apfs_vget_depth(mount_t mp, uint64_t id, vnode_t *vpp, vfs_context_t ctx, int depth)
++{
++	struct apfs_mount *am = APFS_MP(mp);
++	int error = apfs_node_vnode(am, id, NULLVP, NULL, vpp);
++
++	if (error || id == am->am_root_id || id >= APFS_SYNTH_BASE || depth > 64) {
++		return error;
++	}
++	vnode_t vp = *vpp;
++	const char *have = vnode_getname(vp);
++	if (have != NULL) {
++		vnode_putname(have);
++		return 0;
++	}
++	uint64_t parent = APFS_VP(vp)->an_parent;
++	if (parent == 0 || parent == id) {
++		return 0;
++	}
++	vnode_t dvp = NULLVP;
++	if (apfs_vget_depth(mp, parent, &dvp, ctx, depth + 1) != 0) {
++		return 0;               /* the vnode is still usable, only without a path */
++	}
++	struct apfs_vget_find *find = kalloc_type(struct apfs_vget_find, Z_WAITOK | Z_ZERO);
++	if (find != NULL) {
++		find->id = id;
++		apfs_lock(am);
++		int rv = apfs_readdir(&am->am_vol, parent, apfs_vget_find_cb, find);
++		apfs_unlock(am);
++		if (rv == EEXIST && find->len) {
++			vnode_update_identity(vp, dvp, find->name, (int)find->len, 0, VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME);
++		}
++		kfree_type(struct apfs_vget_find, find);
++	}
++	vnode_put(dvp);
++	return 0;
++}
++
+ static int
+-apfs_vget(mount_t mp, ino64_t ino, vnode_t *vpp, __unused vfs_context_t ctx)
++apfs_vget(mount_t mp, ino64_t ino, vnode_t *vpp, vfs_context_t ctx)
+ {
+-	return apfs_node_vnode(APFS_MP(mp), (uint64_t)ino, NULLVP, NULL, vpp);
++	return apfs_vget_depth(mp, (uint64_t)ino, vpp, ctx, 0);
+ }
+ 
+ static int

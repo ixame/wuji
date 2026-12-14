@@ -20,3 +20,4 @@ arm64-sleep-hook.patch
 0019-wuji-kthread-report.patch
 0020-wuji-root-busy-trace.patch
 0021-wuji-apfs-stats-log.patch
+0022-wuji-apfs-vget-path.patch
