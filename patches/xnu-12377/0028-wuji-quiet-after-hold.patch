@@ -24,7 +24,7 @@ index a1110b7..ed40f00 100644
  			printf("wuji-ufs: %s\n", wuji_ufs_dma_status);
  			last_log = now;
 diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
-index b132296..6ceac07 100644
+index b132296..6fe5a45 100644
 --- a/bsd/kern/kern_xxx.c
 +++ b/bsd/kern/kern_xxx.c
 @@ -74,6 +74,8 @@
@@ -36,11 +36,28 @@ index b132296..6ceac07 100644
  #include <sys/systm.h>
  #include <sys/kernel.h>
  #include <sys/proc_internal.h>
-@@ -234,6 +236,7 @@ reboot(struct proc *p, struct reboot_args *uap, __unused int32_t *retval)
- 		if (hold) {
- 			wuji_reboot_replay();
+@@ -229,12 +231,20 @@ reboot(struct proc *p, struct reboot_args *uap, __unused int32_t *retval)
+ 			why[0] = '\0';
+ 		}
+ 		why[sizeof(why) - 1] = '\0';
+-		printf("wuji-reboot: %s[%d] opt 0x%x: %s\n", p->p_name, proc_getpid(p), uap->opt, why[0] ? why : "(no message)");
+ 		(void)PE_parse_boot_argn("wuji-hold-reboot", &hold, sizeof(hold));
+-		if (hold) {
+-			wuji_reboot_replay();
++		/* Only the first request speaks: launchd asks again from other threads, and each replay scrolled the last away. */
++		static SInt32 wuji_reboot_calls;
++		const bool first_call = OSIncrementAtomic(&wuji_reboot_calls) == 0;
++		if (first_call || !hold) {
  			printf("wuji-reboot: %s[%d] opt 0x%x: %s\n", p->p_name, proc_getpid(p), uap->opt, why[0] ? why : "(no message)");
-+			wuji_reboot_held = 1;
- 			printf("wuji-reboot: holding (wuji-hold-reboot=0 to reboot)\n");
+-			printf("wuji-reboot: holding (wuji-hold-reboot=0 to reboot)\n");
++		}
++		if (hold) {
++			if (first_call) {
++				wuji_reboot_replay();
++				printf("wuji-reboot: %s[%d] opt 0x%x: %s\n", p->p_name, proc_getpid(p), uap->opt, why[0] ? why : "(no message)");
++				wuji_reboot_held = 1;
++				printf("wuji-reboot: holding (wuji-hold-reboot=0 to reboot)\n");
++			}
  			for (;;) {
  				assert_wait((event_t)&hold, THREAD_UNINT);
+ 				thread_block(THREAD_CONTINUE_NULL);
