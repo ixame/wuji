@@ -22,3 +22,4 @@ arm64-sleep-hook.patch
 0021-wuji-apfs-stats-log.patch
 0022-wuji-apfs-vget-path.patch
 0023-wuji-ufs-128k-dma.patch
+0024-wuji-exit-all-abnormal.patch
