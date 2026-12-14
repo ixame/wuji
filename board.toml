@@ -80,7 +80,7 @@ loader = "firmware"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
 timeout = 3
 panic_screen = true
-kernel_args = ["-v", "serial=3", "debug=0x14e", "rd=wujiufs0", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "vsync=60", "vsync-fixed=1", "owner-dataprotect=1", "pandora_cpu=2", "armcpu-idle-latency-us=50", "disable-watchdogd=1"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "rd=wujiufs0", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "vsync=60", "vsync-fixed=1", "owner-dataprotect=1", "pandora_cpu=2", "smp=1", "armcpu-self-ipi=1", "armcpu-idle-latency-us=50", "disable-watchdogd=1"]
 
 [package]
 unixnu = "../UniXNU"

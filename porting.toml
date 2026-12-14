@@ -38,6 +38,7 @@ findings = [
   "The package workflow pins UniXNU to 46e733132a52b16fb92f12802cfbe244814e6f2b, the main revision used by every package run from 8a3ed37 to cb97792, so upstream changes are adopted deliberately.",
   "unixnu fetch rewrites unixnu.lock for the selected OS profile; cc7e906 records the iPadOS 27 resolution in place of the iPadOS 17 one.",
   "The package workflow keys the RELEASE reference cache on the arch, OS, UniXNU and wuji xnu-12377 patches, so a patch change no longer restores a reference under the same key.",
+  "board.toml kernel_args add smp=1 and armcpu-self-ipi=1 (official ArmCpu secondary start, see cpu); the payload changes without a kernel rebuild.",
 ]
 completion = [
   "unixnu fetch resolves every source pin and scripts/package.sh --check passes for ipados-27.0.1-24A446.",
@@ -110,7 +111,7 @@ inputs = [
 ]
 configuration = [
   "dts/wuji.dts enables cpu0..cpu7.",
-  "Kernel arguments include pandora_cpu=2 and armcpu-idle-latency-us=50.",
+  "Kernel arguments include pandora_cpu=2, smp=1, armcpu-self-ipi=1 and armcpu-idle-latency-us=50.",
   "Patches 0002 (DT interrupt null guards), 0003 (Aff2 MPIDR mask 0xFFFFFF), 0005 (virtual timer only) and 0011 (SM8850 CPUFreq: bsd/dev/wuji_cpu.c and osfmk/arm/wuji_cpu_idle.c).",
 ]
 procedure = [
@@ -118,7 +119,8 @@ procedure = [
 ]
 findings = [
   "XNU masks MPIDR to Aff1:Aff0; the Prime cores differ only in Aff2, so 0003 widens the mask to Aff2:Aff1:Aff0.",
-  "Observed on the device (docs/HANDOFF.md): all 8 cores come online with 0003, 0004 and 0005; under Gunyah the kernel uses the virtual timer only.",
+  "0003 only widens the MPIDR masks; it does not start cores. Without smp=1 ArmCpu::probe declines every secondary /cpus nub, so the e832e2c boot showed cpu1..cpu7 and defaults busy and unmatched in IOKit (IOKit busy 2) after launchd started, and the PANDORA CPU lines report only the device-tree topology. smp=1 lets ArmCpu claim the nubs and start the cores with PSCI CPU_ON, and armcpu-self-ipi=1 sends each starting core its own SGI 0, as UniXNU-sheng (iPadOS 27) and UniXNU-pudding (SM8850, 8 of 8 cores online) run.",
+  "Under Gunyah the kernel uses the virtual timer only (0005).",
   "wuji_cpu.c was compiled out by an #if defined(PANDORA) guard, leaving pandora_cpu_init() unresolved for bsd_init.c; cb97792 builds it unconditionally and the kernel links.",
   "Expected frequency domains: domain 0 (cpu0-5) 384 MHz to 3.63 GHz, domain 1 (cpu6-7) 768 MHz to 4.61 GHz.",
   "armcpu-idle-latency-us=50 registers a 50 us power-gate latency with ArmCpu, so short deadlines spin instead of arming timers; UniXNU-pudding on SM8850 measured inter-processor interrupts falling from 4746 to 2407 with it.",
