@@ -16,3 +16,4 @@ arm64-sleep-hook.patch
 0015-wuji-cpu-log-interval.patch
 0016-wuji-hold-reboot.patch
 0017-wuji-reboot-console-replay.patch
+0018-wuji-exit-crash-info.patch
