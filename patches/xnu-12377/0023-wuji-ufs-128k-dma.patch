@@ -1,8 +1,31 @@
+diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
+index 88ceb47..a1110b7 100644
+--- a/bsd/dev/wuji_cpu.c
++++ b/bsd/dev/wuji_cpu.c
+@@ -789,6 +789,8 @@ cpu_governor(void)
+ 			/* wuji: the root volume's read time and bytes at each log, to tell I/O from hashing in the dyld cache stall. */
+ 			extern void apfs_stats_print(void);
+ 			apfs_stats_print();
++			extern char wuji_ufs_dma_status[];
++			printf("wuji-ufs: %s\n", wuji_ufs_dma_status);
+ 			last_log = now;
+ 			if (round < 4000 || (round % 1250) < 125) {
+ 				uint64_t w = cpu_dom[0].windows ? cpu_dom[0].windows : 1;
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
-index 868c296..e2aec50 100644
+index 868c296..b0ada90 100644
 --- a/bsd/dev/wuji_ufs.c
 +++ b/bsd/dev/wuji_ufs.c
-@@ -1151,6 +1151,35 @@ wuji_ufs_adopt(void)
+@@ -161,6 +161,9 @@ static LCK_MTX_DECLARE(wuji_ufs_cmd_lock, &wuji_ufs_lock_grp);
+  */
+ static LCK_MTX_DECLARE(wuji_ufs_bounce_lock, &wuji_ufs_lock_grp);
+ 
++/* The data path the probe chose, for the periodic log (bsd/dev/wuji_cpu.c). */
++char wuji_ufs_dma_status[128] = "not probed";
++
+ /* No delay() in this kernel build; the controller polls quickly enough with a
+  * short architectural-nop spin. */
+ static void
+@@ -1151,6 +1154,43 @@ wuji_ufs_adopt(void)
  		wuji_fbcon_mark("ufs: smmu bypass ok\n");
  	}
  
@@ -15,8 +38,11 @@ index 868c296..e2aec50 100644
 +	 */
 +	{
 +		uint32_t big = 0;
-+		if (smmu_error == NULL && wuji_ufs.dma_blocks < DATA_BYTES / WUJI_UFS_BLOCK &&
-+		    PE_parse_boot_argn("wuji-ufs-dma", &big, sizeof(big)) && big == 1) {
++		(void)PE_parse_boot_argn("wuji-ufs-dma", &big, sizeof(big));
++		snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u smmu %s blocks %u", big,
++		    smmu_error ? smmu_error : "bypass ok", wuji_ufs.dma_blocks);
++		/* 1: only with the SMMU bypass in place; 2: also without it (may reset, as a fresh buffer once did). */
++		if (wuji_ufs.dma_blocks < DATA_BYTES / WUJI_UFS_BLOCK && (big == 2 || (big == 1 && smmu_error == NULL))) {
 +			vm_offset_t data_va = 0;
 +			if (kmem_alloc_contig(kernel_map, &data_va, DATA_BYTES, 0x3fff, (ppnum_t)(0xF3800000ULL >> 12) - 1, 0,
 +			    KMA_DATA, VM_KERN_MEMORY_BSD) == KERN_SUCCESS && data_va != 0) {
@@ -26,11 +52,16 @@ index 868c296..e2aec50 100644
 +					wuji_ufs.data_pa = data_pa;
 +					wuji_ufs.dma_blocks = DATA_BYTES / WUJI_UFS_BLOCK;
 +					wuji_ufs_hex("ufs: 128k data pa", data_pa);
++					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u smmu %s: 128 KiB data at 0x%llx",
++					    big, smmu_error ? smmu_error : "bypass ok", (unsigned long long)data_pa);
 +				} else {
 +					wuji_ufs_hex("ufs: 128k data rejected pa", data_pa);
++					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u: buffer pa 0x%llx above 4 GiB, 8 KiB kept",
++					    big, (unsigned long long)data_pa);
 +				}
 +			} else {
 +				wuji_fbcon_mark("ufs: no 128k data buffer below 4g\n");
++				snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u: no 128 KiB buffer below 4 GiB, 8 KiB kept", big);
 +			}
 +		}
 +	}
