@@ -285,6 +285,7 @@ sweet_gic_counts(uint64_t *fired, uint64_t *unregistered, uint64_t *hard_disable
 #define SCM_GPU_INIT_REGS 0x01u
 #define GPU_ALWAYS_EN_REQ (1u << 0)
 #define GPU_TSENSE_EN_REQ (1u << 3)
+#define GPU_CLX_EN_REQ    (1u << 1)     /* wuji: qcom_scm.h QCOM_SCM_GPU_CLX_EN_REQ */
 
 #define GCC_PA            0x00100000u
 #define GCC_GPU_CFG_AHB   0x71004u     /* gcc_gpu_cfg_ahb_clk CBCR */
@@ -665,8 +666,10 @@ gpu_level3(void)
 	pandora_scm_call(SCM_FN(6, 1), SCM_ARGS(1), id, 0, &a0, &a1);
 	printf("[PUGPU]: SCM is_call_avail(gpu, init_regs) -> a0 %#llx a1 %#llx\n", a0, a1);
 	gpu_step("SCM GPU_INIT_REGS (ALWAYS_EN | TSENSE_EN)");
+	uint32_t clx = 1;   /* wuji: as upstream a6xx_gmu_secure_init for A840 (clx_tbl set): CLX_EN_REQ too */
+	(void)PE_parse_boot_argn("wuji-gpu-clx", &clx, sizeof(clx));
 	pandora_scm_call(SCM_FN(SCM_SVC_GPU, SCM_GPU_INIT_REGS), SCM_ARGS(1),
-	    GPU_ALWAYS_EN_REQ | GPU_TSENSE_EN_REQ, 0, &a0, &a1);
+	    GPU_ALWAYS_EN_REQ | GPU_TSENSE_EN_REQ | (clx ? GPU_CLX_EN_REQ : 0), 0, &a0, &a1);
 	printf("[PUGPU]: SCM GPU_INIT_REGS(%#x) -> a0 %#llx a1 %#llx\n",
 	    GPU_ALWAYS_EN_REQ | GPU_TSENSE_EN_REQ, a0, a1);
 	return a0 == 0;
@@ -1248,6 +1251,130 @@ hfi_inval(const void *va, size_t len)
 	flush_dcache64(pa, (unsigned)len, TRUE);
 }
 
+
+/*
+ * wuji: ACD (adaptive clock distribution), as upstream a6xx_gmu_acd_probe / a6xx_hfi_enable_acd and as wuji's Android
+ * (kgsl acd=1). Without it every boot that let DCVS reach 578 MHz (GX level 0x80, NOM) or above reset hard (apfs-71..78);
+ * 500 MHz and below ran. The AOSS is told first over QMP ("{class: gpu, res: acd, val: 1}", UniXNU-sheng's QcomQmp.c, AOP
+ * doorbell IPCC client 0 signal 0), then HFI_FEATURE_ACD and the table: per level with a qcom,acd-level (wuji DT bin 1..3,
+ * the same values for these levels), a bit in enable_by_level and the value, in level order. Boot-arg wuji-gpu-acd=0: off.
+ */
+#include "QcomQmp.h"
+#define HFI_H2F_FEATURE_CTRL 11u
+#define HFI_H2F_MSG_ACD      7u
+#define HFI_FEATURE_ACD      12u
+#define WUJI_AOSS_PA 0xc300000u
+#define WUJI_IPCC_PA 0x1106000u
+static const uint32_t gpu_opp_acd[] = {     /* gpu_opps order, 0 = none */
+	0, 0, 0, 0xca2e5ffd, 0xe22a5ffd, 0xa22c5ffd, 0xa22c5ffd, 0xe82e5ffd, 0xe82c5ffd, 0xc02c5ffd, 0xc02c5ffd,
+	0x882f5ffd, 0xa82c5ffd, 0xa82b5ffd, 0x882a5ffd, 0x88295ffd, 0x88295ffd, 0xa02e5ffd,
+};
+static vm_offset_t gpu_ipcc_va;
+static uint32_t gpu_acd_on;
+static void gpu_kick_aop(void *ctx) { (void)ctx; *(volatile uint32_t *)(gpu_ipcc_va + 0x0c) = 0; }
+static bool hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords);
+
+static bool
+gpu_aoss_acd(void)
+{
+	static QcomQmp q;
+	vm_offset_t aoss = ml_io_map(WUJI_AOSS_PA, 0x1000);
+	if (!gpu_ipcc_va) gpu_ipcc_va = ml_io_map(WUJI_IPCC_PA, 0x1000);
+	if (!aoss || !gpu_ipcc_va) return false;
+	qcom_qmp_init(&q, (volatile uint32_t *)aoss, 0x400, gpu_kick_aop, NULL);
+	int st = QcomQmpIdle;
+	for (unsigned t = 0; t < 1000 && (st = qcom_qmp_step(&q)) != QcomQmpOpen && st >= 0; t++) delay(1000);
+	if (st != QcomQmpOpen) {
+		printf("[PUGPU]: ACD: AOSS QMP channel not open (state %d)\n", st);
+		return false;
+	}
+	st = qcom_qmp_send(&q, "{class: gpu, res: acd, val: 1}");
+	for (unsigned t = 0; t < 1000 && st == QcomQmpSending; t++) { delay(1000); st = qcom_qmp_step(&q); }
+	if (st != QcomQmpOpen) {
+		qcom_qmp_abandon(&q);
+		printf("[PUGPU]: ACD: AOSS did not take the message (state %d)\n", st);
+		return false;
+	}
+	return true;
+}
+
+static void
+gpu_acd_enable(void)
+{
+	uint32_t on = 1;
+	(void)PE_parse_boot_argn("wuji-gpu-acd", &on, sizeof(on));
+	_Static_assert(sizeof(gpu_opp_acd) / 4 == NGPU - 1, "an ACD value per level");
+	if (!on) {
+		printf("[PUGPU]: ACD off (wuji-gpu-acd=0)\n");
+		return;
+	}
+	if (!gpu_aoss_acd()) return;
+	static uint32_t ctrl[4], table[5 + 32];
+	ctrl[1] = HFI_FEATURE_ACD; ctrl[2] = 1; ctrl[3] = 0;
+	bool ok = hfi_send(HFI_H2F_FEATURE_CTRL, ctrl, 4);
+	uint32_t n = 0, mask = 0;
+	bzero(table, sizeof(table));
+	table[1] = 1;   /* version */
+	table[3] = 1;   /* stride */
+	for (uint32_t i = 1; i < NGPU; i++) {
+		if (!gpu_opp_acd[i - 1]) continue;
+		mask |= 1u << i;
+		table[5 + n++] = gpu_opp_acd[i - 1];
+	}
+	table[2] = mask; table[4] = n;
+	bool ok2 = ok && hfi_send(HFI_H2F_MSG_ACD, table, 5 + 32);
+	gpu_acd_on = ok2;
+	printf("[PUGPU]: ACD: AOSS told, FEATURE_CTRL %s, table (%u levels, mask %05x) %s\n", ok ? "ACKED" : "NOT ACKED", n,
+	    mask, ok2 ? "ACKED" : "NOT ACKED");
+}
+
+/*
+ * wuji: CLX and IFF/PCLX current limiting, upstream a6xx_hfi_enable_clx / a6xx_hfi_enable_iff_pclx with a8xx_catalog.c's
+ * a840_clx_tbl and a840_limits (wuji's Android: kgsl clx=1, bcl=1). Boot-arg wuji-gpu-clx=0: off (the SCM request too).
+ */
+#define HFI_H2F_MSG_CLX_TBL   8u
+#define HFI_H2F_MSG_TABLE_ID  15u
+#define HFI_FEATURE_CLX       21u
+#define HFI_FEATURE_IFF_PCLX  32u
+#define HFI_TABLE_LIMITS_MIT  10u
+#define CLX_DATA(irated, num_phases, clx_path, extd_intf) \
+	(((uint32_t)(extd_intf) << 29) | ((uint32_t)(clx_path) << 28) | ((uint32_t)(num_phases) << 22) | ((uint32_t)(irated) << 16))
+#define LIMIT(feature, domain, en, sid, mit, cur) \
+	(uint32_t)(feature) | ((uint32_t)(domain) << 8), (en), 0, 0, 0, (sid), (mit), (cur)
+
+static void
+gpu_clx_enable(void)
+{
+	uint32_t on = 1;
+	(void)PE_parse_boot_argn("wuji-gpu-clx", &on, sizeof(on));
+	if (!on) {
+		printf("[PUGPU]: CLX off (wuji-gpu-clx=0)\n");
+		return;
+	}
+	static uint32_t ctrl[4], clx[2 + 12], ctrl2[4];
+	static uint32_t lim[3 + 2 + 4 * 8] = {
+		0, 0, HFI_TABLE_LIMITS_MIT, 4, 8,
+		LIMIT(0, 0, 1, 12, 5, 6000),        /* GMU_MIT_IFF, GX */
+		LIMIT(0, 1, 1, 9, 2000, 6000),      /* GMU_MIT_IFF, MX */
+		LIMIT(1, 0, 1, 7, 3, 30000),        /* GMU_MIT_PCLX, GX */
+		LIMIT(1, 1, 0, 7, 3, 6000),         /* GMU_MIT_PCLX, MX (off) */
+	};
+	ctrl[1] = HFI_FEATURE_CLX; ctrl[2] = 1; ctrl[3] = 0;
+	const bool ok = hfi_send(HFI_H2F_FEATURE_CTRL, ctrl, 4);
+	const uint32_t tbl[13] = {
+		(2u << 16) | 1,
+		CLX_DATA(60, 5, 1, 1), 0, 0, 1, 0, 100,     /* GX domain */
+		CLX_DATA(60, 1, 1, 1), 0, 0, 1, 0, 50,      /* MXG domain */
+	};
+	for (unsigned i = 0; i < 13; i++) clx[1 + i] = tbl[i];
+	const bool ok2 = ok && hfi_send(HFI_H2F_MSG_CLX_TBL, clx, 14);
+	ctrl2[1] = HFI_FEATURE_IFF_PCLX; ctrl2[2] = 1; ctrl2[3] = 0;
+	const bool ok3 = ok2 && hfi_send(HFI_H2F_FEATURE_CTRL, ctrl2, 4);
+	const bool ok4 = ok3 && hfi_send(HFI_H2F_MSG_TABLE_ID, lim, (uint32_t)(sizeof(lim) / 4));
+	printf("[PUGPU]: CLX: FEATURE_CTRL %s, table %s; IFF_PCLX %s, limits table %s\n", ok ? "ACKED" : "NOT ACKED",
+	    ok2 ? "ACKED" : "NOT ACKED", ok3 ? "ACKED" : "NOT ACKED", ok4 ? "ACKED" : "NOT ACKED");
+}
+
 /* a6xx_hfi_send_msg: msg[0] is filled with the header; true when the GMU acked without error. */
 static bool
 hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
@@ -1488,6 +1615,8 @@ gpu_level7(void)
 	if (!ok) {
 		return false;
 	}
+	gpu_acd_enable();
+	gpu_clx_enable();
 	static uint32_t fw_start[2], start[1];
 	fw_start[1] = 0;        /* handle */
 	ok = hfi_send(HFI_H2F_MSG_CORE_FW_START, fw_start, 2);
@@ -4268,7 +4397,8 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), idle_since = last_t;
 	uint64_t run_ns = 0, boost_until = 0, boost_hz = 0;
 	uint64_t win_busy = 0, win_ns = 0, at_level[NGPU] = {};
-	uint32_t down = 0, hold = 0, changes = 0, failed = 0, boosts = 0, dcvs_logs = 0;
+	uint32_t down = 0, hold = 0, changes = 0, failed = 0, boosts = 0, dcvs_logs = 0, step = 0, nom_logs = 0;
+	(void)PE_parse_boot_argn("wuji-gpu-dcvs-step", &step, sizeof(step));
 	for (;;) {
 		uint64_t deadline;
 		clock_interval_to_deadline(DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
@@ -4334,6 +4464,15 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			want = bcap;    /* 0257: the body temperature's cap, likewise */
 		}
 		if (want != cur) {
+			/* wuji: wuji-gpu-dcvs-step=N moves at most N levels a tick (0: any jump, as upstream). */
+			if (step && want > cur + step) want = cur + step;
+			if (step && cur > want + step) want = cur - step;
+			/* wuji: every crossing of the NOM boundary (level 10, 578 MHz), to see the last one before a reset. */
+			if ((want >= 10) != (cur >= 10) && nom_logs < 4000) {
+				nom_logs++;
+				printf("[PUGPU] DCVS %u -> %u MHz (busy %llu%%, floor %u)\n", gpu_opps[cur - 1].hz / 1000000,
+				    gpu_opps[want - 1].hz / 1000000, (unsigned long long)(busy_ns * 100 / ns), floor);
+			}
 			if (gpu_vote(want)) {
 				hold = want > cur ? 1 : 0;
 				cur = want;

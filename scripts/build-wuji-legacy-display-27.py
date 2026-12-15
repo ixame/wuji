@@ -603,7 +603,7 @@ if all((gpu_fw / name).is_file() for name in gpu_names):
             text += f'static const unsigned int {symbol}_size = {len(blob)}u;\n'
     (GPU_OUT / 'wuji_gpu_fw.h').write_text(text)
     gpu_flags = ('-I', str(GPU_OUT), '-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-missing-field-initializers')
-    for src in ['WujiGpu.c', 'WujiGpuShim.c'] + sorted(p.name for p in (ROOT / 'kits/wuji/adreno').glob('ArmSmmu4K*.c')):
+    for src in ['WujiGpu.c', 'WujiGpuShim.c', 'QcomQmp.c'] + sorted(p.name for p in (ROOT / 'kits/wuji/adreno').glob('ArmSmmu4K*.c')):
         path = ROOT / 'kits/wuji' / src if not src.startswith('ArmSmmu4K') else ROOT / 'kits/wuji/adreno' / src
         compile_c(path, GPU_OUT / (Path(src).stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json', gpu_flags)
         gpu_objects.append(GPU_OUT / (Path(src).stem + '.o'))

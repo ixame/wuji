@@ -671,7 +671,7 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
     uint32_t mask = 0, used = 0; int px[kMax], py[kMax];
     for (unsigned id = 0; id < kMax; id++) {
         if (!(gActive & (1u << id))) continue;
-        int best = -1; long bd = 1500L * 1500L;
+        int best = -1; long bd = 3800L * 3800L;   // pudding tc_thp_frame: 200 px (wuji 1600 px = 30480 units)
         for (int k = 0; k < found; k++) {
             if (used & (1u << k)) continue;
             const long dx = fx[k] - gPx[id], dy = fy[k] - gPy[id], dd = dx * dx + dy * dy;
@@ -689,7 +689,7 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
     gActive = mask;
     publish(mask, px, py);
 }
-// The running loop: a frame whenever the IRQ line is low, at most 60 a second (apfs-45 read every frame the panel made, about 120 a
+// The running loop: a frame whenever the IRQ line is low; while touched every frame, otherwise at most 60 a second (apfs-45 read every frame the panel made, about 120 a
 // second, each 3402 bytes with the CPU spinning on the DMA: the tablet ran hot); the grid's range every 2 s.
 void touchLoop() {
     static uint8_t frame[kXferMax];
@@ -699,6 +699,8 @@ void touchLoop() {
     PE_parse_boot_argn("wuji-touch-sign", &gThp.sign, sizeof(gThp.sign));
     IOLog("wuji touch: running, threshold %u swap %u flip %u\n", gThp.thr, gThp.swap, gThp.flip);
     uint64_t lastLog = mach_absolute_time(), twoSeconds; nanoseconds_to_absolutetime(2000ull * 1000 * 1000, &twoSeconds);
+    // As pudding's loop: every frame the panel makes (120 Hz) while a finger is down or was within 150 ms, else a frame per 16 ms.
+    uint64_t lastTouch = 0, recent; nanoseconds_to_absolutetime(150ull * 1000 * 1000, &recent);
     for (;;) {
         if (!irqAsserted()) {IOSleep(4); continue;}
         unsigned n = 0;
@@ -720,7 +722,8 @@ void touchLoop() {
                   wuji_touch_frames[1], wuji_touch_frames[6], wuji_touch_frames[7], wuji_touch_frames[2], wuji_touch_frames[3],
                   wuji_touch_frames[4], wuji_touch_frames[5], gSink ? "set" : "none");
         }
-        IOSleep(16);
+        if (gActive) lastTouch = now;
+        IOSleep(now - lastTouch < recent ? 1 : 16);
     }
 }
 
