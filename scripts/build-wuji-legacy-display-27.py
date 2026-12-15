@@ -380,7 +380,24 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
 // The board diagnostic page is not drawn on iPadOS 27: the keystore service's extension rows go nowhere.
 extern "C" {char boot_progress_ext[8][48];}
 // No boot progress animation runs on iPadOS 27: the scanout is always free and no pulse anchors to the framebuffer.
-extern "C" int boot_progress_prepare_scanout(void) {return 1;}
+// wuji has no BootProgress, which on UniXNU-sheng owns the screen text and yields it here, so the kernel's -v console kept drawing
+// over the lock screen. At the first scanout the console hands the panel to the OS as NativeLegacyDisplay's handOffConsole does
+// (vc_progress_set(FALSE, 0), then PE_initialize_console(kPEDisableScreen)); the text stays on serial and in the logs.
+// wuji-console-over-ui=1 keeps the old behaviour.
+#include <pexpert/pexpert.h>
+#include <IOKit/IOLib.h>
+extern "C" void vc_progress_set(boolean_t enable,uint32_t vc_delay);   // osfmk/console/video_console.h
+volatile uint32_t wuji_console_handed_off;
+extern "C" int boot_progress_prepare_scanout(void) {
+    if(!__atomic_exchange_n(&wuji_console_handed_off,1U,__ATOMIC_ACQ_REL)) {
+        unsigned keep=0;PE_parse_boot_argn("wuji-console-over-ui",&keep,sizeof(keep));
+        if(keep==1) {wuji_console_handed_off=2;return 1;}
+        IOLog("wuji: first scanout; kernel console leaves the screen\\n");
+        vc_progress_set(FALSE,0);
+        initialize_screen(nullptr,kPEDisableScreen); /* not PE_initialize_console: that also switch_to_serial_console()s, and wuji has no serial port (apfs-22/23 died at the first scanout) */
+    }
+    return 1;
+}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}

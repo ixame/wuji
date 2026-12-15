@@ -1,0 +1,23 @@
+UniXNU-sheng (zzzz-sheng-ipados27-bringup.patch, load_init_program): without BootProgress, run the launchd job policy of the
+source storage archive (BootWatchdogPolicy.c: disable-watchdogd, lite, disable-jobs, setup) after the Data mount. wuji had the
+archive but never called it, so lite=1 and disable-jobs did nothing.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 5a7f6fe..8b9abce 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9176,6 +9176,14 @@ load_init_program(proc_t p)
+ 	int policy_error=sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
+ 	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
+ 	boot_progress_stage("temporary watchdog launch policy ready");
++#else
++	/* Without BootProgress (iPadOS 27): the same launchd job policy, from the source storage archive. */
++	extern int sheng_boot_watchdog_policy(void *, uint64_t) __attribute__((weak_import));
++	if (sheng_boot_watchdog_policy) {
++		int policy_error = sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
++		/* A full or unwritable Data volume (ENOSPC) only loses the job policy: boot on instead of a panic. */
++		if (policy_error) printf("sheng watchdog launch policy failed: %d (continuing)\n", policy_error);
++	}
+ #endif
+ #endif
+ #if CONFIG_MEMORYSTATUS

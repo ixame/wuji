@@ -1,0 +1,45 @@
+UniXNU-sheng (zzzz-sheng-ipados27-bringup.patch, kern_exec.c): with owner-staged-apps=1, show the OS volume's
+/private/var/staged_system_apps as a read-only union view over /Applications before the Data mount, so the deletable system apps
+(Files among them) register as built-in apps. Without it Files is not installed, its local storage group has no container, and
+DockFolderViewService crashes in +[FILocalStorageNode sharedNodeWithDomain:] on a nil URL (as UniXNU-aston recorded on 24A446).
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 8b9abce..64abdf2 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8949,6 +8949,26 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+ 	vnode_put(vp);
+ }
+ 
++/* The deletable system apps (Weather, Calendar, Notes, Maps, ...) ship in the OS volume's /private/var/staged_system_apps: a restore copies
++ * that directory into the Data volume, and the first boot's data migration (SystemAppMigrator) installs the apps from there. An owner
++ * Data seed marks the migration done (it takes over 20 minutes here), so with boot-arg owner-staged-apps=1 the sealed directory itself is
++ * shown as a read-only union view over /Applications, mounted while /private/var still resolves to the OS volume (the Data mount covers
++ * it next). The apps then register as built-in system apps; their code is in the static trust cache with the rest of the OS. bindfs's
++ * vfs_vget lets LaunchServices resolve them by file ID. Never panics: a refused mount only records its status. */
++volatile int native_staged_union_stage = 0;
++volatile int native_staged_union_status = -1;
++static void
++native_staged_apps_union(proc_t p, user_addr_t scratch)
++{
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	static const char source[] = "/private/var/staged_system_apps", point[] = "/Applications";
++	native_gpu_addon_mount(p, scratch, 0x800, source, sizeof(source), point, sizeof(point), "/Applications/Preferences.app/Info.plist",
++	    "/Applications/Weather.app/Info.plist", &native_staged_union_stage, &native_staged_union_status);
++}
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8992,6 +9012,8 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	    (error = copyout("/private/var", request.path, 13)) ||
+ 	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
+ 	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
++	/* still the OS volume's /private/var */
++	native_staged_apps_union(p, scratch);
+ 	native_owner_data_stage = 2;
+ 	error = mount(p, &request, &result);
+ 	if (error) goto done;

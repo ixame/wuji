@@ -1,0 +1,72 @@
+wuji bring-up: stamp each line of the console file (wuji-con.img) with the time since the timer started, so the whole
+boot is timed from the file alone; the msgbuf keeps only its last minutes.
+
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index b56a8f6..5445e70 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -47,6 +47,8 @@
+ #include <kern/cpu_data.h>
+ #include <kern/sched_prim.h>
+ #include <libkern/section_keywords.h>
++#include <pexpert/pexpert.h>
++#include <kern/clock.h>
+ 
+ #if __arm64__
+ #include <machine/machine_routines.h>
+@@ -149,6 +151,22 @@ wuji_console_history_add(const char *str, int size)
+ char *volatile wuji_log_ring;
+ uint64_t wuji_log_ring_total;
+ 
++static void
++wuji_log_ring_raw(char *ring, const char *str, int size)
++{
++	uint64_t at = os_atomic_add_orig(&wuji_log_ring_total, (uint64_t)size, relaxed);
++	for (int i = 0; i < size; i++) {
++		ring[(at + (uint64_t)i) % WUJI_LOG_RING_BYTES] = str[i];
++	}
++}
++
++/*
++ * 0044: each line in the ring starts with the time since the timer started, "[  123.456] ", as the msgbuf does, so the whole
++ * boot can be timed from the console file alone (the msgbuf keeps only the last minutes). Only the ring is stamped: the
++ * screen and the reboot-hold history stay as they were. Writers on several cores can still interleave within a line.
++ */
++static bool wuji_log_ring_bol = true;
++
+ static void
+ wuji_log_ring_put(const char *str, int size)
+ {
+@@ -156,9 +174,30 @@ wuji_log_ring_put(const char *str, int size)
+ 	if (ring == NULL || size <= 0) {
+ 		return;
+ 	}
+-	uint64_t at = os_atomic_add_orig(&wuji_log_ring_total, (uint64_t)size, relaxed);
++	uint64_t hz = gPEClockFrequencyInfo.timebase_frequency_hz;
++	int start = 0;
+ 	for (int i = 0; i < size; i++) {
+-		ring[(at + (uint64_t)i) % WUJI_LOG_RING_BYTES] = str[i];
++		if (wuji_log_ring_bol) {
++			wuji_log_ring_bol = false;
++			if (i > start) {
++				wuji_log_ring_raw(ring, str + start, i - start);
++			}
++			start = i;
++			if (hz != 0) {
++				uint64_t t = mach_absolute_time();
++				char stamp[24];
++				int n = snprintf(stamp, sizeof(stamp), "[%5llu.%03llu] ", t / hz, ((t % hz) * 1000) / hz);
++				if (n > 0) {
++					wuji_log_ring_raw(ring, stamp, MIN(n, (int)sizeof(stamp) - 1));
++				}
++			}
++		}
++		if (str[i] == '\n') {
++			wuji_log_ring_bol = true;
++		}
++	}
++	if (size > start) {
++		wuji_log_ring_raw(ring, str + start, size - start);
+ 	}
+ }
+ 

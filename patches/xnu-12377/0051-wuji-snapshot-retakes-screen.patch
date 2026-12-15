@@ -1,0 +1,16 @@
+wuji: the kernel console now leaves the screen at the first scanout (scripts/build-wuji-legacy-display-27.py, as
+NativeLegacyDisplay handOffConsole), so the crash-loop snapshot takes the screen back before it prints.
+
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+index 3bef107..9de5944 100644
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -422,6 +422,8 @@ wuji_snapshot(void)
+ 	wuji_console_frozen = 1;
+ 	wuji_reboot_held = 1;
+ 	wuji_snapshot_taken = 1;
++	/* 0051: the console left the screen at the first scanout (build-wuji-legacy-display-27.py); take it back to show this. */
++	PE_initialize_console(NULL, kPEEnableScreen);
+ 	delay(300 * 1000);
+ 
+ 	printf("\n\n===== wuji-snapshot: %u abnormal exits; the screen stays here (long-press power to leave) =====\n",

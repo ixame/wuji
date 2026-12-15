@@ -79,6 +79,17 @@ if [ "$magic" = "SHLOG001" ]; then
   cat "$run"/*.txt > "$OUT/console.txt" 2>/dev/null
   header="{\"format\":\"SHLOG001\",\"boot_id\":${boot_id:-0},\"decoded\":\"${run}\"}"
   fresh=false; [ -n "$boot_id" ] && [ "$boot_id" != "${before_id:-0}" ] && fresh=true
+  # diag=1: BootDiagExport.c's export (screenshots, crash reports, the unified log) in the export region, the pinned file
+  # wuji-export.img (patch 0046). Only a fresh header's export belongs to this run.
+  range=$(python3 "$HERE/wuji-diag-read.py" range "$OUT/log.bin" 2>>"$OUT/cycle.log")
+  if [ "$fresh" = true ] && [ -n "$range" ]; then
+    set -- $range
+    adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawreadat /data/unixnu/wuji-export.img /dev/block/by-name/userdata $1 $2 2>/dev/null'" > "$OUT/diag.bin" 2>/dev/null
+    python3 "$HERE/wuji-diag-read.py" unpack "$OUT/diag.bin" "$OUT/log.bin" "$OUT/export" >> "$OUT/cycle.log" 2>&1
+    log "diag export: $2 bytes at $1 -> $OUT/export/diag ($(ls "$OUT"/export/diag/files 2>/dev/null | wc -l | tr -d ' ') top-level entries)"
+  else
+    log "diag export: none"
+  fi
 else
   header=$(python3 "$HERE/wuji-log-read.py" "$OUT/log.bin" "$OUT/console.txt")
   boot_id=$(echo "$header" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("boot_id",0))')

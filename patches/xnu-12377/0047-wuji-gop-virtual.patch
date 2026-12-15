@@ -1,0 +1,33 @@
+wuji bring-up: set native_gop_virtual (UniXNU GopFramebuffer, NativeGOPPresenter.cpp) to the console's mapping of the GOP framebuffer,
+which BootDiagExport.c reads for its scene screenshots (shots=). The presenter publishes it when it takes the framebuffer, as on sheng;
+on wuji it does not start, while the legacy display path copies every presented frame into this same memory.
+
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 15b5964..26b7fa4 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -117,6 +117,10 @@
+  */
+ 
+ struct vc_info vinfo;
++#if defined(__arm64__)
++/* 0047: UniXNU GopFramebuffer (NativeGOPPresenter.cpp) defines it; BootDiagExport.c (shots=) reads it. */
++extern volatile uint64_t native_gop_virtual;
++#endif
+ 
+ void noroot_icon_test(void);
+ 
+@@ -2882,6 +2886,13 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 				newVideoVirt = ml_io_map_unmappable((vm_map_offset_t)new_vinfo.v_physaddr, newMapSize, flags);   /* Allocate address space for framebuffer */
+ 			}
+ 			new_vinfo.v_baseaddr = newVideoVirt + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
++#if defined(__arm64__)
++			/* wuji bring-up (0047): the panel's GOP framebuffer, into which the legacy display path copies every presented frame.
++			 * NativeGOPPresenter.cpp publishes its own mapping of it as native_gop_virtual when it takes the framebuffer (sheng);
++			 * on wuji the presenter does not start, so the console's mapping of the same memory stands in for BootDiagExport.c's
++			 * screenshots. The presenter overwrites it with an equivalent mapping if it ever starts. */
++			native_gop_virtual = new_vinfo.v_baseaddr;
++#endif
+ 		}
+ 
+ #if defined(__x86_64__)
