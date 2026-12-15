@@ -57,3 +57,5 @@ arm64-sleep-hook.patch
 0059-wuji-backboardd-physical-backlight.patch
 0060-wuji-exit-fault-info.patch
 0061-wuji-display-power-request.patch
+0062-sheng-wifi-launchd-cache.patch
+0063-sheng-wifi-association-event.patch
