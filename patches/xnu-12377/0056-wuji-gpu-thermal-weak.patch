@@ -1,0 +1,27 @@
+From 0786b772b105c9ef777c4f85e574bfba218c01ef Mon Sep 17 00:00:00 2001
+From: huhu <huhu@huhudeMac-mini.local>
+Date: Tue, 15 Dec 2026 16:17:34 +0800
+Subject: [PATCH] wuji: GPU thermal-cap placeholders in wuji_cpu.c are weak
+
+The Adreno 840 driver (kits/wuji/WujiGpu.c, from UniXNU-pudding's pudding_gpu.c) defines
+pandora_gpu_thermal_top and pandora_gpu_level_count; wuji_cpu.c only kept placeholders.
+---
+ bsd/dev/wuji_cpu.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
+index b0365bc..fb16a24 100644
+--- a/bsd/dev/wuji_cpu.c
++++ b/bsd/dev/wuji_cpu.c
+@@ -527,8 +527,9 @@ cpu_temps(bool all)
+ #define T_PLUG_HYST 60
+ #define T_PAUSE     1180
+ #define T_GPU       950
+-uint32_t pandora_gpu_thermal_top = 0;
+-const uint32_t pandora_gpu_level_count = 0;
++/* Weak: the Adreno driver (kits/wuji/WujiGpu.c, pudding_gpu.c) defines both when it is linked in; without it no GPU cap is kept. */
++__attribute__((weak)) uint32_t pandora_gpu_thermal_top = 0;
++__attribute__((weak)) const uint32_t pandora_gpu_level_count = 0;
+ extern void pandora_cpu_recommend(uint64_t cores);  /* osfmk/arm/pandora_cpu_idle.c */
+ static uint32_t cpu_tcap[2] = { ~0u, ~0u };          /* level cap per domain, ~0u = none */
+ static uint32_t cpu_bcap[2] = { ~0u, ~0u };          /* 0257: the body temperature's level cap, ~0u = none */

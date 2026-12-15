@@ -1,0 +1,559 @@
+/*
+ * Wuji (Lenovo TB324ZC, SM8850, iPadOS 27 24A446) Adreno 840 IOKit user client: NativeAdreno user-client ABI v2
+ * (kits/wuji/adreno/NativeAdrenoABI.h, a copy of UniXNU drivers/Adreno740/NativeAdrenoABI.h).
+ *
+ * Ported from UniXNU-pudding scripts/pudding_adreno_uc.cpp (data-a-live wsl/PandoraAdrenoGpu.cpp, ABI v1) on top of WujiGpu.c's
+ * pandora_gpu_* API: the 'NTNL' tunnel, open type 0x4147, the method table, BoCpuMap through clientMemoryForType and BoImport are
+ * pudding's. v2 changes: Query reports abi_version 2 with NativeAdrenoParamsHostImport only; SetPriority (17) succeeds as a no-op; Note
+ * (18) is checked as NativeAdrenoPublish.cpp checks it and logged a few times; SubmitManifest (19) and GetSurfaceGen (20) are
+ * unsupported (their flags are not advertised).
+ *
+ * The entry points are the ones UniXNU's staged AGXAccelerator (drivers/Adreno740/NativeAdrenoAccelerator.cpp) calls:
+ * native_adreno_new_user_client and native_adreno_note_property_read. The connection class is named AGXDeviceUserClient, as
+ * NativeAdrenoPublish.cpp names it, for the original sandbox profiles; it derives from the kernel's own IOUserClient only, so its
+ * static initializer may run at boot.
+ */
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/errno.h>
+#include <sys/proc.h>
+#include "adreno/NativeAdrenoABI.h"
+
+extern "C" {
+void pudding_fbcon_mark(const char *);   /* WujiGpuShim.c: the kernel log */
+int pandora_gpu_open(void);
+void pandora_gpu_close(int client);
+void pandora_gpu_window(int client, uint64_t *start, uint64_t *size);
+int pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *handle);
+int pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm);
+int pandora_gpu_bo_free(int client, uint64_t handle);
+int pandora_gpu_bo_lease(int client, uint64_t handle, int delta, uint32_t *token, uint64_t *bytes,
+    uint32_t *leases);
+int pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes);
+int pandora_gpu_bo_meta(int client, uint64_t handle, bool set, char *text, uint32_t *len);
+int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence);
+void pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *iova, const uint64_t *bytes,
+    unsigned n);
+int pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns);
+uint64_t pandora_gpu_timestamp(void);
+uint32_t pandora_gpu_chip_id(void);
+int pandora_gpu_bo_import(int client, const uint64_t *pages, uint32_t n, void *ref, bool readonly,
+    uint64_t *handle);
+void pandora_gpu_release_ref(void *ref);
+IOReturn native_adreno_new_user_client(IOService *provider, task_t owningTask, void *securityID, UInt32 type,
+    OSDictionary *properties, IOUserClient **handler, unsigned limit);
+void native_adreno_note_property_read(const char *key);
+}
+
+#define PUDDING_GPU_OPEN_TYPE   0x4147u
+#define PUDDING_GPU_TUNNEL      0x4e544e4cu     /* 'NTNL' */
+#define PUDDING_GPU_PROBE       0xffffffffu
+#define PUDDING_GPU_SUBMIT16_BYTES (offsetof(NativeAdrenoAbiSubmit, buffers) + 16 * sizeof(NativeAdrenoAbiSubmitBuffer))
+#define PUDDING_GPU_TOKENS      4096u
+#define PUDDING_GPU_MAX_BO_SHIFT 28u            /* v1's NativeAdrenoAbiMaxBoBytesShift (256 MiB), gone from v2 */
+#define PUDDING_GPU_METHODS     (NativeAdrenoMethodGetSurfaceGen + 1)
+
+static void
+uc_log(const char *fmt, ...)
+{
+	char buf[256];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (n > 0) {
+		pudding_fbcon_mark(buf);
+	}
+}
+
+static IOReturn
+pudding_gpu_ret(int err)
+{
+	switch (err) {
+	case 0: return kIOReturnSuccess;
+	case EINVAL: return kIOReturnBadArgument;
+	case ENOMEM: return kIOReturnNoMemory;
+	case EBUSY: return kIOReturnBusy;
+	case ETIMEDOUT: return kIOReturnTimeout;
+	case ENXIO: return kIOReturnNotReady;
+	default: return kIOReturnError;
+	}
+}
+
+class AGXDeviceUserClient : public IOUserClient {
+	OSDeclareDefaultStructors(AGXDeviceUserClient);
+
+public:
+	int client_ = -1;
+	task_t task_ = TASK_NULL;                   /* opening task: BoImport pins its pages */
+	IOMemoryDescriptor **views_ = nullptr;      /* per CPU-view token, kept until its last lease */
+
+	void free(void) APPLE_KEXT_OVERRIDE;
+	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
+	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
+	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+	IOReturn method(uint32_t m, const uint8_t *in, uint32_t in_len, uint8_t *out, uint32_t out_len);
+};
+
+OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient);
+
+void
+AGXDeviceUserClient::free(void)
+{
+	if (views_ != nullptr) {
+		for (unsigned i = 0; i < PUDDING_GPU_TOKENS; i++) {
+			if (views_[i] != nullptr) {
+				views_[i]->release();
+			}
+		}
+		IOFree(views_, PUDDING_GPU_TOKENS * sizeof(views_[0]));
+		views_ = nullptr;
+	}
+	IOUserClient::free();
+}
+
+IOReturn
+AGXDeviceUserClient::clientClose(void)
+{
+	if (client_ >= 0) {
+		pandora_gpu_close(client_);
+		client_ = -1;
+	}
+	terminate();
+	return kIOReturnSuccess;
+}
+
+/* TYPE is a token from BoCpuMap: the buffer's physical range (pool pages, wired for good). */
+IOReturn
+AGXDeviceUserClient::clientMemoryForType(UInt32 type, __unused IOOptionBits *options,
+    IOMemoryDescriptor **memory)
+{
+	uint64_t pa = 0, bytes = 0;
+	if (client_ < 0 || type < 1 || type > PUDDING_GPU_TOKENS ||
+	    pandora_gpu_token_phys(client_, type, &pa, &bytes)) {
+		return kIOReturnBadArgument;
+	}
+	IOMemoryDescriptor *md = views_[type - 1];
+	if (md == nullptr) {
+		md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)pa, (IOByteCount)bytes,
+		    kIODirectionInOut);
+		if (md == nullptr) {
+			return kIOReturnNoMemory;
+		}
+		views_[type - 1] = md;
+	}
+	md->retain();
+	*memory = md;
+	return kIOReturnSuccess;
+}
+
+/* Exact input and output sizes per method (NativeAdrenoABI.h v2); 0xffff = not supported. */
+static const uint16_t pudding_gpu_sizes[PUDDING_GPU_METHODS][2] = {
+	{ 0xffff, 0xffff },
+	{ 0, sizeof(NativeAdrenoAbiParams) },
+	{ sizeof(NativeAdrenoAbiBoAlloc), sizeof(NativeAdrenoAbiBoAllocReply) },
+	{ sizeof(NativeAdrenoAbiBoMap), sizeof(NativeAdrenoAbiBoMapReply) },
+	{ sizeof(NativeAdrenoAbiBoFree), 0 },
+	{ sizeof(NativeAdrenoAbiSubmit), sizeof(NativeAdrenoAbiSubmitReply) },
+	{ sizeof(NativeAdrenoAbiWaitFence), 0 },
+	{ 0, sizeof(NativeAdrenoAbiTimestamp) },
+	{ 0, sizeof(NativeAdrenoAbiStatus) },
+	{ sizeof(NativeAdrenoAbiMetadata), 0 },
+	{ sizeof(NativeAdrenoAbiMetadata), sizeof(NativeAdrenoAbiMetadata) },
+	{ 0xffff, 0xffff },                                     /* CreateQueue: queue 0 only */
+	{ 0xffff, 0xffff },                                     /* CloseQueue */
+	{ sizeof(NativeAdrenoAbiBoCpuMap), sizeof(NativeAdrenoAbiBoCpuMapReply) },
+	{ sizeof(NativeAdrenoAbiBoCpuUnmap), 0 },
+	{ 0, sizeof(NativeAdrenoAbiDeviceInfo) },
+	{ sizeof(NativeAdrenoAbiBoImport), sizeof(NativeAdrenoAbiBoAllocReply) },
+	{ sizeof(NativeAdrenoAbiPriority), 0 },                 /* v2 SetPriority */
+	{ sizeof(NativeAdrenoAbiNote), 0 },                     /* v2 Note */
+	{ 0xffff, 0xffff },                                     /* v2 SubmitManifest: NativeAdrenoParamsSubmitManifest not set */
+	{ 0xffff, 0xffff },                                     /* v2 GetSurfaceGen: NativeAdrenoParamsSubmitManifestSeed not set */
+};
+
+IOReturn
+AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint8_t *out, uint32_t out_len)
+{
+	if (m >= PUDDING_GPU_METHODS || pudding_gpu_sizes[m][0] == 0xffff) {
+		return kIOReturnUnsupported;
+	}
+	/* Submit also accepts the upstream 16-buffer layout (416 bytes). */
+	const bool legacySubmit = m == NativeAdrenoMethodSubmit && in_len == PUDDING_GPU_SUBMIT16_BYTES;
+	if ((in_len != pudding_gpu_sizes[m][0] && !legacySubmit) || out_len != pudding_gpu_sizes[m][1]) {
+		return kIOReturnBadArgument;
+	}
+	switch (m) {
+	case NativeAdrenoMethodQuery: {
+		NativeAdrenoAbiParams p = { NativeAdrenoAbiVersion, 32, 36, NativeAdrenoParamsHostImport,
+			1ull << PUDDING_GPU_MAX_BO_SHIFT };
+		memcpy(out, &p, sizeof(p));
+		return kIOReturnSuccess;
+	}
+	case NativeAdrenoMethodBoAlloc: {
+		NativeAdrenoAbiBoAlloc a;
+		NativeAdrenoAbiBoAllocReply r;
+		memcpy(&a, in, sizeof(a));
+		if (a.contiguous > 1) {
+			return kIOReturnBadArgument;
+		}
+		int err = pandora_gpu_bo_alloc(client_, a.bytes, a.align_log2, &r.handle);
+		memcpy(out, &r, sizeof(r));
+		return pudding_gpu_ret(err);
+	}
+	case NativeAdrenoMethodBoMap: {
+		NativeAdrenoAbiBoMap a;
+		memcpy(&a, in, sizeof(a));
+		/* Mapped normal non-cacheable, outer shareable, as Turnip asks (writeback 0, share 2). */
+		if (a.reserved || a.writeback || a.shareability != 2) {
+			return kIOReturnUnsupported;
+		}
+		NativeAdrenoAbiBoMapReply r = { a.iova };
+		memcpy(out, &r, sizeof(r));
+		return pudding_gpu_ret(pandora_gpu_bo_map(client_, a.handle, a.iova, a.permissions));
+	}
+	case NativeAdrenoMethodBoFree: {
+		NativeAdrenoAbiBoFree a;
+		memcpy(&a, in, sizeof(a));
+		return pudding_gpu_ret(pandora_gpu_bo_free(client_, a.handle));
+	}
+	case NativeAdrenoMethodSubmit: {
+		NativeAdrenoAbiSubmit a;
+		const size_t head = offsetof(NativeAdrenoAbiSubmit, buffers);
+		memcpy(&a, in, head);
+		const uint32_t max = (uint32_t)((in_len - head) / sizeof(NativeAdrenoAbiSubmitBuffer));
+		if (!a.buffer_count || a.buffer_count > max || a.reserved || a.queue) {
+			return kIOReturnBadArgument;
+		}
+		if (a.wait_fence && pandora_gpu_wait(a.wait_fence, a.wait_timeout_ns)) {
+			return kIOReturnTimeout;
+		}
+		const vm_size_t list = a.buffer_count * sizeof(uint64_t);
+		uint64_t *iova = (uint64_t *)IOMallocData(list);
+		uint64_t *bytes = (uint64_t *)IOMallocData(list);
+		uint64_t *handle = (uint64_t *)IOMallocData(list);
+		int err = ENOMEM;
+		NativeAdrenoAbiSubmitReply r = { 0 };
+		if (iova != nullptr && bytes != nullptr && handle != nullptr) {
+			for (unsigned i = 0; i < a.buffer_count; i++) {
+				NativeAdrenoAbiSubmitBuffer b;
+				memcpy(&b, in + head + i * sizeof(b), sizeof(b));
+				iova[i] = b.iova;
+				bytes[i] = b.bytes;
+				handle[i] = b.handle;
+			}
+			pandora_gpu_check_handles(client_, handle, iova, bytes, a.buffer_count);
+			err = pandora_gpu_submit(client_, iova, bytes, a.buffer_count, &r.fence);
+		}
+		if (iova != nullptr) {
+			IOFreeData(iova, list);
+		}
+		if (bytes != nullptr) {
+			IOFreeData(bytes, list);
+		}
+		if (handle != nullptr) {
+			IOFreeData(handle, list);
+		}
+		memcpy(out, &r, sizeof(r));
+		return pudding_gpu_ret(err);
+	}
+	case NativeAdrenoMethodWaitFence: {
+		NativeAdrenoAbiWaitFence a;
+		memcpy(&a, in, sizeof(a));
+		return pudding_gpu_ret(pandora_gpu_wait(a.fence, a.timeout_ns));
+	}
+	case NativeAdrenoMethodGetStatus: {
+		NativeAdrenoAbiStatus r = { 0, 0 };
+		memcpy(out, &r, sizeof(r));
+		return kIOReturnSuccess;
+	}
+	case NativeAdrenoMethodGetTimestamp: {
+		NativeAdrenoAbiTimestamp r = { pandora_gpu_timestamp() };
+		memcpy(out, &r, sizeof(r));
+		return kIOReturnSuccess;
+	}
+	case NativeAdrenoMethodSetMetadata:
+	case NativeAdrenoMethodGetMetadata: {
+		NativeAdrenoAbiMetadata a;
+		memcpy(&a, in, sizeof(a));
+		bool set = m == NativeAdrenoMethodSetMetadata;
+		if (a.reserved || (set && a.bytes > NativeAdrenoAbiMetadataBytes)) {
+			return kIOReturnBadArgument;
+		}
+		uint32_t len = set ? a.bytes : 0;
+		int err = pandora_gpu_bo_meta(client_, a.handle, set, a.text, &len);
+		if (set && err == EINVAL && a.bytes > 0) {
+			static uint32_t meta_logs = 0;
+			if (++meta_logs <= 128u) {
+				char pname[32];
+				proc_selfname(pname, sizeof(pname));
+				uc_log("[PUGPU-META] %s: %.*s", pname, (int)a.bytes, a.text);
+			}
+		}
+		if (!set && !err) {
+			if (len > a.bytes) {
+				return kIOReturnNoSpace;
+			}
+			a.bytes = len;
+			memcpy(out, &a, sizeof(a));
+		}
+		return pudding_gpu_ret(err);
+	}
+	case NativeAdrenoMethodBoCpuMap: {
+		NativeAdrenoAbiBoCpuMap a;
+		NativeAdrenoAbiBoCpuMapReply r = { 0, 0, 0 };
+		uint32_t leases;
+		memcpy(&a, in, sizeof(a));
+		int err = pandora_gpu_bo_lease(client_, a.handle, 1, &r.token, &r.bytes, &leases);
+		memcpy(out, &r, sizeof(r));
+		return pudding_gpu_ret(err);
+	}
+	case NativeAdrenoMethodBoCpuUnmap: {
+		NativeAdrenoAbiBoCpuUnmap a;
+		uint32_t token, leases;
+		uint64_t bytes;
+		memcpy(&a, in, sizeof(a));
+		if (a.reserved || pandora_gpu_bo_lease(client_, a.handle, 0, &token, &bytes, &leases) ||
+		    token != a.token || !leases) {
+			return kIOReturnBadArgument;
+		}
+		int err = pandora_gpu_bo_lease(client_, a.handle, -1, &token, &bytes, &leases);
+		if (!err && !leases && views_[token - 1] != nullptr) {
+			views_[token - 1]->release();
+			views_[token - 1] = nullptr;
+		}
+		return pudding_gpu_ret(err);
+	}
+	case NativeAdrenoMethodBoImport: {
+		NativeAdrenoAbiBoImport a;
+		NativeAdrenoAbiBoAllocReply r = { 0 };
+		memcpy(&a, in, sizeof(a));
+		if (!a.bytes || ((a.address | a.bytes) & 0xfff) || a.bytes > (1ull << PUDDING_GPU_MAX_BO_SHIFT)) {
+			return kIOReturnBadArgument;
+		}
+		IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)a.address,
+		    (mach_vm_size_t)a.bytes, kIODirectionInOut, task_);
+		if (md == nullptr) {
+			return kIOReturnNoMemory;
+		}
+		IOReturn ret = md->prepare();
+		bool readonly = false;
+		if (ret == KERN_PROTECTION_FAILURE) {
+			md->release();
+			md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)a.address,
+			    (mach_vm_size_t)a.bytes, kIODirectionOut, task_);
+			if (md == nullptr) {
+				return kIOReturnNoMemory;
+			}
+			ret = md->prepare();
+			readonly = true;
+		}
+		if (ret != kIOReturnSuccess) {
+			md->release();
+			return ret;
+		}
+		const uint32_t n = (uint32_t)(a.bytes >> 12);
+		uint64_t *pages = (uint64_t *)IOMallocData(n * sizeof(uint64_t));
+		bool whole = pages != nullptr;
+		for (uint32_t i = 0; whole && i < n; i++) {
+			IOByteCount len = 0;
+			pages[i] = md->getPhysicalSegment((IOByteCount)i << 12, &len, kIOMemoryMapperNone);
+			whole = pages[i] && !(pages[i] & 0xfff) && len >= 0x1000;
+		}
+		int err = whole ? pandora_gpu_bo_import(client_, pages, n, md, readonly, &r.handle) : EINVAL;
+		if (pages != nullptr) {
+			IOFreeData(pages, n * sizeof(uint64_t));
+		}
+		if (err) {
+			md->complete();
+			md->release();
+		}
+		memcpy(out, &r, sizeof(r));
+		return pudding_gpu_ret(err);
+	}
+	case NativeAdrenoMethodGetDeviceInfo: {
+		/* Adreno 840v2 (0x44050a31), 18 MiB GMEM at 64 MiB, UBWC 6.0 HBB 16 swizzle 2+3 8ch. */
+		NativeAdrenoAbiDeviceInfo d = {};
+		d.chip_id = pandora_gpu_chip_id();
+		d.gmem_bytes = 18u << 20;
+		d.gmem_base = 64ull << 20;
+		d.uche_trap_base = 0x1fffffffff000ull;
+		pandora_gpu_window(client_, &d.va_start, &d.va_size);
+		d.highest_bank_bit = 16;
+		d.ubwc_swizzle = 6;
+		d.macrotile_mode = 1;
+		d.ubwc_version = 6;
+		d.flags = NativeAdrenoDeviceClientIova;
+		memcpy(out, &d, sizeof(d));
+		return kIOReturnSuccess;
+	}
+	case NativeAdrenoMethodSetPriority: {
+		/* One ring here: the priority is accepted and not used. Range check from NativeAdrenoPublish.cpp. */
+		NativeAdrenoAbiPriority a;
+		memcpy(&a, in, sizeof(a));
+		return a.foreground > 5 || a.background > 5 ? kIOReturnBadArgument : kIOReturnSuccess;
+	}
+	case NativeAdrenoMethodNote: {
+		/* Checks from NativeAdrenoPublish.cpp; the first few notes go to the log, the rest are dropped. */
+		NativeAdrenoAbiNote a;
+		memcpy(&a, in, sizeof(a));
+		if ((a.kind != NativeAdrenoNotePass && a.kind != NativeAdrenoNotePipeline) || a.count > NativeAdrenoNoteWords) {
+			return kIOReturnBadArgument;
+		}
+		static uint32_t note_logs = 0;
+		if (__atomic_add_fetch(&note_logs, 1, __ATOMIC_RELAXED) <= 4u) {
+			char pname[32];
+			proc_selfname(pname, sizeof(pname));
+			uc_log("[PUGPU-NOTE] %s kind %u words %u: %08x %08x %08x %08x", pname, a.kind, a.count,
+			    a.count > 0 ? a.words[0] : 0, a.count > 1 ? a.words[1] : 0, a.count > 2 ? a.words[2] : 0,
+			    a.count > 3 ? a.words[3] : 0);
+		}
+		return kIOReturnSuccess;
+	}
+	}
+	return kIOReturnUnsupported;
+}
+
+IOReturn
+AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
+{
+	if (client_ < 0 || args->scalarInputCount || args->scalarOutputCount ||
+	    args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr) {
+		return kIOReturnBadArgument;
+	}
+	const uint8_t *in = (const uint8_t *)args->structureInput;
+	uint32_t in_len = args->structureInputSize, m = selector, magic = 0;
+	if (in_len >= 8) {
+		memcpy(&magic, in, 4);
+	}
+	if (magic == PUDDING_GPU_TUNNEL) {
+		memcpy(&m, in + 4, 4);
+		in += 8;
+		in_len -= 8;
+		if (m == PUDDING_GPU_PROBE) {
+			args->structureOutputSize = 0;
+			return kIOReturnSuccess;
+		}
+	}
+	uint8_t out[sizeof(NativeAdrenoAbiMetadata)];
+	uint32_t out_len = args->structureOutputSize;
+	if (out_len > sizeof(out)) {
+		return kIOReturnBadArgument;
+	}
+	IOReturn ret = method(m, in, in_len, out, out_len);
+	if (ret == kIOReturnSuccess && out_len) {
+		memcpy(args->structureOutput, out, out_len);
+	}
+	if (ret == kIOReturnTimeout && m == NativeAdrenoMethodWaitFence) {
+		NativeAdrenoAbiWaitFence w = { 0, 0 };
+		if (in_len >= sizeof(w)) {
+			memcpy(&w, in, sizeof(w));
+		}
+		static uint32_t polls, waits;
+		if (w.timeout_ns <= 2000000ull) {
+			if ((++polls % 1000) == 1) {
+				uc_log("[PUGPU-UC] client %d short fence polls timed out %u times", client_, polls);
+			}
+		} else if (++waits <= 20 || (waits % 100) == 0) {
+			uc_log("[PUGPU-UC] client %d fence %llu timeout %llu ms (%u long waits)",
+			    client_, (unsigned long long)w.fence, (unsigned long long)(w.timeout_ns / 1000000ull), waits);
+		}
+	} else if (ret != kIOReturnSuccess) {
+		uc_log("[PUGPU-UC] client %d method %u in %u out %u -> 0x%x", client_, m, in_len, out_len, ret);
+	}
+	return ret;
+}
+
+/*
+ * pudding_gpu_new_client with the official signature (drivers/Adreno740/NativeAdrenoAccelerator.cpp). LIMIT (gpu-metal-opens) is not
+ * applied: pandora_gpu_open refuses once its client windows are taken.
+ */
+extern "C" IOReturn
+native_adreno_new_user_client(IOService *provider, task_t owningTask, void *securityID, UInt32 type,
+    OSDictionary *properties, IOUserClient **handler, unsigned limit)
+{
+	(void)limit;
+	if (handler == nullptr) {
+		return kIOReturnBadArgument;
+	}
+	*handler = nullptr;
+	/* Progress markers (open types 0x4147xxxx): refused. Only step values are logged; 0x7000 and up is the plugin's one-character text
+	 * stream (NativeAdrenoPublish.cpp), which would take a line per character. */
+	if ((type & 0xffff0000u) == 0x41470000u) {
+		static uint32_t mark_logs = 0;
+		if ((type & 0xffffu) < 0x7000u && ++mark_logs <= 128u) {
+			char mname[32];
+			proc_selfname(mname, sizeof(mname));
+			uc_log("[PUGPU-MARK] %s 0x%04x", mname, type & 0xffffu);
+		}
+		return kIOReturnUnsupported;
+	}
+	if (type != PUDDING_GPU_OPEN_TYPE) {
+		return kIOReturnUnsupported;
+	}
+	int c = pandora_gpu_open();
+	if (c < 0) {
+		uc_log("[PUGPU-UC] open refused (GPU not ready or no free window)");
+		return kIOReturnNotReady;
+	}
+	AGXDeviceUserClient *uc = OSTypeAlloc(AGXDeviceUserClient);
+	void *views = IOMallocZero(PUDDING_GPU_TOKENS * sizeof(IOMemoryDescriptor *));
+	if (uc == nullptr || views == nullptr || !uc->initWithTask(owningTask, securityID, type, properties)) {
+		if (views != nullptr) {
+			IOFree(views, PUDDING_GPU_TOKENS * sizeof(IOMemoryDescriptor *));
+		}
+		if (uc != nullptr) {
+			uc->release();
+		}
+		pandora_gpu_close(c);
+		return kIOReturnNoMemory;
+	}
+	uc->client_ = c;
+	uc->task_ = owningTask;
+	uc->views_ = (IOMemoryDescriptor **)views;
+	if (provider == nullptr || !uc->attach(provider) || !uc->start(provider)) {
+		if (provider != nullptr) {
+			uc->detach(provider);
+		}
+		uc->clientClose();
+		uc->release();
+		return kIOReturnError;
+	}
+	char name[32];
+	proc_selfname(name, sizeof(name));
+	uc_log("[PUGPU-UC] client %d opened by %s through %s (NativeAdreno ABI v2)", c, name,
+	    provider->getMetaClass()->getClassName());
+	*handler = uc;
+	return kIOReturnSuccess;
+}
+
+/* The accelerator's copyProperty hook (NativeAdrenoAccelerator.cpp): the first readers of MetalPluginName, the Metal discovery. */
+extern "C" void
+native_adreno_note_property_read(const char *key)
+{
+	static uint32_t reads = 0;
+	if (key != nullptr && !strcmp(key, "MetalPluginName") && __atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED) <= 16u) {
+		char name[32];
+		proc_selfname(name, sizeof(name));
+		uc_log("[PUGPU-UC] MetalPluginName read by %s", name);
+	}
+}
+
+/* WujiGpu.c: unpin an imported buffer's pages (the descriptor BoImport prepared). */
+extern "C" void
+pandora_gpu_release_ref(void *ref)
+{
+	IOMemoryDescriptor *md = (IOMemoryDescriptor *)ref;
+	if (md != nullptr) {
+		md->complete();
+		md->release();
+	}
+}

@@ -26,6 +26,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/OSByteOrder.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 
 extern "C" {
@@ -166,7 +167,7 @@ constexpr uint32_t ringOff(unsigned k) {return 0x1000u + 0x400u * k;}
 constexpr uint32_t gpiCh(unsigned k) {return 0x80u * k;}
 constexpr uint32_t gpiChDb(unsigned k) {return 0x2000u + 8u * k;}
 constexpr uint32_t kGpiEv = 0x1000, kGpiEvDb = 0x2100, kGpii = 0x3000;
-constexpr unsigned kSpiDiv = 2;   // XO / 2 = 9.6 MHz, as pandora (the IC takes 30 MHz)
+constexpr unsigned kSpiDiv = 1;   // XO / 1 = 19.2 MHz (pandora uses 9.6 MHz; wuji's devicetree allows 30 MHz): half the time each frame read spins
 constexpr uint32_t kAvddPpid = 0x88f;   // PMH0110 (SID 8) GPIO 8: pinctrl@8800 holds GPIO 1 at 0x88
 
 Window gGpi, gRsc, gDb;
@@ -487,6 +488,242 @@ void avddDump() {
     }
     IOLog("wuji touch: avdd PMH0110 GPIO 8 (ppid %#x):%s\n", kAvddPpid, line);
 }
+
+// ---- frames (GT9976N_PROTOCOL.md sections 7-8; addresses from the IC-info misc record 0x78, apfs-41) ----
+// apfs-43: the frame header (sync 0x80, sum8 checksum, cur_frame_len 3402, 7 packages, index advancing) is at 0x10474, the first
+// address of IC-info record 0xa0 (which also holds 1600 x 2560); the misc record's 0x5c000 is not it. Small signed 16-bit deltas
+// sit at 0x1577c (misc fw_buffer_addr) and 0x13534, values near 0x2780 (raw) at 0x12694 and 0x13714.
+constexpr uint32_t kFrameAddr = 0x10474;   // cmd_addr 0x10274, reply 0x10284, fw state 0x10318
+bool irqAsserted() {return !(rd(gPin[5], 4) & 1u);}   // GPIO 158, active low
+// One frame as goodix_thp_get_frame reads it: the 16-byte header (sync 0x80, index, cur_frame_len, data_en, sum8 checksum), then the
+// whole frame, header included, in one read. 0 and the length, or a negative step.
+int readFrame(uint8_t *frame, unsigned cap, unsigned *len) {
+    uint8_t h[16];
+    if (gdixRead(kFrameAddr, h, 16)) return -1;
+    unsigned sum = 0; for (unsigned i = 0; i < 14; i++) sum += h[i];
+    if ((sum & 0xffff) != (unsigned)(h[14] | h[15] << 8)) return -2;
+    const unsigned n = h[3] | h[4] << 8;
+    if (n < 16 || n > cap) return -3;
+    if (gdixRead(kFrameAddr, frame, n)) return -4;
+    *len = n;
+    return 0;
+}
+void frameLog(const uint8_t *f, unsigned n) {
+    IOLog("wuji touch: frame sync %#x index %u len %u next %u data_en %02x%02x%02x%02x touch %u stylus %u\n", f[0], f[1] | f[2] << 8,
+          f[3] | f[4] << 8, f[5] | f[6] << 8, f[10], f[9], f[8], f[7], f[11], f[12]);
+    char line[200]; unsigned used = 0;
+    for (unsigned o = 16, k = 0; o + 4 <= n && k < f[10] && k < 12; k++) {
+        const unsigned plen = f[o] | f[o + 1] << 8, ptype = f[o + 2] | f[o + 3] << 8;
+        used += (unsigned)snprintf(line + used, sizeof(line) - used, " %u:%#x@%u", plen, ptype, o);
+        if (plen < 4) break;
+        o += plen;
+    }
+    IOLog("wuji touch: packages (%u):%s\n", f[10], line);
+}
+int frames() {
+    static uint8_t frame[kXferMax];
+    unsigned seconds = 3; PE_parse_boot_argn("wuji-touch-wait", &seconds, sizeof(seconds));
+    // Interrupt-driven first, as the kernel driver: the IRQ line low means a frame is ready.
+    unsigned irqs = 0, good = 0, bad = 0;
+    for (unsigned ms = 0; ms < seconds * 1000 && good < 4; ms++) {
+        if (!irqAsserted()) {IOSleep(1); continue;}
+        irqs++;
+        unsigned n = 0; const int err = readFrame(frame, sizeof(frame), &n);
+        if (err) {if (bad++ < 4) IOLog("wuji touch: frame read %d\n", err); IOSleep(5); continue;}
+        if (good++ < 3) {frameLog(frame, n); hexLog("frame", kFrameAddr, frame, n < 96 ? n : 96);}
+        IOSleep(5);
+    }
+    IOLog("wuji touch: %u s with IRQ: %u asserted, %u frames, %u bad; IRQ line now %u\n", seconds, irqs, good, bad, irqAsserted() ? 0 : 1);
+    if (good) return (int)good;
+    // The polled path (inspect goodix_poll_rawdata): clear sync, wait for 0x80.
+    const uint8_t zero = 0;
+    if (gdixWrite(kFrameAddr, &zero, 1)) return -1;
+    for (unsigned ms = 0; ms < 1000; ms += 10) {
+        uint8_t h[16];
+        if (!gdixRead(kFrameAddr, h, 16) && h[0] == 0x80) {
+            unsigned n = 0;
+            if (!readFrame(frame, sizeof(frame), &n)) {frameLog(frame, n); return 100;}
+        }
+        IOSleep(10);
+    }
+    uint8_t h[16] = {}; (void)gdixRead(kFrameAddr, h, 16);
+    hexLog("frame header (none ready)", kFrameAddr, h, 16);
+    uint8_t state[0x5c]; if (!gdixRead(0x10318, state, sizeof(state))) hexLog("fw state", 0x10318, state, sizeof(state));
+    return 0;
+}
+
+// ---- fingers from the mutual grid (pandora tc_thp_frame), published as UniXNU-sheng's TouchProbe.cpp publishes ----
+// apfs-44: every frame holds 7 packages; type 0x0a (2488 bytes at 186) is the mutual grid, its samples from package + 12
+// (GT9976N_PROTOCOL.md 8.2): 28 drive x 44 sense signed 16-bit values. The sample order is sense-major in Berlin (assumed: row = sense,
+// 44 rows of 28 along the panel's 1600 pixels; wuji-touch-swap=1 reads 28 rows of 44). Contacts go out in the units NativeHidInput
+// scales from (x 0..30480, y 0..20320, each mapped to 0..32767), the seqlock odd while they change, then the sink is told.
+}
+extern "C" {
+volatile uint32_t native_touch_seq, native_touch_count;
+volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
+volatile int32_t wuji_touch_frames[8];   // [0] frames, [1] bad, [2..3] delta min/max, [4] contacts now, [5] publishes, [6..7] raw min/max
+}
+namespace {
+void (*volatile gSink)(void *);
+void *volatile gSinkContext;
+constexpr unsigned kMax = 10, kXUnits = 30480, kYUnits = 20320;
+unsigned gActive;
+int gPx[kMax], gPy[kMax];
+void publish(uint32_t mask, const int *px, const int *py) {
+    unsigned count = 0;
+    native_touch_seq = native_touch_seq + 1;
+    __asm__ volatile("dmb ish" ::: "memory");
+    for (unsigned id = 0; id < kMax; id++) {
+        if (!(mask & (1u << id))) continue;
+        native_touch_ids[count] = (int)id; native_touch_xs[count] = px[id]; native_touch_ys[count] = py[id]; count++;
+    }
+    native_touch_count = count;
+    __asm__ volatile("dmb ish" ::: "memory");
+    native_touch_seq = native_touch_seq + 1;
+    wuji_touch_frames[4] = (int32_t)count; wuji_touch_frames[5] = wuji_touch_frames[5] + 1;
+    if (void (*sink)(void *) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE)) sink(gSinkContext);
+}
+// apfs-45: the 0x0a grid is raw counts, not deltas (on screen: phantom touches all over, the Clock app opened by itself). As the
+// Goodix host algorithm does with the firmware's reference, a baseline is taken here: the mean of the first 32 frames (nothing on the
+// glass at boot), then each cell's delta = baseline - raw (a finger lowers mutual capacitance; wuji-touch-sign=1 flips it), and cells
+// well under the threshold follow slow drift (1/64 per frame). A frame with more than 5 peaks is noise and is not published.
+struct Thp {unsigned thr, swap, flip, logs, sign;} gThp = {150, 0, 0, 0, 0};
+constexpr unsigned kCells = 28 * 44, kBaseFrames = 32;
+int32_t gBase[kCells];   // baseline x 64
+int16_t gDelta[kCells];
+unsigned gBaseCount;
+void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
+    int rawLo = 0x7fff, rawHi = -0x8000;
+    // apfs-45: raw about 10000 per cell, and the whole frame moves by +-150 from one frame to the next (common mode), so the
+    // frame's mean delta is taken off every cell as well.
+    static int32_t delta[kCells];
+    long sum = 0;
+    for (unsigned i = 0; i < kCells; i++) {
+        const int raw = (int)(int16_t)(d[2 * i] | (d[2 * i + 1] << 8));
+        if (raw < rawLo) rawLo = raw; if (raw > rawHi) rawHi = raw;
+        if (gBaseCount < kBaseFrames) {gBase[i] += raw * 64 / (int)kBaseFrames; continue;}
+        delta[i] = gBase[i] / 64 - raw; if (gThp.sign) delta[i] = -delta[i];
+        sum += delta[i];
+    }
+    wuji_touch_frames[6] = rawLo; wuji_touch_frames[7] = rawHi;
+    if (gBaseCount < kBaseFrames) {if (++gBaseCount == kBaseFrames) IOLog("wuji touch: baseline from %u frames, raw %d..%d\n", kBaseFrames, rawLo, rawHi); return;}
+    const int common = (int)(sum / (long)kCells);
+    // apfs-46: what noise was left came in runs that start at multiples of 44 samples (616, 1056, 264, ...): the grid is 28 drive
+    // lines of 44 sense samples, and each drive line moves as a whole. Each line's median comes off it too (a finger covers a few
+    // samples of a line, so the median stays the line's own level).
+    static int32_t lineLevel[28];
+    for (unsigned l = 0; l < 28; l++) {
+        int32_t v[44];
+        for (unsigned k = 0; k < 44; k++) {
+            int32_t x = delta[l * 44 + k] - common; unsigned j = k;
+            while (j && v[j - 1] > x) {v[j] = v[j - 1]; j--;}
+            v[j] = x;
+        }
+        lineLevel[l] = (v[21] + v[22]) / 2;
+    }
+    for (unsigned i = 0; i < kCells; i++) {
+        int v = delta[i] - common - lineLevel[i / 44];
+        if (v > 32767) v = 32767; if (v < -32768) v = -32768;
+        gDelta[i] = (int16_t)v;
+        // cells far from any touch follow slow drift (1/64 a frame), common mode included in the baseline's view
+        if (v < (int)gThp.thr / 4 && v > -(int)gThp.thr / 4) {
+            const int shift = common + lineLevel[i / 44];
+            const int raw = (int)(int16_t)(d[2 * i] | (d[2 * i + 1] << 8)) + (gThp.sign ? -shift : shift);
+            gBase[i] += (raw * 64 - gBase[i]) / 64;
+        }
+    }
+#define THP(r, c) ((int)gDelta[(r) * cols + (c)])
+    const int thr = (int)gThp.thr;
+    int found = 0, fx[kMax], fy[kMax], lo = 0x7fff, hi = -0x8000;
+    for (unsigned r = 0; r < rows; r++) for (unsigned c = 0; c < cols; c++) {const int v = THP(r, c); if (v < lo) lo = v; if (v > hi) hi = v;}
+    wuji_touch_frames[2] = lo; wuji_touch_frames[3] = hi;
+    // apfs-47: once the line common mode was gone, every false peak left was in sample 43, the last of each drive line (an edge or
+    // dummy channel): no peak is taken there.
+    for (unsigned r = 0; r < rows && found < (int)kMax; r++) {
+        for (unsigned c = 0; c + 1 < cols && found < (int)kMax; c++) {
+            const int v = THP(r, c);
+            if (v < thr) continue;
+            bool peak = true; long sw = 0, sr = 0, sc = 0;
+            for (int dr = -1; dr <= 1; dr++) for (int dc = -1; dc <= 1; dc++) {
+                const int rr = (int)r + dr, cc = (int)c + dc;
+                if (rr < 0 || cc < 0 || rr >= (int)rows || cc >= (int)cols) continue;
+                int w = THP(rr, cc);
+                if (w > v || (w == v && (dr < 0 || (dr == 0 && dc < 0)))) peak = false;
+                w -= thr / 2;
+                if (w > 0) {sw += w; sr += (long)w * (2 * rr + 1); sc += (long)w * (2 * cc + 1);}
+            }
+            if (!peak || sw == 0) continue;
+            // Centre of the cell in 1/16 cell. Rows are the 28 drive lines, across the panel's short side (x, 1600 px); columns the 44
+            // samples along its long side (y, 2560 px). wuji-touch-swap=1 exchanges them, flip bit 0 mirrors x, bit 1 mirrors y.
+            long xc = sr * 8 / sw, yc = sc * 8 / sw; unsigned xn = rows, yn = cols;
+            if (gThp.swap) {const long t = xc; xc = yc; yc = t; xn = cols; yn = rows;}
+            if (gThp.flip & 1u) xc = (long)xn * 16 - xc;
+            if (gThp.flip & 2u) yc = (long)yn * 16 - yc;
+            fx[found] = (int)(xc * kXUnits / ((long)xn * 16));
+            fy[found] = (int)(yc * kYUnits / ((long)yn * 16));
+            if (gThp.logs < 40) {gThp.logs++; IOLog("wuji touch: peak cell %u,%u value %d -> %d,%d\n", r, c, v, fx[found], fy[found]);}
+            found++;
+        }
+    }
+#undef THP
+    if (found > 5) {static unsigned noisy; if (noisy++ < 10) IOLog("wuji touch: %d peaks, delta %d..%d: noise, not published\n", found, lo, hi); found = 0;}
+    // Keep ids: each previous finger takes its nearest peak (within 1500 units), then new ids for the rest (pandora).
+    uint32_t mask = 0, used = 0; int px[kMax], py[kMax];
+    for (unsigned id = 0; id < kMax; id++) {
+        if (!(gActive & (1u << id))) continue;
+        int best = -1; long bd = 1500L * 1500L;
+        for (int k = 0; k < found; k++) {
+            if (used & (1u << k)) continue;
+            const long dx = fx[k] - gPx[id], dy = fy[k] - gPy[id], dd = dx * dx + dy * dy;
+            if (dd < bd) {bd = dd; best = k;}
+        }
+        if (best >= 0) {used |= 1u << best; mask |= 1u << id; px[id] = fx[best]; py[id] = fy[best];}
+    }
+    for (int k = 0; k < found; k++) {
+        if (used & (1u << k)) continue;
+        for (unsigned id = 0; id < kMax; id++)
+            if (!(mask & (1u << id)) && !(gActive & (1u << id))) {mask |= 1u << id; px[id] = fx[k]; py[id] = fy[k]; break;}
+    }
+    if (mask == 0 && gActive == 0) return;   // nothing down before or now: no report
+    for (unsigned id = 0; id < kMax; id++) if (mask & (1u << id)) {gPx[id] = px[id]; gPy[id] = py[id];}
+    gActive = mask;
+    publish(mask, px, py);
+}
+// The running loop: a frame whenever the IRQ line is low, at most 60 a second (apfs-45 read every frame the panel made, about 120 a
+// second, each 3402 bytes with the CPU spinning on the DMA: the tablet ran hot); the grid's range every 2 s.
+void touchLoop() {
+    static uint8_t frame[kXferMax];
+    PE_parse_boot_argn("wuji-touch-thr", &gThp.thr, sizeof(gThp.thr));
+    PE_parse_boot_argn("wuji-touch-swap", &gThp.swap, sizeof(gThp.swap));
+    PE_parse_boot_argn("wuji-touch-flip", &gThp.flip, sizeof(gThp.flip));
+    PE_parse_boot_argn("wuji-touch-sign", &gThp.sign, sizeof(gThp.sign));
+    IOLog("wuji touch: running, threshold %u swap %u flip %u\n", gThp.thr, gThp.swap, gThp.flip);
+    uint64_t lastLog = mach_absolute_time(), twoSeconds; nanoseconds_to_absolutetime(2000ull * 1000 * 1000, &twoSeconds);
+    for (;;) {
+        if (!irqAsserted()) {IOSleep(4); continue;}
+        unsigned n = 0;
+        if (readFrame(frame, sizeof(frame), &n)) {wuji_touch_frames[1] = wuji_touch_frames[1] + 1; IOSleep(8); continue;}
+        wuji_touch_frames[0] = wuji_touch_frames[0] + 1;
+        for (unsigned o = 16, k = 0; o + 4 <= n && k < frame[10]; k++) {
+            const unsigned plen = frame[o] | frame[o + 1] << 8, ptype = frame[o + 2] | frame[o + 3] << 8;
+            if (plen < 4 || o + plen > n) break;
+            if (ptype == 0x0a && plen >= 12 + 2 * 28 * 44) {
+                thpFrame(frame + o + 12, 28, 44);
+                break;
+            }
+            o += plen;
+        }
+        const uint64_t now = mach_absolute_time();
+        if (now - lastLog >= twoSeconds) {
+            lastLog = now;
+            IOLog("wuji touch: %d frames, %d bad, raw %d..%d, delta %d..%d, %d contacts, %d publishes, sink %s\n", wuji_touch_frames[0],
+                  wuji_touch_frames[1], wuji_touch_frames[6], wuji_touch_frames[7], wuji_touch_frames[2], wuji_touch_frames[3],
+                  wuji_touch_frames[4], wuji_touch_frames[5], gSink ? "set" : "none");
+        }
+        IOSleep(16);
+    }
+}
+
 int step2() {
     next("GPII 1 window", kGpi);
     if (!mapWindow(gGpi, kGpi, 0x4000)) return -1;
@@ -542,6 +779,9 @@ int step2() {
     }
     static uint8_t info[256];
     if (!gdixRead(0x10070, info, sizeof(info))) hexLog("ic-info", 0x10070, info, sizeof(info));
+    const int got = frames();
+    IOLog("wuji touch: frames -> %d\n", got);
+    if (got > 0) touchLoop();
     return 0;
 }
 
@@ -574,6 +814,9 @@ void touchThread(void *, wait_result_t) {
 }
 }
 
+extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
+    gSinkContext = context; __atomic_store_n(&gSink, sink, __ATOMIC_RELEASE);
+}
 extern "C" void wuji_touch_probe(void) {
     unsigned enable = 0;
     if (!PE_parse_boot_argn("wuji-touch", &enable, sizeof(enable)) || enable < 1 || enable > 2) return;
