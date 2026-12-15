@@ -381,20 +381,22 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
 extern "C" {char boot_progress_ext[8][48];}
 // No boot progress animation runs on iPadOS 27: the scanout is always free and no pulse anchors to the framebuffer.
 // wuji has no BootProgress, which on UniXNU-sheng owns the screen text and yields it here, so the kernel's -v console kept drawing
-// over the lock screen. At the first scanout the console hands the panel to the OS as NativeLegacyDisplay's handOffConsole does
-// (vc_progress_set(FALSE, 0), then PE_initialize_console(kPEDisableScreen)); the text stays on serial and in the logs.
-// wuji-console-over-ui=1 keeps the old behaviour.
+// over the lock screen. At the first scanout the video console stops drawing text (wuji_console_video_off, patch 0054); console
+// output, the log ring and the console mirror go on. Not NativeLegacyDisplay's macOS handOffConsole (vc_progress_set(FALSE, 0),
+// PE_initialize_console(kPEDisableScreen)): PE_initialize_console switches to the serial console, which wuji lacks, and the
+// kPEDisableScreen pause (gc_pause) sets disableConsoleOutput, which returns from console_write before the mirror: apfs-22..30
+// lost every log line from the first scanout on, and the boots that took it reset there. Setting the flag takes no lock, so the
+// scanout path may do it directly. wuji-console-over-ui=1 keeps the old behaviour.
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
-extern "C" void vc_progress_set(boolean_t enable,uint32_t vc_delay);   // osfmk/console/video_console.h
+extern "C" volatile uint32_t wuji_console_video_off;   // osfmk/console/video_console.c (patch 0054)
 volatile uint32_t wuji_console_handed_off;
 extern "C" int boot_progress_prepare_scanout(void) {
     if(!__atomic_exchange_n(&wuji_console_handed_off,1U,__ATOMIC_ACQ_REL)) {
         unsigned keep=0;PE_parse_boot_argn("wuji-console-over-ui",&keep,sizeof(keep));
         if(keep==1) {wuji_console_handed_off=2;return 1;}
-        IOLog("wuji: first scanout; kernel console leaves the screen\\n");
-        vc_progress_set(FALSE,0);
-        initialize_screen(nullptr,kPEDisableScreen); /* not PE_initialize_console: that also switch_to_serial_console()s, and wuji has no serial port (apfs-22/23 died at the first scanout) */
+        IOLog("wuji: first scanout; kernel console text leaves the screen (logs continue)\\n");
+        __atomic_store_n(&wuji_console_video_off,1U,__ATOMIC_RELEASE);
     }
     return 1;
 }
@@ -519,11 +521,74 @@ compile_cpp(aes_probe, AES_OUT / 'SoftwareAesProbe.o')
 aes_objects = [aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o']
 print(f'AES: {len(aes_used)} original bindings, {aes_vt} matches the original {len(aes_slots)} diversities')
 
+# Buttons and their HID device, as UniXNU-sheng's build-gop-legacy-display-27.py links them: NativeHidInput (ShengHidInput)
+# compiled against the public IOHIDFamily headers, so every IOHIDDevice virtual keeps its real name and pointer-authentication
+# discriminator, then bound to the original IOHIDDevice of this fileset (hid-device-24A446.json, UniXNU-sheng's, for the same
+# kernelcache as legacy-display-24A446.json). build-wuji-hid-input.py compiles it and wuji's ButtonProbe.cpp; sheng's keyboard
+# cover and touch are left out (wuji has neither).
+print(run(['python3', ROOT / 'scripts/build-wuji-hid-input.py'], text=True), end='')
+SRC = ROOT / 'build/wuji-hid-input'
+hid_abi = json.loads(Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json').read_text())
+require(hid_abi['collection_slide'] == abi['collection_slide'], 'HID ABI of the same fileset as the legacy display ABI')
+hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid_abi['slots']]
+hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == PURE_TARGET}
+hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
+by_diversity = {}
+for i, (_, d) in enumerate(hid_slots):
+    by_diversity.setdefault(d, []).append(i)
+hid_raw = (SRC / 'NativeHidInput.o').read_bytes()
+hid_found = object_symbols(hid_raw)
+hid_vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+# An original method in an owned vtable is bound to the original entry of that slot (a base-class override signs with the
+# discriminator of the introducing IOService declaration, so its own name does not identify the slot); any other import by
+# the slot whose discriminator its name has.
+slot_of = {}
+for vt_name in hid_vtables:
+    for i, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
+        if entry and '11IOHIDDevice' in entry[0]:
+            require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: one slot in every owned vtable')
+for name in sorted({n for n, _, k in hid_found if k == 1 and ('11IOHIDDevice' in n)} - set(hid_bindings)):
+    if name in slot_of:
+        slot = slot_of[name]
+    else:
+        matches = by_diversity.get(discriminator(name[1:]), [])
+        require(len(matches) == 1, f'{name}: one original IOHIDDevice slot with its discriminator')
+        slot = matches[0]
+    require(slot not in hid_pure, f'{name}: not an abstract original slot')
+    hid_bindings[name] = hid_slots[slot][0] + slide
+for vt_name in hid_vtables:
+    entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
+    require(all(entries), f'{vt_name}: at least the {len(hid_slots)} IOHIDDevice entries')
+    for i, (name, word) in enumerate(entries):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[i][1],
+                f'{vt_name} slot {i} ({name}) signed with the original diversity {hid_slots[i][1]:#x}')
+        if '11IOHIDDevice' in name:
+            require(hid_bindings.get(name) == hid_slots[i][0] + slide, f'{vt_name} slot {i} ({name}) is the original entry')
+HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
+hid_text, hid_addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(hid_bindings.items()):
+    if name in HID_DATA:
+        hid_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        hid_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        hid_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(OUT / 'hid-bindings.S').write_text(hid_text)
+(OUT / 'hid-addresses.S').write_text(hid_addresses)
+for stem in ('hid-bindings', 'hid-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / (stem + '.S'), '-o', OUT / (stem + '.o')])
+hid_late = OUT / 'NativeHidInput.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
+     SRC / 'NativeHidInput.o', hid_late])
+hid_probe = ROOT / 'kits/wuji/HidInputProbe.cpp'
+compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
+input_objects = [hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o', SRC / 'ButtonProbe.o']
+print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
-     OUT / 'KeyStoreProbe.o', keyevents_late, *aes_objects])
+     OUT / 'KeyStoreProbe.o', keyevents_late, *aes_objects, *input_objects])
 
 def source_name(p):
     p = Path(p)
@@ -541,6 +606,7 @@ sources = [
     keystore_source,
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
     aes_source, ROOT / 'drivers/SoftwareAES/OriginalAESABI.h', aes_probe, aes_fixture,
+    hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
 ]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={source_name(p): sha(p) for p in sources},

@@ -847,11 +847,11 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       at = put(out, at, cap, row, sizeof row);
     }
   }
-  // Power and volume buttons (ButtonProbe.cpp): stage (3 armed, negative the failed step), interrupts, reports, pressed mask, the power and
-  // GPIO APIDs, interrupts of other APIDs cleared, PDC version, last error, spurious interrupts.
+  // Power and volume buttons (wuji's ButtonProbe.cpp, polled): stage (3 polling, negative the failed step), polls, reports, pressed mask,
+  // the power APID, the GPIO 101 control word, arbiter version, bus 0 APIDs, last error, failed PON reads.
   if (&native_buttons_stats) {
     char row[120];
-    snprintf(row, sizeof row, "B st=%d irq=%d rep=%d mask=%x apid=%d/%d off=%d pdc=%x err=%d spur=%d", native_buttons_stats[0], native_buttons_stats[1],
+    snprintf(row, sizeof row, "B st=%d poll=%d rep=%d mask=%x apid=%d gpio101=%x arb=%x apids=%d err=%d rdfail=%d", native_buttons_stats[0], native_buttons_stats[1],
              native_buttons_stats[2], native_buttons_stats[3], native_buttons_stats[4], native_buttons_stats[5], native_buttons_stats[6],
              native_buttons_stats[7], native_buttons_stats[8], native_buttons_stats[9]);
     at = put(out, at, cap, row, sizeof row);

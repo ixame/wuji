@@ -49,3 +49,4 @@ arm64-sleep-hook.patch
 0051-wuji-snapshot-retakes-screen.patch
 0052-sheng-ls-store-drop.patch
 0053-wuji-ufs-slot-wait.patch
+0054-wuji-console-video-off.patch

@@ -65,6 +65,9 @@ for _ in $(seq 1 120); do
 done
 adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawread /data/unixnu/wuji-log.img /dev/block/by-name/userdata 2>/dev/null'" > "$OUT/log.bin" 2>/dev/null
 adb -s "$serial" shell 'getprop ro.boot.bootreason; getprop sys.boot.reason' > "$OUT/bootreason.txt" 2>&1
+# Android's own early logs (the touch HAL prints its setup once, right after boot; logcat rotates within minutes).
+adb -s "$serial" shell 'logcat -d -b all' > "$OUT/android-logcat.txt" 2>/dev/null
+adb -s "$serial" shell 'dmesg' > "$OUT/android-dmesg.txt" 2>/dev/null
 # The kernel's own console mirror (patch 0037), written directly through the UFS transport: present even when BootLog stalls.
 adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawread /data/unixnu/wuji-con.img /dev/block/by-name/userdata 2>/dev/null'" > "$OUT/con.bin" 2>/dev/null
 python3 "$HERE/wuji-log-read.py" "$OUT/con.bin" "$OUT/console-wuji.txt" > "$OUT/con-header.json" 2>/dev/null

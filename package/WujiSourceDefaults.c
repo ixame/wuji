@@ -18,6 +18,18 @@ WEAK volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, 
     vt_host_error_stage;
 WEAK volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_refused;
 
+// NativeHidInput.cpp (ShengHidInput, linked by build-wuji-legacy-display-27.py for the buttons): the touch contacts
+// UniXNU-sheng's TouchProbe.cpp publishes. wuji has no touch driver yet, so no contact is ever reported.
+WEAK volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
+WEAK volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
+// Its weak import of the touch sink: arm64e ld64 needs a concrete target for the signed pointer, and with no touch
+// driver the sink is never called.
+WEAK void
+native_touch_set_sink(void (*sink)(void *), void *context)
+{
+	(void)sink; (void)context;
+}
+
 // BootDiagExport.c
 struct bo_trace;
 struct cpufreq_rec;

@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Power and volume buttons of wuji (boot argument buttons=1), sent as the Consumer Power, Volume Increment and Volume Decrement bits
+// of the HID input device's report 2 (drivers/ShengHidInput), as UniXNU-sheng's package/ButtonProbe.cpp sends them: its sink,
+// statistics word layout, synthetic press and boot argument are kept. Only the hardware side differs, because the SM8850 is not
+// the SM8550:
+// - The SPMI arbiter is version 8 ("qcom,canoe-spmi-pmic-arb", Linux drivers/spmi/spmi-pmic-arb.c v8), as wuji's live devicetree
+//   (Android: arbiter@c400000 reg core/chnls/obsrvr/chnl_map) and data-a-live's pandora keys driver for the same SoC
+//   (xnu/patches/0128-pandora-keys-spmi-v8-tlmm.patch, 0130) give it: core 0x0c400000 (FEATURES +4: bus 0 APID count, 13 bits),
+//   APID to PPID map "chnl_map" 0x0c403000 + 4n (PPID bits 12:0), bus 0 owner table "chnl_owner" 0x0c42a000 + 4n (bits 2:0),
+//   observer channels 0x0c4c0000 + 0x20 * APID for EE 0, with the CMD/STATUS/RDATA0 layout of version 7 (BootResetCore.h).
+// - Power and volume down are the PMK8850 (SID 0) pon_hlos@1300: RT_STS 0x10, bit 7 power, bit 6 resin (Android: pmic_pwrkey,
+//   pmic_resin under c426000.spmi:pmk8850@0:pon_hlos@1300).
+// - Volume up is gpio-keys on TLMM GPIO 101, active low (Android: soc/gpio_keys/vol_up, linux,code 115, gpios <tlmm 101 1>). The
+//   pins sit 0x1000 apart from 0x0f100000: the downstream pinctrl adds 0x100000 to the devicetree base, and a read at 0x0f0xxxxx
+//   hangs the bus (pandora 0130). GPIO_IN_OUT at +4 bit 0.
+// Read only, polled every 20 ms as pandora does: sheng's interrupt path (PDC pin 1 to the GIC through armcpu_spi_attach) is not
+// mapped on wuji yet. The only stores are observer EXT_READL commands.
+// [0] stage (1 mapped, 2 found, 3 polling; negatives: the step that failed), [1] polls, [2] reports, [3] pressed mask,
+// [4] power APID, [5] GPIO 101 control word, [6] arbiter version, [7] bus 0 APIDs, [8] last error, [9] failed reads
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <kern/thread.h>
+#include <pexpert/pexpert.h>
+extern "C" {
+#include "BootResetCore.h"
+}
+
+extern "C" {volatile int32_t native_buttons_stats[10];}
+
+namespace {
+constexpr uint64_t kCore = 0x0c400000, kChnlMap = 0x0c403000, kChnlOwner = 0x0c42a000, kObsrvr = 0x0c4c0000;
+constexpr uint64_t kTlmmGpio101 = 0x0f100000 + 0x1000 * 101;
+constexpr uint32_t kV8Min = 0x80000000u, kMaxApids = 8192, kPonPpid = 0x013;
+constexpr uint8_t kRtSts = 0x10, kPowerBit = 1u << 7, kResinBit = 1u << 6;
+constexpr unsigned kPollMs = 20;
+// Report 2 bits (NativeHidInput): 1 Power, 2 Volume Increment, 3 Volume Decrement.
+constexpr uint32_t kReportPower = 1u << 1, kReportVolumeUp = 1u << 2, kReportVolumeDown = 1u << 3;
+
+struct Window {IOMemoryMap *map; volatile uint32_t *va;};
+Window gCore, gMap, gOwner, gObs, gTlmm;
+br_arbiter gArb;
+int gPon = -1;
+bool gVolumeUp;
+void (*volatile gSink)(void *, uint32_t);
+void *volatile gSinkContext;
+
+bool mapWindow(Window &w, uint64_t base, uint64_t size) {
+    IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
+    w.map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (memory) memory->release();
+    w.va = w.map ? reinterpret_cast<volatile uint32_t *>(w.map->getVirtualAddress()) : nullptr;
+    return w.va != nullptr;
+}
+void fail(int step, int error) {
+    native_buttons_stats[8] = error; native_buttons_stats[0] = -step;
+    IOLog("wuji buttons: step %d failed (%d)\n", step, error);
+}
+// Before the first access to each register region, as pandora's keys driver does: name it on the console, so a bus hang leaves
+// the name as the last line.
+void next(const char *what, uint64_t pa) {IOLog("wuji buttons: next: first read of %s at %#llx\n", what, pa); IOSleep(50);}
+
+// The APID that serves ppid, as pandora picks it: the first mapping, replaced by one EE 0 owns. -1 when there is none.
+int findApid(uint32_t ppid, uint32_t count) {
+    int found = -1;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t map = gMap.va[i];
+        if (!map || (map & 0x1fffu) != ppid) continue;
+        if (found < 0 || (gOwner.va[i] & 7u) == gArb.ee) found = (int)i;
+    }
+    return found;
+}
+
+uint32_t pressed() {
+    uint32_t mask = 0;
+    uint8_t pon = 0;
+    if (!br_read8(gObs.va, &gArb, gPon, kRtSts, &pon)) {
+        if (pon & kPowerBit) mask |= kReportPower;
+        if (pon & kResinBit) mask |= kReportVolumeDown;
+    } else {
+        native_buttons_stats[9] = native_buttons_stats[9] + 1;
+    }
+    if (gVolumeUp && !(gTlmm.va[1] & 1u)) mask |= kReportVolumeUp;
+    return mask;
+}
+
+bool setup() {
+    gArb.ee = 0;
+    if (!mapWindow(gCore, kCore, 0x1000) || !mapWindow(gMap, kChnlMap, 4 * kMaxApids) || !mapWindow(gOwner, kChnlOwner, 4 * kMaxApids) ||
+        !mapWindow(gTlmm, kTlmmGpio101, 0x1000)) {
+        fail(1, -12); return false;
+    }
+    gArb.core = gCore.va;
+    next("arbiter core", kCore);
+    const uint32_t version = gCore.va[0], count = gCore.va[1] & 0x1fffu;
+    native_buttons_stats[6] = (int32_t)version; native_buttons_stats[7] = (int32_t)count;
+    if (version < kV8Min || !count || count > kMaxApids) {fail(2, (int)version); return false;}
+    if (!mapWindow(gObs, kObsrvr, ((uint64_t)BR_OBS_APID_STRIDE * count + 0xfff) & ~0xfffull)) {fail(3, -12); return false;}
+    next("APID map and bus 0 owner table", kChnlMap);
+    gPon = findApid(kPonPpid, count);
+    native_buttons_stats[4] = gPon;
+    if (gPon < 0) {fail(4, -2); return false;}
+    uint8_t probe = 0;
+    next("PON observer channel", kObsrvr + BR_OBS_APID_STRIDE * (uint64_t)gPon);
+    if (const int rc = br_read8(gObs.va, &gArb, gPon, kRtSts, &probe)) {fail(5, rc); return false;}
+    // GPIO 101 must be a GPIO input: FUNC (bits 5:2) 0, OE (bit 9) off. Otherwise volume up is withheld; the PMIC keys still work.
+    next("TLMM GPIO 101", kTlmmGpio101);
+    const uint32_t ctl = gTlmm.va[0];
+    native_buttons_stats[5] = (int32_t)ctl;
+    gVolumeUp = !(ctl & 0x3cu) && !(ctl & 0x200u);
+    native_buttons_stats[0] = 2;
+    IOLog("wuji buttons: arbiter %#x, %u APIDs, PON APID %d rt %#x, gpio101 ctl %#x (volume up %s); polling every %u ms\n",
+          version, count, gPon, probe, ctl, gVolumeUp ? "on" : "withheld", kPollMs);
+    return true;
+}
+
+void buttonsThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "buttons");
+    if (!setup()) return;
+    native_buttons_stats[0] = 3;
+    uint32_t last = 0;
+    for (;;) {
+        const uint32_t mask = pressed();
+        native_buttons_stats[1] = native_buttons_stats[1] + 1;
+        if (mask != last) {
+            last = mask;
+            native_buttons_stats[3] = (int32_t)mask;
+            void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
+            if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
+            IOLog("wuji buttons: pressed %#x (sink %s)\n", mask, sink ? "yes" : "none");
+        }
+        if (native_buttons_stats[1] % 1500 == 0)   // every 30 s: still polling
+            IOLog("wuji buttons: %d polls, %d reports, %d failed reads\n", native_buttons_stats[1], native_buttons_stats[2], native_buttons_stats[9]);
+        IOSleep(kPollMs);
+    }
+}
+}  // namespace
+
+extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
+    gSinkContext = context;
+    __atomic_store_n(&gSink, sink, __ATOMIC_RELEASE);
+}
+
+// A synthetic press for unattended tests: the mask (report 2 bits) is held for `ms` milliseconds, then released. Returns false without a sink.
+extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms) {
+    void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
+    if (!sink) return false;
+    sink(gSinkContext, mask);
+    IOSleep(ms);
+    sink(gSinkContext, 0);
+    native_buttons_stats[2] = native_buttons_stats[2] + 2;
+    return true;
+}
+
+extern "C" void sheng_buttons_probe(void) {
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("buttons", &enabled, sizeof enabled) || enabled != 1 || native_buttons_stats[0]) return;
+    native_buttons_stats[0] = 1;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(buttonsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    else fail(7, -12);
+}
