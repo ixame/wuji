@@ -55,3 +55,4 @@ arm64-sleep-hook.patch
 0057-wuji-console-logo.patch
 0058-wuji-mgcache-reset.patch
 0059-wuji-backboardd-physical-backlight.patch
+0060-wuji-exit-fault-info.patch
