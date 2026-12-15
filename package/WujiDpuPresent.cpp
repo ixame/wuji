@@ -39,6 +39,7 @@ constexpr unsigned kMaxPages = 8192;         // one 32 MiB slot of 4 KiB pages
 constexpr uint64_t kFenceNs = 50000000ull;   // pudding: pandora_gpu_wait(issued, 50 ms)
 constexpr uint32_t kLatchMs = 50;
 constexpr uint64_t kPrepareNs = 4000000ull;  // prepare is only on the CPU paths (NativeLegacyDisplay.cpp:1562/1597/1682/1701), never before an offer
+constexpr unsigned kSurveyDelayMs = 4000;    // startThread: the survey after the late probe's other starts
 
 struct Frame {
     void *display;
@@ -213,6 +214,11 @@ void worker(void *, wait_result_t) {
 }
 
 void startThread(void *, wait_result_t) {
+    // The late probe starts this thread right before pudding_gpu_init, after the USB, backlight and touch starts (LegacyDisplayProbe.cpp):
+    // the survey waits until those are done (the GPU's in about 0.4 s, apfs-101), so its reads never interleave with their bring-up
+    // and a hang in it is told apart from theirs in the log (apfs-103 hung there with no line from any of them).
+    WUJI_LOG("wuji dpu: survey in %u ms\n", kSurveyDelayMs);
+    IOSleep(kSurveyDelayMs);
     PE_Video video = {};
     const uint32_t flags = wuji_dpu_flags();
     if (!PE_current_console(&video) && video.v_baseAddr && video.v_depth == 32) {

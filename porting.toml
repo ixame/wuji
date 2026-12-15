@@ -392,7 +392,7 @@ components = ["XnuPrelink", "SoftwareAES"]
 paths = ["scripts/package.sh", "scripts/gen-software-aes-24A446.py", "scripts/software-aes-24A446.json", "package/SoftwareAesProbe.cpp", "scripts/fix-wuji-prelink.py", "scripts/build-wuji-fileset-ref.py", "scripts/policies/**", "patches/xnu/series", "patches/xnu-12377/series", "patches/xnu-12377/pre-os-series", "patches/xnu-12377/0004-*", "patches/xnu-12377/0010-*", "package/.gitkeep"]
 inputs = [
   "iPadOS 27.0.1 24A446 IPSW; the trust cache bundle holds StaticTrustCache (3547 entries) and Cryptex1,SystemTrustCache (130 entries).",
-  "ADT identity iPad17,3 (J820AP), chip_id 33090; platform seed from UNIXNU_UNIQUE_CHIP_ID.",
+  "ADT identity iPad17,3 (J820AP), chip_id 0x8142; platform seed from UNIXNU_UNIQUE_CHIP_ID.",
 ]
 configuration = [
   "CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y; CONFIG_XNU_CRYPTO_BOOTSTRAP = source.",

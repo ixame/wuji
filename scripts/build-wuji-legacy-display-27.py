@@ -650,9 +650,40 @@ for stem in ('WujiSoccp', 'WujiBattery'):
 # Loading and starting the SOCCP (wuji-battery=3), with the bsd recipe for its firmware file reads.
 compile_c(ROOT / 'kits/wuji/WujiSoccpStart.c', OUT / 'WujiSoccpStart.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
 input_objects.append(OUT / 'WujiSoccpStart.o')
+# wuji audio (kits/wuji/WujiAudio*.{c,cpp}, wuji-f bit 0x4): ADSP PAS start + GLINK/GPR (QcomSmem/QcomSmp2p/QcomGlink/QcomQmp objects
+# already linked above), AW882xx amps over GPI I2C.
+for stem in ('WujiAudioPas', 'WujiAudioI2c', 'WujiAudioAmp'):
+    compile_c(ROOT / f'kits/wuji/{stem}.c', OUT / f'{stem}.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
+    input_objects.append(OUT / f'{stem}.o')
+compile_c(ROOT / 'kits/wuji/WujiAudioReach.c', OUT / 'WujiAudioReach.o')
+input_objects.append(OUT / 'WujiAudioReach.o')
+compile_cpp(ROOT / 'kits/wuji/WujiAudio.cpp', OUT / 'WujiAudio.o')
+input_objects.append(OUT / 'WujiAudio.o')
+# wuji sensors (kits/wuji/WujiSensors*.c, wuji-f 0x40): SEE client over the ADSP IPC router (needs the ADSP; a status line until then).
+compile_c(ROOT / 'kits/wuji/WujiSensorsCore.c', OUT / 'WujiSensorsCore.o')
+compile_c(ROOT / 'kits/wuji/WujiSensors.c', OUT / 'WujiSensors.o')
+input_objects += [OUT / 'WujiSensorsCore.o', OUT / 'WujiSensors.o']
+# Read-only census for the home indicator / Dock folder crash (kits/wuji/WujiUiProbe.c, wuji-f 0x8000).
+compile_c(ROOT / 'kits/wuji/WujiUiProbe.c', OUT / 'WujiUiProbe.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
+input_objects.append(OUT / 'WujiUiProbe.o')
+# Bluetooth milestone 1 (kits/wuji/WujiBt.cpp + WujiBtCore.c, wuji-f 0x80): WCN7860 BT over QUP wrapper 3 SE5 HS-UART.
+compile_c(ROOT / 'kits/wuji/WujiBtCore.c', OUT / 'WujiBtCore.o')
+input_objects.append(OUT / 'WujiBtCore.o')
+compile_cpp(ROOT / 'kits/wuji/WujiBt.cpp', OUT / 'WujiBt.o')
+input_objects.append(OUT / 'WujiBt.o')
 # UniXNU-sheng's touch core (NvtTouchCore.c) on the GT9976N grid: TouchProbe.cpp's fingers.
 compile_c(ROOT / 'kits/wuji/WujiTouchCore.c', OUT / 'WujiTouchCore.o')
 input_objects.append(OUT / 'WujiTouchCore.o')
+# Wi-Fi (kits/wuji/WujiWifi.c, wuji-f 0x2): UniXNU-pudding pudding_wifi.c's PCIe0 + WCN7860 bring-up; WujiWifiMhiFirmware.c is its
+# PeachMhiFirmware.c. bsd recipe for the firmware file reads. ArmSmmu4K comes with the GPU objects, else it is built here.
+compile_c(ROOT / 'kits/wuji/WujiWifi.c', OUT / 'WujiWifi.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
+compile_c(ROOT / 'kits/wuji/WujiWifiMhiFirmware.c', OUT / 'WujiWifiMhiFirmware.o')
+input_objects += [OUT / 'WujiWifi.o', OUT / 'WujiWifiMhiFirmware.o']
+if not gpu_objects:
+    for p in sorted((ROOT / 'kits/wuji/adreno').glob('ArmSmmu4K*.c')):
+        compile_c(p, OUT / (p.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json',
+                  ('-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-missing-field-initializers'))
+        input_objects.append(OUT / (p.stem + '.o'))
 
 # The boot logo (kits/wuji/WujiBootLogo.c, drawn by patch 0057 with wuji-console-text=0): the IPSW's applelogo as UniXNU-data-a-live's
 # tools/bootlogo.py writes it (PLOGO: width, height, ARGB over black), kept as one grey byte a pixel in a header in the build

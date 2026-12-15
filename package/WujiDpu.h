@@ -5,7 +5,7 @@
 // Gate: boot-arg wuji-f (shared uint32 bitmask), bit WUJI_F_DISPLAY120. Clear: nothing here runs, nothing is mapped, every entry returns
 // "not taken". Sub-options (only with WUJI_F_DISPLAY120 set):
 //   WUJI_F_DISPLAY120             0x00000008  read-only survey: CTL / SSPP (REC0+REC1) / LM / INTF1 tear check + autorefresh / DSC /
-//                                             apps SMMU route of SID 0x800, and the panel's tear-effect rate measured over 100 ms
+//                                             apps SMMU route of SID 0x800, and the panel's tear-effect rate (<= 120 tear line reads 1 ms apart)
 //   WUJI_F_DPU_SCANOUT            0x00080000  zero-copy scanout: the display's own apps SMMU bank gets 4K stage-1 tables (panel memory
 //                                             one to one + 32 MiB surface slots at 0x80000000), frames are flipped on the pipes
 //   WUJI_F_DPU_NOFENCE            0x00100000  diagnostic: flip without waiting for the GPU fence (expect top-of-screen flicker, pudding m7)
@@ -50,7 +50,7 @@ uint32_t wuji_dpu_te_hz(void);
 void wuji_dpu_counts(uint64_t out[8]);
 
 // WujiDpuPresent.cpp, called from LegacyDisplayProbe.cpp (see feat-display120.md for the exact edits).
-void wuji_dpu_start(void);            // late probe, after wuji_battery_start(): survey + scanout init on a thread of its own
+void wuji_dpu_start(void);            // late probe, after wuji_battery_start(): survey (4 s later) + scanout init on a thread of its own
 void wuji_dpu_note_prepare(void);     // top of native_legacy_prepare_scanout(): a frame is about to be drawn
 #ifdef __cplusplus
 }

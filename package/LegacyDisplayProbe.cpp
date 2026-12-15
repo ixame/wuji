@@ -10,6 +10,7 @@
 #include <libkern/c++/OSData.h>
 #include <kern/task.h>
 #include <kern/thread.h>
+#include "WujiLog.h"
 #include <sys/proc.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
@@ -534,6 +535,38 @@ extern "C" void wuji_battery_start(void);         // WujiBattery.cpp
 extern "C" void wuji_usb_start(void);             // WujiUsb.cpp (wuji-f bit 0x1)
 extern "C" void wuji_usb_xdci_start(void);        // WujiUsbXdci.cpp (wuji-f bit 0x100)
 extern "C" void wuji_power_start(void);           // WujiPower.cpp (wuji-f bit 0x20)
+extern "C" void wuji_wifi_start(void);            // WujiWifi.c (wuji-f 0x2)
+extern "C" void wuji_audio_start(void);           // WujiAudio.cpp (wuji-f 0x4)
+extern "C" void wuji_sensors_start(void);         // WujiSensors.c (wuji-f 0x40)
+extern "C" void wuji_bt_start(void);              // WujiBt.cpp (wuji-f 0x80)
+extern "C" void wuji_ui_probe_start(void);        // WujiUiProbe.c (wuji-f 0x8000, read-only census)
+// New features start late and one at a time, each named first (WUJI_LOG): apfs-103 and apfs-105 hung within a second of the
+// late probe, before the disk log or the USB serial console (wuji-f 0x1) could show which one. By 40 s the console is live, so the
+// last name before a hang is the culprit.
+static void wujiFeatureStep(const char *name, void (*start)(void)) {
+    WUJI_LOG("wuji-f: starting %s\n", name);
+    IOSleep(1500);   // the disk log flushes about once a second
+    start();
+    IOSleep(4000);
+}
+static void wujiFeatureThread(void *, wait_result_t) {
+    static const char kUi[] __attribute__((section("__DATA_CONST,__const"))) = "ui census";
+    static const char kSensors[] __attribute__((section("__DATA_CONST,__const"))) = "sensors";
+    static const char kPower[] __attribute__((section("__DATA_CONST,__const"))) = "panel sleep";
+    static const char kDpu[] __attribute__((section("__DATA_CONST,__const"))) = "display survey";
+    static const char kWifi[] __attribute__((section("__DATA_CONST,__const"))) = "wifi";
+    static const char kAudio[] __attribute__((section("__DATA_CONST,__const"))) = "audio";
+    static const char kBt[] __attribute__((section("__DATA_CONST,__const"))) = "bluetooth";
+    IOSleep(40000);
+    wujiFeatureStep(kUi, wuji_ui_probe_start);
+    wujiFeatureStep(kSensors, wuji_sensors_start);
+    wujiFeatureStep(kPower, wuji_power_start);
+    if (&wuji_dpu_start) wujiFeatureStep(kDpu, wuji_dpu_start);
+    wujiFeatureStep(kWifi, wuji_wifi_start);
+    wujiFeatureStep(kBt, wuji_bt_start);
+    wujiFeatureStep(kAudio, wuji_audio_start);   // last: apfs-105/106 froze in its look path
+    thread_terminate(current_thread());
+}
 extern "C" void pudding_gpu_init(void) __attribute__((weak_import));   // WujiGpu.c (boot-arg pudding_gpu=N; absent without firmware)
 extern "C" void wuji_adreno_publish(void);   // WujiAdrenoPublish.cpp (boot-arg wuji-gpu-metal=1; absent without the accelerator)
 extern "C" void native_hid_input_probe(void);     // HidInputProbe.cpp
@@ -623,8 +656,7 @@ void native_legacy_display_late_probe(void) {
     wuji_battery_start();
     wuji_usb_start();
     wuji_usb_xdci_start();
-    wuji_power_start();
-    if (&wuji_dpu_start) wuji_dpu_start();
+    {thread_t t = nullptr; if (kernel_thread_start(wujiFeatureThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);}
     if (&pudding_gpu_init) pudding_gpu_init();
     wuji_adreno_publish();
     native_hid_input_probe();

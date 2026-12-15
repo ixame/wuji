@@ -74,6 +74,7 @@ extern void IOSleep(unsigned int milliseconds);
 #define INTF_FRAME_COUNT  0x0acu
 #define INTF_LINE_COUNT   0x0b0u
 #define INTF_TEAR_CHECK   0x284u
+#define INTF_TEAR_SYNC    0x288u
 #define INTF_TEAR_LINE    0x2b0u
 #define INTF_AUTOREFRESH  0x2b4u
 #define AUTOREFRESH_EN    (1u << 31)
@@ -135,13 +136,22 @@ wuji_dpu_flags(void)
 	return v;
 }
 
-/* TouchProbe.cpp next(): a bus hang on first access leaves this as the last line. */
+/*
+ * TouchProbe.cpp next(): a bus hang on first access leaves this as the last line. The console log reaches the disk about once a
+ * second (apfs-103 hung with up to a second of lines lost, the survey's 50 ms pause among them), so the pause is longer than that.
+ */
+#define DPU_NEXT_MS 1200u
 static void
 dpu_next(const char *what, uint64_t pa)
 {
 	WUJI_LOG("wuji dpu: next: first access to %s at %#llx\n", what, (unsigned long long)pa);
-	IOSleep(50);
+	IOSleep(DPU_NEXT_MS);
 }
+/* A checkpoint whose name stays out of the native __TEXT (WujiLog.h). */
+#define DPU_NEXT(literal, pa) do { \
+	static const char dpu_next_what[] __attribute__((section("__DATA_CONST,__const"))) = literal; \
+	dpu_next(dpu_next_what, (pa)); \
+} while (0)
 
 static inline uint32_t
 dpu_rd(uint32_t off)
@@ -172,7 +182,12 @@ dpu_mapped(void)
 	return dpu_va != 0;
 }
 
-/* pudding_dpu.c:128-136, the page unmapped again (WujiGpu.c:131: ml_io_map_unmappable windows can be taken back). */
+/*
+ * pudding_dpu.c:128-136, the page unmapped again (WujiGpu.c:131: ml_io_map_unmappable windows can be taken back). io_map maps whole
+ * 16 KiB kernel pages and returns the 4 KiB page's offset inside it: the unmap takes the 16 KiB page from its start, as
+ * vm_map_delete panics on a start that is not page aligned (vm_map.c __vm_map_delete_misaligned_panic) - which three tables in
+ * four would have hit.
+ */
 static uint64_t
 phys_rd64(uint64_t pa)
 {
@@ -181,7 +196,7 @@ phys_rd64(uint64_t pa)
 		return 0;
 	}
 	const uint64_t v = *(volatile uint64_t *)(va + (pa & 0xff8u));
-	ml_io_unmap(va, 0x1000u);
+	ml_io_unmap(va & ~(vm_offset_t)PAGE_MASK, PAGE_SIZE);
 	return v;
 }
 
@@ -248,6 +263,8 @@ dpu_smmu_dump(uint64_t fetch, uint64_t fb)
 		    cb, cbar, cba2r, sctlr, io_rd(smmu, (uint32_t)cb_off + 4u), tcr, (unsigned long long)ttbr0,
 		    io_rd(smmu, (uint32_t)cb_off + 0x58u));
 		if ((sctlr & 1u) && fetch) {
+			/* Memory the boot loader's tables sit in, read through a fresh device mapping: an address outside the VM stops here. */
+			DPU_NEXT("SMMU page tables (walk)", ttbr0 & 0x0000fffffffff000ull);
 			const uint64_t pa = dpu_walk(ttbr0, tcr, fetch);
 			WUJI_LOG("wuji dpu: SMMU walk %#llx -> %#llx (fb %#llx)\n", (unsigned long long)fetch, (unsigned long long)pa,
 			    (unsigned long long)fb);
@@ -279,33 +296,59 @@ dpu_sample(uint32_t when, uint32_t pipes)
 }
 
 /*
- * The panel's tear-effect rate, read only: INTF1's tear line counter restarts at every TE (the tear check counts lines from the panel's
- * vsync); 100 ms of samples about every 20 us, a restart is a value well below the last one. 0 when nothing moved (no TE, tear check off).
+ * The panel's tear-effect rate, read only, from INTF1's tear line counter (INTF_TEAR_LINE_COUNT 0x2b0, dpu_hw_intf.c): it counts lines
+ * on the MDP vsync clock (19.2 MHz / vsync_count a second, vsync_count = INTF_TEAR_SYNC_CONFIG_VSYNC 0x288 bits 18:0, counter enable bit
+ * 19) and restarts, so a restart is a value well below the last one. Linux reads it as the write pointer's line count
+ * (dpu_hw_intf_get_vsync_info wr_ptr_line_count; the TE-synced read pointer is INT_COUNT_VAL, not read here), so a restart may mark
+ * each transfer - with autorefresh 2 (apfs-106: 80000002) every second TE - rather than each TE: the rate printed after the measurement
+ * comes with the autorefresh frame count to tell the two apart, and WUJI_F_DPU_PANEL120's "about 60 Hz" gate cannot. It moves in
+ * command mode; 0xac/0xb0 are the timing engine's frame and line counters, off here (apfs-106: eng 0, count-en 0xa8 0) and no longer
+ * used for the rate. 0x2b0, 0x284 and 0x288 are registers pudding_dpu.c:220 and
+ * pandora_dpu.c:178/267 read on SM8850 (pandora in command mode with autorefresh, as wuji); they sit on the MDP core and vsync clocks,
+ * not on the DSI pixel clock.
+ *
+ * Bounded by count and by time, never by the counter: at most DPU_TE_SAMPLES reads, each after IOSleep(1) (the thread blocks; no lock,
+ * interrupts on), and never past DPU_TE_MAX_NS. The old loop (100 ms of delay(20), some 5000 reads and as many 20 us timer waits) did
+ * not hang apfs-106 - its checkpoint's 1.2 s pause lasted until 105.1 s and the tablet stopped after 104.893 s, as wuji_audio_start
+ * ran - but it had no reason to read that often. Nothing is sampled when the tear check or its vsync counter is off.
+ * 0 when not measured or under two restarts. The peak line count gives a second estimate (an upper bound: the true peak is up to one
+ * sample's worth of lines higher), logged only.
  */
+#define DPU_TE_SAMPLES  120u
+#define DPU_TE_MAX_NS   200000000ull
+#define DPU_VSYNC_HZ    19200000ull
 static uint32_t
 dpu_measure_te(void)
 {
-	uint32_t last = dpu_rd(DPU_INTF(1) + INTF_TEAR_LINE), restarts = 0, moved = 0;
-	const uint32_t f0 = dpu_rd(DPU_INTF(1) + INTF_FRAME_COUNT);
+	const uint32_t check = dpu_rd(DPU_INTF(1) + INTF_TEAR_CHECK), sync = dpu_rd(DPU_INTF(1) + INTF_TEAR_SYNC);
+	const uint32_t vcount = sync & 0x7ffffu;
+	if (!(check & 1u) || !(sync & (1u << 19)) || vcount == 0u) {
+		WUJI_LOG("wuji dpu: tear effect: tear check %08x sync %08x off: not measured\n", check, sync);
+		return 0;
+	}
+	uint32_t last = dpu_rd(DPU_INTF(1) + INTF_TEAR_LINE) & 0xffffu, restarts = 0, moved = 0, peak = last, n = 0;
 	const uint64_t t0 = mach_absolute_time();
 	uint64_t ns = 0;
-	/* delay() above the spin threshold sleeps and overshoots: the rate is taken over the time that really passed. */
-	while (ns < 100000000ull) {
-		delay(20);
-		const uint32_t now = dpu_rd(DPU_INTF(1) + INTF_TEAR_LINE);
+	while (n < DPU_TE_SAMPLES && ns < DPU_TE_MAX_NS) {
+		IOSleep(1);
+		const uint32_t now = dpu_rd(DPU_INTF(1) + INTF_TEAR_LINE) & 0xffffu;
 		if (now != last) {
 			moved++;
 		}
 		if (now + 16u < last) {
 			restarts++;
 		}
+		if (now > peak) {
+			peak = now;
+		}
 		last = now;
+		n++;
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	}
-	const uint32_t f1 = dpu_rd(DPU_INTF(1) + INTF_FRAME_COUNT);
-	const uint32_t hz = (uint32_t)(((uint64_t)restarts * 1000000000ull + ns / 2u) / ns);
-	WUJI_LOG("wuji dpu: tear effect: %u restarts of the tear line counter in %llu us (%u changes), intf1 frame count +%u: %u Hz\n",
-	    restarts, (unsigned long long)(ns / 1000u), moved, f1 - f0, hz);
+	const uint32_t hz = (restarts >= 2u && ns != 0u) ? (uint32_t)(((uint64_t)restarts * 1000000000ull + ns / 2u) / ns) : 0u;
+	const uint32_t peak_hz = (uint32_t)(DPU_VSYNC_HZ / ((uint64_t)vcount * ((uint64_t)peak + 1u)));
+	WUJI_LOG("wuji dpu: tear effect: %u restarts in %u samples, %llu us (%u changes): %u Hz; peak line %u, vsync count %u: at most %u Hz\n",
+	    restarts, n, (unsigned long long)(ns / 1000u), moved, hz, peak, vcount, peak_hz);
 	return hz;
 }
 
@@ -388,9 +431,13 @@ wuji_dpu_probe(uint64_t fb)
 	}
 	WUJI_LOG("wuji dpu: MDSS hw %08x DPU top %08x %08x %08x %08x\n",
 	    dpu_rd(0u), dpu_rd(DPU_MDP), dpu_rd(DPU_MDP + 4u), dpu_rd(DPU_MDP + 8u), dpu_rd(DPU_MDP + 0xcu));
+	/* Each group of blocks behind a checkpoint of its own: a hang names the group (apfs-103 left nothing). */
+	DPU_NEXT("DPU CTL 0-5", DPU_MDSS_PA + DPU_CTL(0));
+	uint32_t intf_used = 0;   /* the interfaces some CTL drives (CTL_INTF_ACTIVE bit n = INTF n, dpu_hw_ctl.c) */
 	for (unsigned n = 0; n < 6u; n++) {
 		const uint32_t c = DPU_CTL(n);
 		const uint32_t intf = dpu_rd(c + CTL_INTF_ACTIVE), fetch = dpu_rd(c + CTL_FETCH_ACTIVE), pipe = dpu_rd(c + 0x12cu);
+		intf_used |= intf;
 		if (intf == 0u && fetch == 0u && pipe == 0u) {
 			continue;
 		}
@@ -400,6 +447,7 @@ wuji_dpu_probe(uint64_t fb)
 	}
 	uint32_t pipes = 0;
 	uint64_t fetch = 0;
+	DPU_NEXT("DPU SSPP vig0-3 dma0-5", DPU_MDSS_PA + DPU_MDP + dpu_sspp[0].base);
 	for (unsigned p = 0; p < DPU_NSSPP; p++) {
 		const uint32_t b = DPU_MDP + dpu_sspp[p].base;
 		for (unsigned r = 0; r < 2u; r++) {
@@ -417,13 +465,29 @@ wuji_dpu_probe(uint64_t fb)
 			    dpu_rd(q + SC_OUT_SIZE), dpu_rd(q + SC_OUT_XY), addr, dpu_rd(q + SC_SRC1_ADDR), dpu_rd(q + SC_YSTRIDE0), cur);
 		}
 	}
+	DPU_NEXT("DPU LM 0-3", DPU_MDSS_PA + DPU_LM(0));
 	for (unsigned n = 0; n < 4u; n++) {
 		const uint32_t m = DPU_LM(n);
 		WUJI_LOG("wuji dpu: lm%u: op %08x out %08x stage0 op %08x fg %08x stage1 op %08x fg %08x\n", n, dpu_rd(m + 0x0u),
 		    dpu_rd(m + 0x4u), dpu_rd(m + 0x40u), dpu_rd(m + 0x44u), dpu_rd(m + 0x70u), dpu_rd(m + 0x74u));
 	}
+	/*
+	 * Only the interfaces a CTL drives. wuji has one panel on DSI0 (INTF1); INTF2 is DSI1's, whose byte and pixel clocks nothing
+	 * turned on, and its status, counters and tear-check read pointer (0x26c, 0xa8, 0x2a4...) run on that clock. pandora_dpu.c read
+	 * INTF2 whole on a phone whose rear screen drives it (pandora_dpu.c:286 and 494: VIG2 on CTL1); pudding_dpu.c, one panel like
+	 * wuji, read only INTF2's engine and config words. Never confirmed on wuji, and the first suspect for the apfs-103 hang.
+	 */
 	for (unsigned n = 1u; n <= 2u; n++) {
 		const uint32_t i = DPU_INTF(n);
+		if (!(intf_used & (1u << n))) {
+			WUJI_LOG("wuji dpu: intf%u: no CTL drives it (ctl intf %08x): not read\n", n, intf_used);
+			continue;
+		}
+		if (n == 1u) {
+			DPU_NEXT("DPU INTF1 (DSI0)", DPU_MDSS_PA + DPU_INTF(1));
+		} else {
+			DPU_NEXT("DPU INTF2 (DSI1)", DPU_MDSS_PA + DPU_INTF(2));
+		}
 		WUJI_LOG("wuji dpu: intf%u: eng %08x cfg %08x cfg2 %08x fmt %08x trig %08x mux %08x st %08x cnt %08x\n",
 		    n, dpu_rd(i + INTF_TIMING_EN), dpu_rd(i + 0x4u), dpu_rd(i + 0x60u), dpu_rd(i + 0x90u), dpu_rd(i + 0x84u),
 		    dpu_rd(i + 0x25cu), dpu_rd(i + 0x26cu), dpu_rd(i + 0xa8u));
@@ -431,12 +495,24 @@ wuji_dpu_probe(uint64_t fb)
 		    n, dpu_rd(i + 0x280u), dpu_rd(i + INTF_TEAR_CHECK), dpu_rd(i + 0x288u), dpu_rd(i + 0x28cu), dpu_rd(i + 0x294u),
 		    dpu_rd(i + 0x2a0u), dpu_rd(i + 0x2a4u), dpu_rd(i + INTF_AUTOREFRESH));
 	}
-	dpu_sample(0u, pipes);
-	dpu_te_hz = dpu_measure_te();
-	dpu_sample(100u, pipes);
-	WUJI_LOG("wuji dpu: tear effect about %u Hz, autorefresh %08x (every %u TE)\n", dpu_te_hz,
-	    dpu_rd(DPU_INTF(1) + INTF_AUTOREFRESH), dpu_rd(DPU_INTF(1) + INTF_AUTOREFRESH) & 0xffffu);
-	dpu_smmu_dump(fetch, fb);
+	/*
+	 * The samples and the tear-effect rate read INTF1's counters (the registers pudding_dpu.c:219-222 samples), only while a CTL drives
+	 * it; the rate is at most 120 reads of the tear line counter, 1 ms apart (dpu_measure_te).
+	 */
+	if (intf_used & (1u << 1)) {
+		DPU_NEXT("DPU INTF1 counters (tear-effect rate, 1 ms samples)", DPU_MDSS_PA + DPU_INTF(1) + INTF_TEAR_LINE);
+		dpu_sample(0u, pipes);
+		dpu_te_hz = dpu_measure_te();
+		dpu_sample(100u, pipes);
+		WUJI_LOG("wuji dpu: tear effect about %u Hz, autorefresh %08x (every %u TE)\n", dpu_te_hz,
+		    dpu_rd(DPU_INTF(1) + INTF_AUTOREFRESH), dpu_rd(DPU_INTF(1) + INTF_AUTOREFRESH) & 0xffffu);
+	}
+	/* apfs-108 froze about 1.2 s after this function's "next: first access to apps SMMU (read)" line (Wi-Fi and Bluetooth had not
+	 * touched hardware yet; Wi-Fi reads the same SMMU's global registers fine): the dump also reads the display stream's context
+	 * bank, which Gunyah may keep for itself. Only the scanout (which needs the bank) reads it now. */
+	if (wuji_dpu_flags() & WUJI_F_DPU_SCANOUT) {
+		dpu_smmu_dump(fetch, fb);
+	}
 	if ((wuji_dpu_flags() & WUJI_F_DPU_PANEL120) && dpu_te_hz >= 50u && dpu_te_hz <= 70u) {
 		dpu_panel120();
 	}
