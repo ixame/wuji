@@ -268,6 +268,11 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
 	}
 	md->retain();
 	*memory = md;
+	/* wuji: pool buffers are non-cacheable for the GPU (no hardware coherence here, WujiGpu gpu_hw_coherent), so every CPU
+	 * view is write-combined whatever the caller asked: OwnedCoherent then holds without cache maintenance. */
+	if (options != nullptr) {
+		*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+	}
 	return kIOReturnSuccess;
 }
 

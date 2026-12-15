@@ -2160,6 +2160,12 @@ static uint32_t gpu_coherent = 1;   /* boot-arg wuji-gpu-coherent=0 turns it off
  * (apfs-62: the whole composed frame black). Imports outside RAM (the display's scanout, a no-map carve-out) stay
  * non-cacheable. Boot-arg wuji-gpu-import-rw-coherent=0 turns it off. */
 static uint32_t gpu_import_rw_coherent = 1;
+/* wuji: whether the GPU tables use the coherent attributes at all (boot-arg wuji-gpu-hwcoh=1). Off: apfs-68's swaptest read
+ * zeros in every region, device and host memory alike, with every user buffer mapped write-back inner shareable; on this
+ * board (Gunyah) the GPU does not snoop the CPU's caches. OwnedCoherent is still offered (the runtime's floor); the CPU view of
+ * pool buffers is then write-combined (the user client) and imports are cleaned and invalidated at each submission
+ * (gpu_flush_all), as the official publishMapped does for non-coherent mappings. */
+static uint32_t gpu_hw_coherent = 0;
 extern boolean_t pmap_valid_address(uint64_t addr);
 /* The display's scanout (set by the user client when it hands the scanout out): never coherent, whatever the pmap says. */
 static uint64_t gpu_nc_lo, gpu_nc_hi;
@@ -3056,7 +3062,7 @@ int pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm
 static bool
 gpu_map_coherent(const struct gpu_bo *b, uint32_t perm)
 {
-	if (!gpu_coherent) {
+	if (!gpu_coherent || !gpu_hw_coherent) {
 		return false;
 	}
 	if (b->pages == NULL || !(perm & 2)) {
@@ -3245,6 +3251,10 @@ gpu_flush_all(void)
 	if (on < 0) {
 		on = 0;
 		(void)PE_parse_boot_argn("pandora_gpu_flushall", &on, sizeof(on));
+		/* wuji: on whenever OwnedCoherent is offered without hardware coherence (gpu_hw_coherent). */
+		if (gpu_coherent && !gpu_hw_coherent) {
+			on = 1;
+		}
 	}
 	return on != 0;
 }
@@ -3429,7 +3439,13 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 			struct gpu_bo *b = &gpu_bos[j];
 			if (b->used && b->client == client && b->pages && b->iova) {
 				for (uint64_t k = 0; k < b->bytes >> 12; k++) {
-					flush_dcache64((addr64_t)b->pages[k], 0x1000, TRUE);
+					/* wuji: only RAM: the display's scanout (a no-map carve-out, gpu_nc_lo..hi) has no physmap
+					 * address, and flushing it stopped the system (apfs-63). */
+					const uint64_t pa = b->pages[k];
+					if ((pa >= gpu_nc_lo && pa < gpu_nc_hi) || !pmap_valid_address(pa)) {
+						continue;
+					}
+					flush_dcache64((addr64_t)pa, 0x1000, TRUE);
 				}
 				gpu_stat_flushed += b->bytes;
 			}
@@ -4449,7 +4465,10 @@ pandora_gpu_init(void)
 	}
 	(void)PE_parse_boot_argn("wuji-gpu-coherent", &gpu_coherent, sizeof(gpu_coherent));
 	(void)PE_parse_boot_argn("wuji-gpu-import-rw-coherent", &gpu_import_rw_coherent, sizeof(gpu_import_rw_coherent));
-	printf("[PUGPU]: user buffers %s\n", gpu_coherent ? "IO coherent (write-back inner shareable)" : "non-cacheable");
+	(void)PE_parse_boot_argn("wuji-gpu-hwcoh", &gpu_hw_coherent, sizeof(gpu_hw_coherent));
+	printf("[PUGPU]: user buffers %s\n", !gpu_coherent ? "non-cacheable" : gpu_hw_coherent ?
+	    "IO coherent (write-back inner shareable)" : "OwnedCoherent by maintenance (non-cacheable for the GPU, write-combined "
+	    "CPU views, imports flushed at each submission)");
 	/* wuji: the driver's large tables, kept out of __DATA (the 24A446 fileset layout has no room for them there). */
 	const vm_size_t t_bos = sizeof(struct gpu_bo) * GPU_MAX_BOS, t_ext = sizeof(uint64_t) * GPU_POOL_EXTENTS,
 	    t_hist = sizeof(struct gpu_hist) * GPU_HIST, t_freed = sizeof(struct gpu_freed) * GPU_FREED;
