@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// wuji Bluetooth (WCN7860 "peach" BT on QUPv3 wrapper 3 SE5 HS-UART), milestone 2: the official QcaBluetooth core (qbt_create,
-// qbt_boot: Linux btqca.c version read, rampatch and NVM download, HCI_Reset, BD address) over a polled-FIFO board UART, with
-// the SE5 clock from Sm8850Platform/Sm8850GeniUart.c. Gated on wuji-f bit 0x80 (WUJI_F_BLUETOOTH); nothing runs while the bit
-// is clear, and nothing runs with Wi-Fi (wuji-f 0x2) until one WCN power owner exists. See WujiBt.cpp for the facts.
+// wuji Bluetooth (WCN7860 "peach" BT on QUPv3 wrapper 3 SE5 HS-UART), milestone 3: the official QcaBluetooth core (qbt_create,
+// qbt_boot_variant at 3.2 Mbaud, 115200 as the fallback: Linux btqca.c version read, peripheral baud switch, rampatch and NVM
+// download, HCI_Reset, BD address; then HCI Read Local Version / Read BD_ADDR through qbt's host path) over a polled-FIFO board
+// UART, with the SE5 clock from Sm8850Platform/Sm8850GeniUart.c. Gated on wuji-f bit 0x80 (WUJI_F_BLUETOOTH); nothing runs while
+// the bit is clear, and nothing runs with Wi-Fi (wuji-f 0x2) until one WCN power owner exists. See WujiBt.cpp for the facts.
 #ifndef WUJI_BT_H
 #define WUJI_BT_H
 #include <stddef.h>
@@ -13,9 +14,9 @@ extern "C" {
 
 #define WUJI_F_BLUETOOTH 0x80u
 
-// [0] step (1 started .. 10 qbt_boot done; negative: the step that failed), [1] SE5 GENI_FW_REVISION_RO, [2] UART baud,
-// [3] QUP wrapper 3 hardware version, [4] bytes received, [5] qbt_boot result (0 or a negative errno; 1 = not run yet),
-// [6] QCA SoC id, [7] QCA product id. For BootLog/diagnostic pages (weak import, as native_buttons_stats).
+// [0] step (1 started .. 10 qbt_boot done, 11 HCI reads done; negative: the step that failed), [1] SE5 GENI_FW_REVISION_RO,
+// [2] UART baud (host side), [3] QUP wrapper 3 hardware version, [4] bytes received, [5] qbt_boot result (0 or a negative errno;
+// 1 = not run yet), [6] QCA SoC id, [7] QCA product id. For BootLog/diagnostic pages (weak import, as native_buttons_stats).
 extern volatile int32_t wuji_bt_stats[8];
 
 // Started from native_legacy_display_late_probe (LegacyDisplayProbe.cpp), after wuji_battery_start(). Returns at once unless

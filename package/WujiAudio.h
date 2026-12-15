@@ -1,15 +1,16 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * wuji audio (wuji-f bit 0x4): the pieces of WujiAudio.cpp (thread, SMEM/SMP2P/GLINK link to the ADSP, GPR graph, test tone),
- * WujiAudioPas.c (ADSP firmware files, PAS start, QMP load_state, RPMh votes), WujiAudioI2c.c (QUPv3 wrapper 1 SE4 over GPI DMA,
- * TLMM pins) and WujiAudioAmp.c (the two Awinic AW882xx smart amplifiers). C linkage throughout; no C++ classes (kalloc_type
- * signatures land in the kernel's full __cstring).
+ * WujiAudioPas.c (ADSP firmware files, PAS start, QMP load_state, RPMh votes), WujiAudioI2c.c (QUPv3 wrapper 1 SE4 in FIFO mode
+ * through UniXNU-sheng's GeniI2c.c, TLMM pins) and WujiAudioAmp.c (the two Awinic AW882xx smart amplifiers). C linkage throughout;
+ * no C++ classes (kalloc_type signatures land in the kernel's full __cstring).
  *
  * The bitmask boot argument "wuji-f" (uint32): nothing in these files runs unless WUJI_F_AUDIO is set. Sub-options follow the
  * convention "feature bit << 8, << 16, << 24" so that features with bits below 0x100 never collide:
  *   0x00000004 WUJI_F_AUDIO        ADSP start (or attach) + GLINK + "adsp_apps" + SPF ready + amplifier ids + graphs opened (silent)
  *   0x00000400 WUJI_F_AUDIO_TONE   also: amplifiers powered from their register scripts, graphs started, 3 s 750 Hz tone at -18 dBFS
- *   0x00040000 WUJI_F_AUDIO_LOOK   survey only: SMEM/SMP2P state, amplifier ids; never starts the DSP, never writes an amplifier
+ *   0x00040000 WUJI_F_AUDIO_LOOK   survey only: SMEM/SMP2P state, amplifier ids (reset pins read, then released high; no rail vote,
+ *                                  no reset pulse); never starts the DSP, never writes an amplifier register
  *   0x04000000 WUJI_F_AUDIO_32     32-bit I2S slots (3.072 MHz bit clock) instead of 16-bit (1.536 MHz), for amplifiers set up so
  */
 #ifndef WUJI_AUDIO_H
@@ -49,16 +50,17 @@ int wuji_audio_vrm_on(const char *res, uint32_t mv);
 /* TLMM pin n (0x0f100000 + n * 0x1000): function, pull (0 none, 1 down, 3 up), drive mA, out (-1 input / function drives, 0, 1). */
 void wuji_audio_gpio(unsigned n, unsigned func, unsigned pull, unsigned ma, int out);
 uint32_t wuji_audio_gpio_read(unsigned n, uint32_t *io);
-/* The amplifiers' I2C (QUPv3 wrapper 1 SE4, 0xa90000) through gpi-dma@a00000: clocks voted, pins, SE in GSI mode, a free GPII.
- * 0 or an errno; the engine stays open until wuji_audio_i2c_close. */
+/* The amplifiers' I2C (QUPv3 wrapper 1 SE4, 0xa90000) in FIFO mode (GeniI2c.c): pins, clocks voted, SE clock and SCL timing,
+ * geni_i2c_prepare. 0 or an errno; the engine stays open until wuji_audio_i2c_close. */
 int wuji_audio_i2c_open(void);
-/* Write nw bytes, then (repeated start) read nr bytes, at 7-bit addr. 0 or an errno. */
+/* Write nw (1..8) bytes; or write nw (1..4) bytes, then (repeated start) read nr (1..4) bytes, at 7-bit addr. 0 or an errno. */
 int wuji_audio_i2c(uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r, unsigned nr);
 void wuji_audio_i2c_close(void);
 
 /* ---- WujiAudioAmp.c ---- */
 #define WUJI_AUDIO_AMPS 2u
-/* Releases both amplifiers from reset and reads their id register (0x00). Bit per amplifier that answered. */
+/* Reads both reset pins, releases them (look: driven high unless already; full: rails voted and a reset pulse) and reads each
+ * amplifier's id register (0x00; Android: 0x2418) and SYSST. Bit per amplifier that answered. */
 unsigned wuji_audio_amp_probe(void);
 /* Loads each amplifier's register scripts (firmware/audio/aw882xx-<addr>.txt: Android's sysfs "reg" dump while playing, optional
  * "[idle]" section) once. Bit per amplifier with a script. */

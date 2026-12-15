@@ -21,7 +21,8 @@
  *     command-mode panel), so the pipes re-read that memory at every tear effect - while the GPU writes it (tearing).
  *
  * Register safety: before the first access to a region its name and address are logged (TouchProbe.cpp next()), reads come before
- * writes, and the only writes outside the scanout path are none (the survey is read only).
+ * writes, and the survey is read only. Outside the scanout path the one write is WUJI_F_DPU_PANEL120's INTF1 autorefresh frame count
+ * (dpu_autorefresh_120: TE gated, measured before and after, put back without a gain).
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -61,7 +62,6 @@ extern void IOSleep(unsigned int milliseconds);
 #define DPU_REC1          0x3000u
 #define DPU_SMMU_PA       0x15000000u
 #define DPU_SID           0x800u
-#define DPU_DSI0_PA       0x09ac0000u    /* WujiBacklight.cpp kDsi0 */
 
 /* CTL (dpu_hw_ctl.c) */
 #define CTL_FLUSH         0x18u
@@ -301,7 +301,7 @@ dpu_sample(uint32_t when, uint32_t pipes)
  * 19) and restarts, so a restart is a value well below the last one. Linux reads it as the write pointer's line count
  * (dpu_hw_intf_get_vsync_info wr_ptr_line_count; the TE-synced read pointer is INT_COUNT_VAL, not read here), so a restart may mark
  * each transfer - with autorefresh 2 (apfs-106: 80000002) every second TE - rather than each TE: the rate printed after the measurement
- * comes with the autorefresh frame count to tell the two apart, and WUJI_F_DPU_PANEL120's "about 60 Hz" gate cannot. It moves in
+ * comes with the autorefresh frame count to tell the two apart (dpu_autorefresh_120 counts INTF1's frame counter instead). It moves in
  * command mode; 0xac/0xb0 are the timing engine's frame and line counters, off here (apfs-106: eng 0, count-en 0xa8 0) and no longer
  * used for the rate. 0x2b0, 0x284 and 0x288 are registers pudding_dpu.c:220 and
  * pandora_dpu.c:178/267 read on SM8850 (pandora in command mode with autorefresh, as wuji); they sit on the MDP core and vsync clocks,
@@ -353,66 +353,95 @@ dpu_measure_te(void)
 }
 
 /*
- * The 120 Hz timing switch of the panel (DT timing@0 qcom,mdss-dsi-timing-switch-command: FE 00, 38, FE 00, 2F 07), each a DCS long
- * write through DSI0's command DMA, the register sequence of WujiBacklight.cpp sendLevel (pudding_power_services.cpp:274-300) with a word
- * count of 2 (or 1). Only with WUJI_F_DPU_PANEL120 and a measured rate of about 60 Hz; the DSI controller must be in command mode.
+ * WUJI_F_DPU_PANEL120: one transfer per tear effect (INTF1 autorefresh frame count 1) instead of the boot loader's one per two.
+ *
+ * Why not the panel's DCS timing switch (FE 00, 38, FE 00, 2F 07, which this bit sent before): the panel already runs its 120 Hz timing
+ * (DT timing@0, framerate 0x78, the first and default one). apfs-108..111: INTF1's frame counter (0xac, one count per transfer) went
+ * 6121 -> 6129 in 136 ms, about 59 transfers/s, with autorefresh 80000002, so the tear effect is about 118 Hz; the tear line counter
+ * moves for about 8 ms (2560 lines at the 320 kHz line clock, vsync count 60) out of each 16.7 ms. The 120 Hz lever is the frame count:
+ * pandora (data-a-live PLAN.md:472, SM8850 in command mode as wuji) runs its boot loader's 80000001 at 12 frames in 100 ms.
+ *
+ * Changing it while enabled follows mainline Linux dpu1 dpu_hw_intf.c dpu_hw_intf_disable_autorefresh (the only autorefresh change the
+ * kernel driver makes on a live command-mode interface): external TE off (connect_external_te(false): INTF_TEAR_SYNC_CONFIG_VSYNC 0x288
+ * bit 20), autorefresh configuration (setup_autorefresh_config: bit 31 | frame count), poll until no frame is being written
+ * (get_vsync_info wr_ptr_line_count, INTF_TEAR_LINE_COUNT 0x2b0: 0 or >= vdisplay; DPU_ENC_MAX_POLL_TIMEOUT_US 2000 steps, at most
+ * KICKOFF_TIMEOUT_MS 84), TE back on. The written value is the new configuration rather than 0: autorefresh never stops, so no CTL
+ * start is needed (fuxi 0087: a CTL start on top of autorefresh corrupts the DSC stream). vdisplay is the tear check's vsync init
+ * value (0x294, Linux tearcheck vsync_init_val = vdisplay; 0xa00 = 2560 here). The same steps put the old value back.
+ *
+ * Verified, not assumed: INTF1's frame counter is counted over DPU_RATE_MS before and after. Kept only at 3/2 of the old rate or more
+ * (a DSI link slower than 120 frames would leave the rate where it was); otherwise, or with no transfer at all, the old value is
+ * written back the same way and the rate counted again. Nothing is written without INTF1 driven by a CTL, autorefresh on with a frame
+ * count above 1, the tear check on, the external TE connected and a frame counter that counts.
  */
-static bool
-dsi_dcs_long(vm_offset_t dsi, uint8_t b0, uint8_t b1, unsigned n)
+#define INTF_TEAR_INIT    0x294u
+#define TEAR_EXT_TE       (1u << 20)
+#define DPU_AR_POLL_US    2000u
+#define DPU_AR_MAX_US     84000u
+#define DPU_RATE_MS       500u
+
+/* INTF1 transfers per second over DPU_RATE_MS (the frame counter, 32 bits: the difference survives a wrap). */
+static uint32_t
+dpu_transfer_rate(void)
 {
-#define DSI_RD(o)    (*(volatile uint32_t *)(dsi + (o)))
-#define DSI_WR(o, v) do { *(volatile uint32_t *)(dsi + (o)) = (v); __asm__ volatile ("dsb sy" ::: "memory"); } while (0)
-	DSI_WR(0x110u, (DSI_RD(0x110u) & 0xeeffffffu) | 1u);
-	DSI_WR(0x15cu, 0x30006u);
-	DSI_WR(0x17cu, 0xc0390000u | n);
-	/* payload bytes first, padded with 0xff (WujiBacklight.cpp sendLevel) */
-	DSI_WR(0x17cu, n == 2u ? (0xffff0000u | ((uint32_t)b1 << 8) | b0) : (0xffffff00u | b0));
-	DSI_WR(0x3cu, (DSI_RD(0x3cu) & 0x2bffffffu) | 0x10000000u);
-	DSI_WR(0x390u, DSI_RD(0x390u) & ~2u);
-	DSI_WR(0x4cu, 8u);
-	DSI_WR(0x90u, 1u);
-	bool done = false;
-	for (int i = 0; i < 50000 && !done; i++) {
-		done = (DSI_RD(0x110u) & 1u) != 0u;
-		if (!done) {
-			delay(1);
-		}
+	const uint32_t f0 = dpu_rd(DPU_INTF(1) + INTF_FRAME_COUNT);
+	const uint64_t t0 = mach_absolute_time();
+	IOSleep(DPU_RATE_MS);
+	const uint32_t f1 = dpu_rd(DPU_INTF(1) + INTF_FRAME_COUNT);
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	return ns ? (uint32_t)(((uint64_t)(f1 - f0) * 1000000000ull + ns / 2u) / ns) : 0u;
+}
+
+/* dpu_hw_intf_disable_autorefresh's steps with cfg written in step 2. us: how long the poll took. false: a frame still in flight. */
+static bool
+dpu_autorefresh_set(uint32_t cfg, uint32_t vdisplay, uint32_t *us)
+{
+	const uint32_t i = DPU_INTF(1), sync = dpu_rd(i + INTF_TEAR_SYNC);
+	dpu_wr(i + INTF_TEAR_SYNC, sync & ~TEAR_EXT_TE);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	dpu_wr(i + INTF_AUTOREFRESH, cfg);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	bool idle = false;
+	uint32_t waited = 0;
+	while (!idle && waited <= DPU_AR_MAX_US) {
+		delay(DPU_AR_POLL_US);
+		waited += DPU_AR_POLL_US;
+		const uint32_t line = dpu_rd(i + INTF_TEAR_LINE) & 0xffffu;
+		idle = line == 0u || line >= vdisplay;
 	}
-	DSI_WR(0x15cu, 0u);
-	DSI_WR(0x1ecu, 1u);
-	delay(1);
-	DSI_WR(0x1ecu, 0u);
-	if (done) {
-		DSI_WR(0x110u, (DSI_RD(0x110u) & 0xeeffffffu) | 1u);
-	}
-	return done;
-#undef DSI_RD
-#undef DSI_WR
+	dpu_wr(i + INTF_TEAR_SYNC, sync);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	*us = waited;
+	return idle;
 }
 
 static void
-dpu_panel120(void)
+dpu_autorefresh_120(void)
 {
-	static const char what[] __attribute__((section("__DATA_CONST,__const"))) = "DSI0 (panel timing switch)";
-	dpu_next(what, DPU_DSI0_PA);
-	vm_offset_t dsi = dpu_map(DPU_DSI0_PA, 0x1000u);
-	if (!dsi) {
+	const uint32_t i = DPU_INTF(1);
+	const uint32_t ar = dpu_rd(i + INTF_AUTOREFRESH), check = dpu_rd(i + INTF_TEAR_CHECK), sync = dpu_rd(i + INTF_TEAR_SYNC);
+	const uint32_t vdisplay = dpu_rd(i + INTF_TEAR_INIT) & 0xffffu;
+	if (!(ar & AUTOREFRESH_EN) || (ar & 0xffffu) <= 1u || !(check & 1u) || !(sync & TEAR_EXT_TE) || vdisplay == 0u) {
+		WUJI_LOG("wuji dpu: 120 Hz: autorefresh %08x tear check %08x sync %08x vdisplay %u: not changed\n", ar, check, sync, vdisplay);
 		return;
 	}
-	const uint32_t ctrl = io_rd(dsi, 0x4u);
-	if ((ctrl & 5u) != 5u) {   /* DSI_EN + CMD_MODE_EN (pudding_power_services.cpp:253) */
-		WUJI_LOG("wuji dpu: DSI0 ctrl %08x not in command mode: no timing switch\n", ctrl);
-		ml_io_unmap(dsi, 0x1000u);
+	const uint32_t before = dpu_transfer_rate();
+	WUJI_LOG("wuji dpu: 120 Hz: intf1 %u transfers/s with autorefresh %08x\n", before, ar);
+	if (before == 0u) {   /* the frame counter does not count here: no way to verify a change, so none is made */
 		return;
 	}
-	const bool a = dsi_dcs_long(dsi, 0xfeu, 0x00u, 2u);
-	const bool b = a && dsi_dcs_long(dsi, 0x38u, 0x00u, 1u);
-	const bool c = b && dsi_dcs_long(dsi, 0xfeu, 0x00u, 2u);
-	const bool d = c && dsi_dcs_long(dsi, 0x2fu, 0x07u, 2u);
-	ml_io_unmap(dsi, 0x1000u);
-	WUJI_LOG("wuji dpu: panel timing switch to 120 Hz (FE 00, 38, FE 00, 2F 07): %u of 4 sent\n",
-	    (unsigned)a + (unsigned)b + (unsigned)c + (unsigned)d);
-	IOSleep(50);
+	DPU_NEXT("DPU INTF1 autorefresh (write: frame count 1)", DPU_MDSS_PA + i + INTF_AUTOREFRESH);
+	uint32_t us = 0;
+	const bool idle = dpu_autorefresh_set(AUTOREFRESH_EN | 1u, vdisplay, &us);
+	const uint32_t after = dpu_transfer_rate();
+	WUJI_LOG("wuji dpu: 120 Hz: autorefresh %08x -> %08x (transfer done %u, %u us): intf1 %u -> %u transfers/s\n",
+	    ar, dpu_rd(i + INTF_AUTOREFRESH), (unsigned)idle, us, before, after);
+	if (after == 0u || 2u * after < 3u * before) {
+		const bool idle2 = dpu_autorefresh_set(ar, vdisplay, &us);
+		WUJI_LOG("wuji dpu: 120 Hz: no gain, autorefresh back to %08x (transfer done %u, %u us): intf1 %u transfers/s\n",
+		    dpu_rd(i + INTF_AUTOREFRESH), (unsigned)idle2, us, dpu_transfer_rate());
+	}
 	dpu_te_hz = dpu_measure_te();
 }
 
@@ -507,14 +536,15 @@ wuji_dpu_probe(uint64_t fb)
 		WUJI_LOG("wuji dpu: tear effect about %u Hz, autorefresh %08x (every %u TE)\n", dpu_te_hz,
 		    dpu_rd(DPU_INTF(1) + INTF_AUTOREFRESH), dpu_rd(DPU_INTF(1) + INTF_AUTOREFRESH) & 0xffffu);
 	}
+	/* Before the SMMU dump below (apfs-108 froze there): its result reaches the log even if the dump hangs. */
+	if ((wuji_dpu_flags() & WUJI_F_DPU_PANEL120) && (intf_used & (1u << 1))) {
+		dpu_autorefresh_120();
+	}
 	/* apfs-108 froze about 1.2 s after this function's "next: first access to apps SMMU (read)" line (Wi-Fi and Bluetooth had not
 	 * touched hardware yet; Wi-Fi reads the same SMMU's global registers fine): the dump also reads the display stream's context
 	 * bank, which Gunyah may keep for itself. Only the scanout (which needs the bank) reads it now. */
 	if (wuji_dpu_flags() & WUJI_F_DPU_SCANOUT) {
 		dpu_smmu_dump(fetch, fb);
-	}
-	if ((wuji_dpu_flags() & WUJI_F_DPU_PANEL120) && dpu_te_hz >= 50u && dpu_te_hz <= 70u) {
-		dpu_panel120();
 	}
 }
 

@@ -1,25 +1,203 @@
-# Proprietary firmware inputs for Lenovo Legion Y700 AI Infinite 5G (TB324ZC / wuji, SM8850-AC)
-# Format: relative path | source | SHA-256 (fill after pull) | consumer
+# Firmware paths and SHA-256 digests for scripts/extract-files.py.
+# Files are written under .cache/firmware/.
+# Format: path|sha256. Prefix a path with - for an optional file.
 #
-# UEFI brings up display, memory map, and AP boot using open-source Silicium/Mu DXEs
-# (no proprietary UEFI DXEs required after stripping crashing SPMI/PmicDxe blobs).
-#
-# Adreno 840v2 GPU / GMU firmware (chipid 0x44050a01, GMU 0x08020100, HFI 0x20070001)
-# Extract from the tablet while booted into ColorOS / Android (with adb root or TWRP/recovery),
-# or extract from vendor_dlkm / odm images in the ColorOS17_TB324ZC ROM dump:
-#   adb pull /vendor/firmware/gen80200_sqe.fw device/gpufw/
-#   adb pull /vendor/firmware/gen80200_gmu.bin device/gpufw/
-#   adb pull /vendor/firmware/gen80200_aqe.fw device/gpufw/
-#   adb pull /odm/firmware/gen80200_zap.mbn device/gpufw/
-#
-# Fallback redistributable reference (AQE SHA-256 identical; GMU/SQE compatible with HFI):
-#   linux-firmware/qcom/gen80200_sqe.fw, gen80200_gmu.bin, gen80200_aqe.fw
+# Lenovo Legion Y700 AI Infinite 5G (TB324ZC, wuji, SM8850-AC). Every file comes from the tablet's own stock Android, pulled
+# read-only on 2026-12-15 (GPU) and 2026-12-16; Lenovo does not publish them, so there is no @fetch mirror: run extract-files.py DUMP, where DUMP holds
+# the paths below. A path is the file's place under the Data addon's firmware/ prefix (/private/var/ngpu/firmware/<path> on
+# the device), as UniXNU-sheng stages qcom/sm8550/sheng/vpu30_4v.mbn; the GPU files, which the kernel embeds, go under
+# wuji-gpu/ as sheng's go under sheng-gpu/. Sizes and provenance: firmware/{gpu,bluetooth,adsp}/manifest.json and the Wi-Fi
+# job's firmware/peach/manifest.json. Blobs never enter the repository. Make DUMP with adb, for example:
+#   adb pull /vendor/firmware/gen80200_sqe.fw DUMP/wuji-gpu/   (likewise gmu.bin, aqe.fw; zap.mbn from /odm/firmware)
+#   adb pull /vendor/bt_firmware/image/. DUMP/qca/
+#   adb pull /vendor/firmware_mnt/image/peach/. DUMP/qcom/peach/
+#   adb pull /vendor/firmware_mnt/image/adsp.mdt DUMP/qcom/adsp/   (and every adsp.bNN, adsp_dtb.*, adsp*.jsn)
 
-firmware/gpufw/gen80200_sqe.fw | /vendor/firmware/gen80200_sqe.fw | pending | NativeAdreno (GPU CP/SQE)
-firmware/gpufw/gen80200_gmu.bin | /vendor/firmware/gen80200_gmu.bin | pending | NativeAdreno (GMU/HFI)
-firmware/gpufw/gen80200_aqe.fw | /vendor/firmware/gen80200_aqe.fw | pending | NativeAdreno (AQE)
-firmware/gpufw/gen80200_zap.mbn | /odm/firmware/gen80200_zap.mbn | pending | NativeAdreno (TZ GPU ZAP)
+# Adreno 840v2 (chipid 0x44050a01), embedded by build-wuji-legacy-display-27.py (WUJI_GPU_FW). sqe and aqe are byte-identical to
+# UniXNU-pudding's Xiaomi 17 pins; gmu is a different build; zap is signed for this tablet and authenticated by TrustZone (PAS 13).
+# GPU
+wuji-gpu/gen80200_aqe.fw|ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68
+wuji-gpu/gen80200_gmu.bin|95c6774eb42e883a45da2f07192d86cb2ba1aefc7839df3657ab151b67e7cdb1
+wuji-gpu/gen80200_sqe.fw|1f1c7bae8050a9910902ec42b3d741ff3a68bc21114dea966a502ade2a9b606d
+wuji-gpu/gen80200_zap.mbn|b72a056d846f4f1ca52169993d0a42af735864bf2b6bbed059ec7474d231b67b
 
-# Optional for later bring-up (Goodix gt9976n_thp touch & ADSP audio/sensors):
-# firmware/touch/goodix_gt9976n_fw.bin | /vendor/firmware/goodix/gt9976n* | pending | NativeHidInput
-# firmware/adsp/adsp.mbn | /vendor/firmware_mnt/image/adsp* | pending | NativeADSP
+# WCN7860 Peach Bluetooth, chip family BRAHMA (BTFW.BRAHMA.2.0.1-00273-PATCHZ-1), from /vendor/bt_firmware/image. QcaBtFirmware.c
+# reads qca/<name>; apfs-112 downloaded brhbtfw20.tlv and brhbtnv20.bin. The .mbn rampatch and the per-board NVM files are
+# staged but not used yet; the calibration, peripheral and version files are not staged.
+# Bluetooth
+qca/brhbtfw20.mbn|a08577462cf8a3d278e4073412c83c0f84ea908266ef946104889f1a3c5f04e3
+qca/brhbtfw20.tlv|4600a95d8bce39ec8aa9f6069264d53bc8d021796572039cc8595d3822bad913
+qca/brhbtnv20.b2e|c34e44e351131c1466c8645bf1abea52b6d1be3ad0d30094611851f95d24b0c0
+qca/brhbtnv20.b34|3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4
+qca/brhbtnv20.b35|3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4
+qca/brhbtnv20.b36|3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4
+qca/brhbtnv20.b37|3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4
+qca/brhbtnv20.b38|3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4
+qca/brhbtnv20.b39|3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4
+qca/brhbtnv20.b3e|caf8d437a43ab90c8c9d40c23bd3c5f74d8d05abfa49a9e363fc0aecb3d37172
+qca/brhbtnv20.b41|3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4
+qca/brhbtnv20.b44|3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4
+qca/brhbtnv20.b46|3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4
+qca/brhbtnv20.b47|3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4
+qca/brhbtnv20.bin|e102dab9416b307e135b528c39be161f61728b3a7fb89b43cc9dfe9fa0d50e24
+-qca/brhbcscal20.bin|f3c92dfc73091d7057f8451c03897c4ce7e750354abd9f8eb4635a3fb8429caf
+-qca/brhbtfw20.ver|955c305bc680853efa2dae01afaf55cbde808b9c50c127425b6b8d4228f58f65
+-qca/brhperifw20.mbn|b91783484ed1885881d7c72140aa35502651744c4511b36b77e9e4fe9e75896f
+-qca/brhperifw20.tlv|e49e7efa5e8eb3f567277b6157875a23c4fa2b92c3c4eea77c64392a34f54c14
+-qca/brhperifw20.ver|955c305bc680853efa2dae01afaf55cbde808b9c50c127425b6b8d4228f58f65
+-qca/brhperinv20.b43|d31ec036cae9881b1ededd53474c9c9991cbb899fc279502486a6513ebba19aa
+-qca/brhperinv20.b45|d31ec036cae9881b1ededd53474c9c9991cbb899fc279502486a6513ebba19aa
+-qca/brhperinv20.bin|51160e89241583b3af791c5f02f14fa619e4e851de3b0a5e9b02ab8ce61f27c3
+
+# WCN7860 Peach v2 Wi-Fi (17cb:110e), from /vendor/firmware_mnt/image/peach (cnss layout; not in linux-firmware). wuji reads
+# qcom/peach/amss20.bin; the other required files are the Ath12kWifi inputs (m3 = phy_ucode20.elf, aux_ucode20.elf, board data
+# from bdwlan). The factory wlan_mac.bin (/vendor/firmware/wlan/qca_cld/peach_v2) is the device identity: never listed or staged.
+# Wi-Fi
+qcom/peach/amss20.bin|5bb47edc6b617c917e2292a3fee58ac5058e8183b37f0d6e99ca685173bbcaa2
+qcom/peach/phy_ucode20.elf|168ea30e851557d421aec179994d50c1b69f88b0d3d7095aa6adae4f08ee8a05
+qcom/peach/aux_ucode20.elf|e7ab4badccd89dce6d98c48004888e2866baa4b973c0a3a39adce2d756b1e9c6
+qcom/peach/bdwlan.elf|d8fb4267ec67b3b7a6bb4336abfa7bc07008dc5f094c86cc48242663a0d5b0f1
+qcom/peach/regdb.bin|066aa8a9cbba2e1771af60a952e8b22003ab14bec78a48789db703800917cb79
+qcom/peach/qdss_trace_config_v2.cfg|4683d8683437a11172723dc5820801aaaf5eb082336875a7664142582cc90cbb
+-qcom/peach/Data20.msc|3beefab547ce903056832d3ff167aeee90c09d66db5ba64794e4cfa0c5b72afb
+-qcom/peach/aux_ucode.elf|f8890f7903a7d898e7f843954584eda6040dbbee623a5c9590e6dece78fe3d7c
+-qcom/peach/bdwlan.e01|ab9e43d95019c2cc1ca930deaafc2f8ed5ebe39e738fbdadd79888b28f572bbf
+-qcom/peach/bdwlan.e02|70a02c4e99bba09ac96630e65a597e36a7f1e721336c1c62636583923ab3a77c
+-qcom/peach/bdwlan.e03|f3bfcd841888ee3327e31b9d21e0001b596e5d8892e990462334ab84de61ef7b
+-qcom/peach/bdwlan.e04|bff67ae9de61f7f31958f8c8fc88c31bbeba792a3caa7d28acb09ac7bc9e9fcb
+-qcom/peach/bdwlan.e05|7d2242c3dc8df568c5ef70a3e55292904cc4d33c552a04a23059d136daf76f76
+-qcom/peach/bdwlan.e06|de30aadb78ad2702a9a95f0bf969431d883f2f69ae6b4d0bb92a735712088725
+-qcom/peach/bdwlan.e07|ec1e7d6dcf6cc5a0deee267381a91e5dfbc69050e9b7666f8a10142632abcc00
+-qcom/peach/bdwlan.e09|d661bd61615f21cd61ab57ee61258f5fc9adf80c44da7466a367057b2c37f92a
+-qcom/peach/bdwlan.e0a|4958c1d72e02b5de985c81ea652829f4f355167f47fee5a87a3ed7ac16e18537
+-qcom/peach/bdwlan.e0b|c9f3fb6d1521671ca39a14928f1030f58819c3083d8913d5fe18caae6d4a1dcc
+-qcom/peach/bdwlan.e0c|82aaa5f1e487ed44a3b7a1a6f37cd103df0f599a393d56baa568f456ecd94aae
+-qcom/peach/bdwlan.e0d|69a1ebbcfb65a9d3a7df85ea4da28f0986bb8d2f706331561073c263917843f4
+-qcom/peach/bdwlan.e0e|0cbb228023974218c8c9b8a2fa3074915ef6458671958d941c8d3e9941997c2f
+-qcom/peach/bdwlan.e0f|1a1f0f4edc10747bb7dffed0627d6463dec9b9ba79bb540bbcec0043d2f91559
+-qcom/peach/bdwlan.e10|271f75c3fb894ddd7cfb8ed1a15da8a1199d0fac1e3565304dfac541a561a726
+-qcom/peach/bdwlan.e11|0b291da41cfc40ab57655eae9a9ff00e0e1acd8ca0b28924b68d397db37816f7
+-qcom/peach/bdwlan.e12|8c7c84f7c6d90ab92ea0f63162f38f5694d669386da21d35108f2c4c6379a387
+-qcom/peach/bdwlan.e13|5542d7e092bb24abca07fa4e9ee8e8d66db20eb21ae6144d9f3ebc5abaa420e6
+-qcom/peach/bdwlan.e14|e29efa9b4b44359f8119ef214f7596736d41ad2e075e2bf1089b086f7c26921b
+-qcom/peach/bdwlan.e15|fc925bf604dc00b5b60e87d925d8d87ad69c49686fab5b27ac2e6ba7a766d735
+-qcom/peach/bdwlan.e16|2aa1490f50fd3863e04b6560354fa8d6dac0e66a4ab0f6cf5b61037ef277a55f
+-qcom/peach/bdwlan.e17|b5ba93649d597d683b8da36230adb09c1ee1ad9406a09ec63f13501aef2f20e5
+-qcom/peach/bdwlan.e18|1912f37bef2f7ac3d27d8f8d8bef857b028819f5e52f54f44653e2e734adbec6
+-qcom/peach/bdwlan.e19|668957309bd608abfc0ec658229cfc43f783ab3c4c3dcc3d708fdf4d71d6f8f4
+-qcom/peach/bdwlan.e1a|6a9ea03ae3ef7fcf5dca00c503440f31306e8b870fff3e5361459415ada188b7
+-qcom/peach/bdwlan.e1b|81e6a2106ed0bda9d46fe234c6576d9fc97a1634c8a2c6b57df7406243c0a99c
+-qcom/peach/bdwlan.e1c|10b3df3dbaf0764a3990201111755c36ed5db21e15986a23a7ee2c3619651e97
+-qcom/peach/bdwlan.e1d|7d5af1876d38dd6de4a2b6ea8f33f1e1a5fe06f97ce44825aefd112be66baead
+-qcom/peach/bdwlan.e1e|fb38f1b156fa602dc883ecb08055ed9d8f517a0367219e14d087dee519982e49
+-qcom/peach/bdwlan.e1f|4c6386957cdf1b8a5ff2f6ac0a5936babb0009a95efca8288a691581bd947ce4
+-qcom/peach/bdwlan.e20|031384c4c68ce77f4e6f642da4deff28fb9500db35db43bb958bc73a045ad0d0
+-qcom/peach/bdwlan.e21|2035e0021944f5ff3d32e424b449f9d509814c925dfc39c761eae796cde45aaa
+-qcom/peach/bdwlan.e22|215fa5eb336af4e77319659feaba7a9c73f362627fbdac0bbc8399acda4d1cc0
+-qcom/peach/bdwlan.e23|0e2253fb7b13f06d7097d7ef9d1cd11def2cb9cea54efa01a2a5a364c631e45e
+-qcom/peach/bdwlan.e24|e8a8a9a5370eba0fbee98bbbbb8fb2f83bc2e11162a57c368198ba99fe7b27a8
+-qcom/peach/bdwlan.e25|2db593c9f04815ef1b6ac3cc3d09db38d55d5d5e53bc968514e4901d6aa0e5a3
+-qcom/peach/bdwlan.e26|60326ab95de49d5e1195bb39374c953215ee66c6855c6d5dded5ea394a6dbad8
+-qcom/peach/bdwlan.e27|aad933ffcbc8257e29147327546b04d7e07143199d550e27d9cd801b67c9e183
+-qcom/peach/bdwlan.e29|2856942d2d07fa0d11e504cfe32d1352c25ae3c857967303c2e1e4e569db967f
+-qcom/peach/bdwlan.e2a|6d6adc030cdd505d19d3e17d7245cd81db0a161f7efa577e7f8d375c026380fb
+-qcom/peach/bdwlan.e2b|aa828a751938caee44edab47cd718ad96fe64e7d97fc23f758cca544ca2c886b
+-qcom/peach/bdwlan.e2c|cfd6c701b45492aff26b84dfea7313fa33f5cc9352d7b0a09b292c86c338942e
+-qcom/peach/bdwlan.e2d|ed84ee26f8393a1b53ea63eae0159037f37df7b797526c965667cdd0bb716be7
+-qcom/peach/bdwlan.e2e|ecdea69cacfb758f55961edbc181420c80a51929f15bcf724cb375e6f8635956
+-qcom/peach/bdwlan.e2f|8b4351d2cc019b00c331a8daae90f2ddc00cd4cca50b3f37831daf658d147c1c
+-qcom/peach/bdwlan.e30|80bce5e28ae9ee5f78a3bee737348b5b71143074f177d5aaf671a57962a1cf51
+-qcom/peach/bdwlan.e31|a3fe66a3ddcd73c1fa71cc3952778b6790da79d6ab756c4bbba02fb3d8aeb57f
+-qcom/peach/bdwlan.e32|c1ccfb3a104dbc8b21989423b0a552aac7289820c3b7a962f0eb9795df3701b4
+-qcom/peach/bdwlan.e33|5a38edfe6cd41572a6bc6c211da94cac652dad77aad4783790cdd460b4b163f2
+-qcom/peach/bdwlan.e34|334fd14f71acb82fdf1afde348e6e3d4304852994e8caff41149001ffb1b41ed
+-qcom/peach/bdwlan.e35|b554769f57c0a36d703f2394af83115396edf125bde681c015cbff823dadf962
+-qcom/peach/bdwlan.e36|5949216ba123cecb719c4d8c4de3af8fe919a1d6369d100b0c974262331ed068
+-qcom/peach/bdwlan.e37|f353e8ddb5dde48fa646f83bb9176ca4b0c860a55c47a566e794cb5e107d2609
+-qcom/peach/bdwlan.e38|467f07cb3177d7f153281f0f31fe255ef4a3257a63405bc5b1fae433e8f910b6
+-qcom/peach/bdwlan.e39|5295bd8659482e741e929c030efaed22b43b4063d512177093cd487a75c257b4
+-qcom/peach/bdwlan.e3a|9dbd2ee63f00498f1efd63fcf4cb6730b9059edbf9a3d691fed8ee1ce0928317
+-qcom/peach/bdwlan.e3b|5ed0f98b48026531583b370d5f4df9f1dd93070a1a0b8c3399197ea651623615
+-qcom/peach/bdwlan.e3c|d8db08baa4e00d212ab41a55b3a284ab5acadbb07105720ff82bf573d9b3a102
+-qcom/peach/bdwlan.e3d|cf637a9c1ce03032ae446fc6c22ccd57da4a3deef6a8b1c109e0799269339daa
+-qcom/peach/bdwlan.e3e|f2628163a2a700b16ec6343179318efae2d453965c30839aa85460c61941d484
+-qcom/peach/bdwlan.e3f|fab1aa0f16f7aee478d145813bc8c32b764d9765284e880a893e3660e6308e41
+-qcom/peach/bdwlan.e40|7a048d0cb3a4ccdec05111bf11561f9b89d3b514983f16b276ed8b9039366def
+-qcom/peach/bdwlan.e41|9449f301107f6ab05fec9a788cadff4628e4f5bd6f63ddb4302cedbc8dc23c94
+-qcom/peach/bdwlan.e42|1eeb9577edfbe0ffa3d87e2ff9e397622fa33e723abbe784bffe7d2c8a785a8e
+-qcom/peach/bdwlan.e43|6941178118a2645b6c9fa2be049e6ab75ea0bdb9b0b78dea336747ee3e06e7a3
+-qcom/peach/bdwlan.e44|d2b89812afb0bfb683f431c7cffe92e978f3955b5c40bc61b26dcf2fce1c8a84
+-qcom/peach/bdwlan.e45|559d57aeca3654f59236fe94987a736b153976688ab103ffef524cc60e9e2c9f
+-qcom/peach/bdwlan.e46|d256810a1acaeff5c35f01d4b805e07cded292fd5e1943b74e985d4baaff7607
+-qcom/peach/bdwlan.e47|89e9b0d99cff15c2d91bdd6ac849f3463b5c6040deed792f73532f006a594c6d
+-qcom/peach/bdwlan.e49|84dd1fa1fee6b07ff5f70027efd527a07ef04cae6dc4d32f59f30ca050971d17
+-qcom/peach/bdwlan.e4b|352c3b25b8747d915aae21cd44acae8e4e287f5cc33eb5e533dbda6f37366f8e
+-qcom/peach/bdwlan.e4f|26e7b159ffd4afa98fbe62ecd8c8ba4a553721176586f5cf8357cdb33cda1e8a
+-qcom/peach/phy_ucode.elf|1641a3a5816e890387c7fc0bc4a729c06bf0a4153d2b5a74bf7ca0345c390e9a
+-qcom/peach/qdss_trace_config_v1.cfg|d33b9abafeb8d7f088addde91f4f4dd04bc89045a001ec0a7b5a206435157ede
+
+# Audio DSP (LPASS Q6), from /vendor/firmware_mnt/image. WujiAudioPas.c loads adsp.mdt and adsp_dtb.mdt with their segments by
+# SCM PAS from qcom/adsp/; the .jsn service-registry files (root, sensor, audio and OIS domains) are for the service locator later.
+# ADSP
+qcom/adsp/adsp.b00|56deafc2e420fe4569bc4d9d63b27451a58347fde2125a2296f44b0281c59517
+qcom/adsp/adsp.b01|1d860912c7d32fe21a51792c36bc412e579fb8395b838c9eb5e24c6f13ef8133
+qcom/adsp/adsp.b02|35c98bd75a5aa76716a18c1e00f5087e2f0ee53d8004e339e6ff8d4d9217c76f
+qcom/adsp/adsp.b03|b7b6b3814cdc56dadee7f5710a19ba143f7d52e3821dda9182a19d59e32fd4de
+qcom/adsp/adsp.b04|8767efb42504086de5c6faef34845044b0c05941d0058762c1b37c9baf267214
+qcom/adsp/adsp.b05|086382dcde8234b6c0ba1230758be955342af5831785cbe2e9ca27cee29bebea
+qcom/adsp/adsp.b06|05ece77fd1189f584cb680c0c44acf624408f1d6a8983cbc55944748ea2c5081
+qcom/adsp/adsp.b07|ffc7a4135057854d7ddd146abf51799201e58456b12fd0cd9427b542bd57848b
+qcom/adsp/adsp.b08|862cc28f99c54a7229f7e62907401cb63866c7b8cf3260987c66f4823fdabf57
+qcom/adsp/adsp.b09|0e298fff243d4eeed10f16f359b61b326f75a7e44abf3d6e422067d43fea8dc6
+qcom/adsp/adsp.b10|df7091059fd8530b1312b98c3be6c59e944d1c59fb89b4040aa21c164334cf65
+qcom/adsp/adsp.b11|8e828bf3ed38996e3673af041b427292bca3815a128b102fe41edbb9b6b5dcdc
+qcom/adsp/adsp.b12|4f8593f675a0d8fd9df5a652f48b93534135355e2487916e595a9e1cd476f87b
+qcom/adsp/adsp.b13|15a56a1d5536bab09f64ef6e92f91ac5d4dcd91fcc4e49b57635af09a028cd84
+qcom/adsp/adsp.b14|0b2c833a0a4f5b1afa75b8eb33688816a5b2bd025b9a0b498fb7a1ebcca1ec1c
+qcom/adsp/adsp.b15|45a9eb95d87468f69ceaf3355c4e2dcbb8dd99fd8d8e546ecd0f10a61fdc7ec9
+qcom/adsp/adsp.b16|f4760deb732d18c2a3bd99e56afd00143facf55dcf3af06973961565ab639c86
+qcom/adsp/adsp.b17|ede841d208ac7183d345c08ff39e0ae7ce084e2bb09bd8c1a336ebc353bbd436
+qcom/adsp/adsp.b18|47bd11377485acb83ae688247cb8dc9ad61c3c1712c2a02a533d7bfe83ce8544
+qcom/adsp/adsp.b19|0bdf8bd3ed6ca76b3d227f648b581b020ae5708e2bed17a59d6729bce4c13a55
+qcom/adsp/adsp.b20|ae0bdefd3846a8c1c7534c5ea18122f2a1ede633bf72caca35fdfce284ec5e24
+qcom/adsp/adsp.b21|a19161e5d611b4970f66ac677ace5c686a9c2becfd5570fe1b7c589a94b1f51b
+qcom/adsp/adsp.b22|a15112212722e7bf1cfa34e512f846e29c287aafb40269701cd88fd3282a9464
+qcom/adsp/adsp.b23|9b12ed4c25c29382fdc1b088e65f3a10a6de0653a2882cb892af5b75ff100742
+qcom/adsp/adsp.b24|271c5783def587733c57edd67523fd9890a97b12fd2ee0ad4237226454bb6b85
+qcom/adsp/adsp.b25|71eaafa1d854c93251d53542b790b7052c07573459170d9c1a5fc6f61d3f7611
+qcom/adsp/adsp.b26|329a2780ab1e2bfb6a98d2b832017c5727951b088c3902396ba39d9e0554f61c
+qcom/adsp/adsp.b27|ce151777a2aa29fed403c94fc90616ab300ba97ae9855371d549278bf9abbc3f
+qcom/adsp/adsp.b28|f7434938934517834421933fead4bd8aac772c6e448dff966b158b4e9781397d
+qcom/adsp/adsp.b30|9e7d059c20f7c7d609a9381a2c197bf4b4883f8955dc0d48607ff941671896da
+qcom/adsp/adsp.b31|d2e760a935873cfcd593cd6070e4cc2b279d33c49b9e53802ecc8001aa2db81e
+qcom/adsp/adsp.b32|c589ac568e437fca42d23bc9446e6837be7598fc008910727eb7bd812b45ace1
+qcom/adsp/adsp.b33|3c31a4b5b2530544ee5f3523ffece8be6a1b8400f68413e1359766b08a49758d
+qcom/adsp/adsp.b34|c5a400f4e536e6b2ebd097b90794bc2d66d470c78b654a3de77c1e965370b38e
+qcom/adsp/adsp.b35|a19849247ce79e61d6448f6c1110a96aee4c40f288458f0ce49b81fd3051b6aa
+qcom/adsp/adsp.b36|564676842024c05bf5f47614d25e93e37395c1c0b0790027d16e54c2e2f796c8
+qcom/adsp/adsp.b37|14b5aa5e0fcd207dd11079f508d8357f38f2164fc16c6e25e0254feb10c70e7b
+qcom/adsp/adsp.b38|228ddff9d5c9a824fb407879ab2d38310f3ea664ae85c256491f61803f11dd23
+qcom/adsp/adsp.b39|1f24a8e3c5db190e3306120ab4a9d26dd146aa58e43b58d9394cb37be3567ed3
+qcom/adsp/adsp.b40|68facc068f9dd3e412a009921ad02bd627abc11f96766461bf47ae1dfaac60d1
+qcom/adsp/adsp.b41|1dca94a3bf4fe477ef86ffe7cca97aa005d3dc6b187ff41978d91b81d55e37a6
+qcom/adsp/adsp.b42|7a382a11dab403b51b7706606a6becbaccbf6493fccc0ec4a6e2908cbcb895ca
+qcom/adsp/adsp.b43|60bace5dc270d9857a82d0bf32dfadda6d58ab63bb6600073ea4352bb7599070
+qcom/adsp/adsp.b44|1c6460f5ca54a77d9d5896ac59e09ce17447c6a6916d7fee188987f3f4acae8e
+qcom/adsp/adsp.b45|271c5783def587733c57edd67523fd9890a97b12fd2ee0ad4237226454bb6b85
+qcom/adsp/adsp.b46|b6be6fb4e3ed0ce8cfce69df0f1c6f40cc175c9d1e1b440fa456b4ce1bd7e1a7
+qcom/adsp/adsp.b47|eca4bfc57657c556c9be6203ddd268317ddb8d54e27da657efffba22b6ca97ff
+qcom/adsp/adsp.b48|06aaa7bafce9d4ce919b445f7990a9ee5a098b3722e128cbe82edb86ad912d31
+qcom/adsp/adsp.b49|32faf3213ad33c5798bc851d7866182499a239a959437d35cff878d373c9e1e3
+qcom/adsp/adsp.b50|cd279bda2386f105584ff36a6b10971c3c85ff2332d4f6c0a1d481f41ba731d8
+qcom/adsp/adsp.b51|5f2dcc8b0ab8f8f5aa5d99faf4035ea44c4d6f22fbb9cd2e417e9d7c1c3b0204
+qcom/adsp/adsp.b52|21f380208819dc5b3d812a95476485f3195c2a4080610a6d73cf1d3bd7422b63
+qcom/adsp/adsp.b54|f16bb0b57d0988237eb768d0332e5fc08c8e02fd49d49ec0e16514bdaba28340
+qcom/adsp/adsp.mdt|190c2e86f70e6930e3757dd682c3ffd29183ebc92c1aae4f0915c319a9d333ed
+qcom/adsp/adsp_dtb.b00|f5a6ec0bbcc8f6ac143f36720ab81688cb5db22a76e90da2dbdc461d63f9a5b8
+qcom/adsp/adsp_dtb.b01|34090a63b0dac5ec2c45672a34c98275871350b9a89e2da3fd24db7ac28d2c58
+qcom/adsp/adsp_dtb.b02|03e6d369a562ddf558522583de937c63edf914a73fedd8858fe87b2bb06f3954
+qcom/adsp/adsp_dtb.mdt|4ea26bc8d5ddd843526d5fdb6465d9442e78dee2018e06ec3606aaac74cad0bb
+-qcom/adsp/adspr.jsn|66ce8531efb7979d234e0f0eabbe18d038ac97da771a8a194f613df8f0724e81
+-qcom/adsp/adsps.jsn|12ac2f3ae8ced12aa4b06b3ab3a01bc4d8efe1c92ebea503c002f209a6ec176f
+-qcom/adsp/adspua.jsn|982a99853495e34726b8e44697fdfad303334de0a67cbf6cde306c8f1731000b
+-qcom/adsp/adspuo.jsn|92402f429bedf262f1ab4ea5b21a39b2f65ef52f1c46fb0e885a40b5ff442a4d

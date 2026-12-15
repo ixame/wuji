@@ -7,6 +7,8 @@
  * init 1.2 V, wuji.dts:8630-8633) and pa-dvdd-supply L12B_E0 (pmh0101_l12, 1.2-1.8 V, 1.8 V init, proxy-consumer-enable,
  * wuji.dts:8195-8199), aw-cali-mode "none", sync-load 1. The speakers' audio comes
  * from the primary MI2S of LPASS (canoe_snd qcom,pri-mi2s-gpios, mi2s master; pins GPIO 122 SCK, 123 DATA0, 124 DATA1, 125 WS).
+ * Android's driver runs both as chip 2418 (dmesg "[Awinic][4-0034]" and "[4-0037] aw_pid_2418_get_voltage_offset", captures apfs-34 to
+ * apfs-111): Awinic names its per-chip code after the id register's value, so register 0x00 should read 0x2418.
  *
  * No reference port drives an AW882xx (sheng and pandora have Cirrus CS35L43s; UniXNU's rodin and tb365fc only list theirs). What is
  * used: the device's register map facts common to the family (16-bit big-endian registers behind an 8-bit address: 0x00 ID, 0x01
@@ -47,6 +49,10 @@ WA_STR(kScriptFmt, "aw882xx-%02x.txt");
 WA_STR(kIdle, "[idle]");
 WA_STR(kVddio, "L1G_E0");
 WA_STR(kDvdd, "L12B_E0");
+WA_STR(kOut, "output");
+WA_STR(kIn, "input");
+WA_STR(kHigh, "high");
+WA_STR(kLow, "low");
 
 typedef struct {
 	uint16_t n_play, n_idle;
@@ -73,28 +79,49 @@ aw_write(unsigned amp, uint8_t reg, uint16_t value)
 	return wuji_audio_i2c(wa_addr[amp], b, 3, NULL, 0);
 }
 
+/* The reset pins (DT reset-gpio <&tlmm 0x72 0> and <&tlmm 0x45 0>: flags 0, and Awinic's aw882xx_hw_reset drives the raw value low to
+ * reset and high to run). Each pin read and logged before anything drives it, one "next:" line and 1.2 s pause per pin (the console
+ * file flushes about once a second), so a hang names the pin. GPIO 114 and 69 are not in the DT's qcom,gpios-reserved list. */
+static void
+reset_pins_read(uint32_t ctl[WUJI_AUDIO_AMPS], uint32_t io[WUJI_AUDIO_AMPS])
+{
+	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
+		WUJI_LOG("audio amp %#x: next: TLMM reset pin GPIO %u (read)\n", wa_addr[i], wa_reset[i]);
+		IOSleep(1200);
+		io[i] = 0;
+		ctl[i] = wuji_audio_gpio_read(wa_reset[i], &io[i]);
+		native_audio_amps[i][1] = ctl[i] << 8 | (io[i] & 0xffu);
+		WUJI_LOG("audio amp %#x: reset GPIO %u control %#x io %#x (function %u, %s, %s)\n", wa_addr[i], wa_reset[i], ctl[i], io[i],
+		    (ctl[i] >> 2) & 0xfu, (ctl[i] & (1u << 9)) ? kOut : kIn, (io[i] & ((ctl[i] & (1u << 9)) ? 2u : 1u)) ? kHigh : kLow);
+	}
+}
+
 unsigned
 wuji_audio_amp_probe(void)
 {
 	uint32_t flags = 0;
 	PE_parse_boot_argn(kBootArg, &flags, sizeof(flags));
 	const bool look = (flags & WUJI_F_AUDIO_LOOK) != 0;
+	uint32_t ctl[WUJI_AUDIO_AMPS], io[WUJI_AUDIO_AMPS];
+	/* apfs-109's freeze at this step was ml_io_unmap of a permanent ml_io_map window (WujiAudioI2c.c header; fixed there), not the pins. */
+	reset_pins_read(ctl, io);
 	if (look) {
-		/* apfs-109 froze right after this step's "next:" line: wuji_audio_gpio_read's ml_io_unmap freed a permanent ml_io_map entry
-		 * (WujiAudioI2c.c header; fixed there). The reset pins are diagnostics only - the DT names them (reset-gpio <&tlmm 0x72> and
-		 * <&tlmm 0x45>) - so the look mode leaves them alone and goes straight to the bus for the ids. */
-		WUJI_LOG("audio amp: look: reset pins GPIO %u, %u not read (DT reset-gpio)\n", wa_reset[0], wa_reset[1]);
-	} else {
-		/* TLMM (always clocked; GPIO 114 and 69 are not in the DT's qcom,gpios-reserved list): one pin per step, each with its own
-		 * "next:" line and 1.2 s pause (the console file flushes about once a second), so a hang names the pin. */
+		/* Identity only: apfs-111 read id 0 with the pins never touched. The resets released - driven high, as the end of
+		 * aw882xx_hw_reset - unless a pin is muxed to another function (someone else's) or already drives high. No rail vote, no reset
+		 * pulse, no register write: the amplifiers stay in their reset-default power-down. */
+		bool driven = false;
 		for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
-			WUJI_LOG("audio amp %#x: next: TLMM reset pin GPIO %u (read)\n", wa_addr[i], wa_reset[i]);
-			IOSleep(1200);
-			uint32_t io = 0;
-			const uint32_t ctl = wuji_audio_gpio_read(wa_reset[i], &io);
-			native_audio_amps[i][1] = ctl << 8 | (io & 0xffu);
-			WUJI_LOG("audio amp %#x: reset GPIO %u control %#x io %#x\n", wa_addr[i], wa_reset[i], ctl, io);
+			if (ctl[i] == 0xffffffffu || ((ctl[i] >> 2) & 0xfu) != 0) {
+				WUJI_LOG("audio amp %#x: look: reset GPIO %u not a GPIO (or not read): left alone\n", wa_addr[i], wa_reset[i]);
+			} else if ((ctl[i] & (1u << 9)) && (io[i] & 2u)) {
+				WUJI_LOG("audio amp %#x: look: reset GPIO %u already released (output high)\n", wa_addr[i], wa_reset[i]);
+			} else {
+				wuji_audio_gpio(wa_reset[i], 0, 0, 2, 1);
+				driven = true;
+			}
 		}
+		if (driven) delay(5000);   /* aw882xx_hw_reset waits 2 ms after the release */
+	} else {
 		/* The rails (votes add to whatever holds them; L12B_E0 has a boot proxy consumer), then the reset as Awinic's driver. */
 		/* review: each rail at its own DT voltage. L1G_E0 is a fixed 1.2 V rail (regulator-min = max = 0x124f80): the draft's
 		 * 1800 mV would have over-volted it and every other consumer on it. */
@@ -118,13 +145,13 @@ wuji_audio_amp_probe(void)
 		if (!err) (void)aw_read(i, AW_SYSST, &st);
 		native_audio_amps[i][0] = (uint32_t)wa_addr[i] << 16 | id;
 		native_audio_amps[i][2] = st;
-		WUJI_LOG("audio amp %#x: id %#06x sysst %#06x (%d)\n", wa_addr[i], id, st, err);
+		WUJI_LOG("audio amp %#x: id %#06x (Android: aw_pid_2418) sysst %#06x (%d)\n", wa_addr[i], id, st, err);
 		if (!err) wa_present |= 1u << i;
 		else native_audio_stats[13] = native_audio_stats[13] + 1;
 	}
 	native_audio_stats[6] = (int32_t)wa_present;
-	/* The look mode is done with the bus: its GPII given back and our clock votes taken back (the speaker path keeps it open for
-	 * wuji_audio_amp_power). */
+	/* The look mode is done with the bus: SE4 unmapped and our clock votes taken back (the speaker path keeps it open for
+	 * wuji_audio_amp_power). The reset pins stay released. */
 	if (look) wuji_audio_i2c_close();
 	return wa_present;
 }

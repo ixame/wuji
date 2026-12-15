@@ -9,11 +9,12 @@
 //   WUJI_F_DPU_SCANOUT            0x00080000  zero-copy scanout: the display's own apps SMMU bank gets 4K stage-1 tables (panel memory
 //                                             one to one + 32 MiB surface slots at 0x80000000), frames are flipped on the pipes
 //   WUJI_F_DPU_NOFENCE            0x00100000  diagnostic: flip without waiting for the GPU fence (expect top-of-screen flicker, pudding m7)
-//   WUJI_F_DPU_PANEL120           0x00200000  when the measured tear-effect rate is about 60 Hz, send the panel's 120 Hz timing switch
-//                                             (DT timing@0: DCS FE 00, 2F 07) once through DSI0's command DMA
+//   WUJI_F_DPU_PANEL120           0x00200000  120 Hz content: INTF1 autorefresh frame count 2 -> 1 (a transfer at every tear effect; the
+//                                             panel's TE is already ~120 Hz), TE gated as Linux dpu_hw_intf_disable_autorefresh, the
+//                                             INTF1 frame counter counted before and after, the old value put back without a gain
 //
 // Reused code (cited at each place): UniXNU-pudding scripts/pudding_dpu.c (SM8850 DPU probe and scanout), UniXNU-data-a-live
-// wsl/pandora_dpu.c (command mode with autorefresh, tear block, interrupt layout), kits/wuji WujiBacklight.cpp (DSI0 command DMA).
+// wsl/pandora_dpu.c (command mode with autorefresh, tear block, interrupt layout), mainline Linux dpu1 dpu_hw_intf.c (autorefresh).
 #ifndef WUJI_DPU_H
 #define WUJI_DPU_H
 #include <stdint.h>
@@ -44,7 +45,7 @@ bool wuji_dpu_panel(void);
 bool wuji_dpu_wait(uint32_t iova, uint32_t limit_ms);
 bool wuji_dpu_ready(void);
 bool wuji_dpu_on_panel(void);
-// Measured tear-effect rate (Hz), 0 before the survey or when no TE was seen.
+// Measured transfer rate (Hz: tear line restarts, one per autorefresh transfer), 0 before the survey or when none was seen.
 uint32_t wuji_dpu_te_hz(void);
 // [0] flips, [1] latches, [2] latch total us, [3] latch max us, [4] wait timeouts, [5] SMMU faults, [6] maps, [7] map failures.
 void wuji_dpu_counts(uint64_t out[8]);

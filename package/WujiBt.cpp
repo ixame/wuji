@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// wuji Bluetooth, milestone 2 (wuji-f bit 0x80): the official QcaBluetooth core brings the controller up (qbt_create and
-// qbt_boot_variant: Linux btqca.c qca_read_soc_version, rampatch and NVM download, HCI_Reset, BD address) over this board's UART.
+// wuji Bluetooth, milestone 3 (wuji-f bit 0x80): the official QcaBluetooth core brings the controller up (qbt_create and
+// qbt_boot_variant: Linux btqca.c qca_read_soc_version, the peripheral and 0xfc48 switch to 3.2 Mbaud, rampatch and NVM download,
+// HCI_Reset, BD address) over this board's UART, then reads the local version and BD_ADDR through qbt's host path.
 // Nothing here runs while the bit is clear, nor while Wi-Fi (wuji-f 0x2) is on: both radios vote the same WCN rails
 // and RF clock on apps RSC DRV 2 under separate locks until one WCN power owner exists (sheng WcnPower.h shape). One kernel
 // thread, polled FIFO mode, no interrupts, no DMA, no SMMU: QcaBluetooth's qbt_geni (DMA, IRQ 619, wake TLMM 27, the QUP 3
@@ -84,10 +85,12 @@ constexpr unsigned kSwCtrl = 18, kCts = 24, kRts = 25, kTx = 26, kRx = 27;
 // after msm_mux_gpio, so 1 (kaanapali.dtsi qup_uart18_default / _cts_rts use function "qup3_se5").
 constexpr unsigned kUartFunc = 1;
 // Both rates of the controller's life are checked in loopback before it is powered: 115200 (its start-up rate) and 3.2 Mbaud
-// (kaanapali-mtp.dts max-speed). This milestone boots at 115200, the rate the SM8850 Linux pin measured the BRAHMA download at
-// without its peripheral baud handshake (btqca.c comment at the TLV loop; hci_qca.c keeps IBS off there); 3.2 Mbaud goes
-// through qbt_boot_variant's peri_baud path once 115200 works.
-constexpr uint32_t kInitBaud = 115200, kOperBaud = 3200000, kBootBaud = kInitBaud;
+// (kaanapali-mtp.dts / kaanapali-oneplus-infiniti-common.dts max-speed; sheng and aston BluetoothProbe.cpp qbt_boot(.., 3200000)).
+// The boot asks for 3.2 Mbaud: qbt_boot_variant's peri_baud path is hci_qca.c qca_setup at the SM8850 Linux pin (version read at
+// 115200, qca_peri_set_baudrate, qca_set_speed(QCA_OPER_SPEED), then the download at the operating rate; apfs-112's 299 KB
+// rampatch took 28 s at 115200). A failed 3.2 Mbaud boot is retried once at 115200 after a power cycle (restart()), as
+// qca_setup retries after qca_power_off; apfs-112 booted at 115200.
+constexpr uint32_t kInitBaud = 115200, kOperBaud = 3200000;
 constexpr unsigned kStartDelayS = 60;   // after the touch thread's RPMh vote (it starts 20 s in)
 constexpr unsigned kOversampling = 16;  // qcom_geni_serial.c on QUP >= 2.5 (checked in run())
 
@@ -123,6 +126,9 @@ struct Bt {
     uint64_t hostBytes;
     uint8_t rx[256];        // FIFO bytes not yet taken by qbt_receive (or the loopback pattern)
     unsigned rxLength;
+    uint16_t hciWant;       // opcode hci() waits for; qReceive keeps its Command Complete/Status in hciEvent (H4 type first)
+    uint8_t hciEvent[16];
+    unsigned hciLength;
 };
 Bt *gBt;
 uint32_t gStarted;
@@ -659,15 +665,33 @@ void qPump(void *) {
     b.rxLength -= (unsigned)used;
 }
 // No interrupt wakes this thread: it polls at most 1 ms apart (the RX FIFO holds 192 bytes, 16 ms at 115200; RFR holds the
-// controller beyond that).
+// controller beyond that). A TX chunk on the wire stands in for qbt_geni's TX-done interrupt: the wait ends after its wire time
+// (the FIFO words + the shift register, 10 bits a byte), so at 3.2 Mbaud a 188-byte chunk costs 0.6 ms rather than a 1 ms tick.
 void qWait(void *, uint64_t deadline) {
     const uint64_t t = nowNs();
     if (deadline <= t) return;
-    if (deadline - t >= 1000000ull) IOSleep(1);
-    else IODelay((uint32_t)((deadline - t) / 1000) + 1);
+    uint64_t left = deadline - t;
+    if (gBt->baud && !txDrained()) {
+        const uint64_t wire = ((se(TX_FIFO_STATUS) & 0xfffffffu) + 1) * 40ull * 1000000000ull / gBt->baud;
+        if (wire < left) left = wire;
+    }
+    if (left >= 1000000ull) IOSleep(1);
+    else IODelay((uint32_t)(left / 1000) + 1);
 }
-// Host side: no UART.SK transport in this milestone (qbt_transport.c comes with bluetoothd); events after start-up are counted.
-size_t qReceive(void *, const uint8_t *, size_t n) {gBt->hostBytes += n; return n;}
+// Host side: no UART.SK transport in this milestone (qbt_transport.c comes with bluetoothd); packets after start-up are counted,
+// and the event hci() waits for is kept. qbt delivers an event whole: 04, then Command Complete (0e len ncmd opcode status ..)
+// or Command Status (0f len status ncmd opcode).
+size_t qReceive(void *, const uint8_t *p, size_t n) {
+    Bt &b = *gBt;
+    b.hostBytes += n;
+    if (b.hciWant && n >= 7 && p[0] == 4 &&
+        ((p[1] == 0x0e && (p[4] | p[5] << 8) == b.hciWant) || (p[1] == 0x0f && (p[5] | p[6] << 8) == b.hciWant))) {
+        b.hciLength = n < sizeof(b.hciEvent) ? (unsigned)n : (unsigned)sizeof(b.hciEvent);
+        memcpy(b.hciEvent, p, b.hciLength);
+        b.hciWant = 0;
+    }
+    return n;
+}
 int qFirmware(void *, const char *name, const uint8_t **data, size_t *size) {
     uint8_t *bytes = nullptr;
     const int e = wuji_qcabt_firmware_read(name, &bytes, size);
@@ -693,6 +717,113 @@ bool address(uint8_t out[6]) {
 
 // ---- controller ----
 
+// sheng powerOn: UART pins as GPIOs with Android's default pulls (CTS none, RTS down, TX up, RX down) while BT_EN moves, then the
+// qup3_se5 function with the active pulls (RX none).
+void pinsGpio() {
+    gpio(gBt->pin[1], 0, 0, 2, -1); gpio(gBt->pin[2], 0, 1, 2, -1); gpio(gBt->pin[3], 0, 3, 2, -1); gpio(gBt->pin[4], 0, 1, 2, -1);
+}
+void pinsUart() {
+    gpio(gBt->pin[1], kUartFunc, 0, 2, -1); gpio(gBt->pin[2], kUartFunc, 1, 2, -1); gpio(gBt->pin[3], kUartFunc, 3, 2, -1);
+    gpio(gBt->pin[4], kUartFunc, 0, 2, -1);
+}
+// hci_qca.c qca_setup's retry (qca_power_off, the port reopened at the init speed, qca_power_on): engine stopped, pins as GPIOs,
+// BT_EN low 100 ms, the host back at 115200 with flow control, BT_EN high, settle, UART function, RX on. Every region is mapped.
+int restart() {
+    Bt &b = *gBt;
+    if (stopEngine()) return -EIO;
+    b.rxLength = 0;
+    pinsGpio();
+    if (btEnable(false)) return -EIO;
+    IOSleep(100);
+    if (setClock(kInitBaud) || qFlow(nullptr, true) || btEnable(true)) return -EIO;
+    IOSleep(100);
+    pinsUart();
+    rxStart();
+    IOSleep(20);
+    (void)rxPoll();
+    b.rxLength = 0;
+    return 0;
+}
+int boot(uint32_t baud, const uint8_t bd[6]) {
+    Bt &b = *gBt;
+    // Peach / BRAHMA: the SM8850 Linux pin's firmware-name (Xlie 0eca928 kaanapali-oneplus-infiniti-common.dts) with the TLV
+    // rampatch, and its peripheral baud handshake (patches/QcaBluetooth/0001).
+    static const char kRampatch[] __attribute__((section("__DATA_CONST,__const"))) = "brhbtfw20.tlv";
+    static const char kNvm[] __attribute__((section("__DATA_CONST,__const"))) = "brhbtnv20";
+    static const struct qbt_variant peach __attribute__((section("__DATA_CONST,__const"))) = {kRampatch, kNvm, true};
+    wuji_bt_stats[5] = 1;
+    const uint64_t start = nowNs();
+    const int e = qbt_boot_variant(b.core, baud, bd, &peach);
+    const uint64_t ms = (nowNs() - start) / 1000000ull;
+    struct qbt_info info;
+    struct qbt_stats stats;
+    qbt_get_info(b.core, &info);
+    qbt_get_stats(b.core, &stats);
+    wuji_bt_stats[5] = e; wuji_bt_stats[6] = (int32_t)info.soc; wuji_bt_stats[7] = (int32_t)info.product;
+    WUJI_LOG("wuji bt: qbt_boot %u baud -> %d in %llu ms: state %u product %#x soc %#x rom %#x patch %#x firmware '%s' baud %u\n",
+             baud, e, ms, info.state, info.product, info.soc, info.rom, info.patch, info.firmware, info.baud);
+    WUJI_LOG("wuji bt: qbt stats: tx %llu rx %llu commands %llu timeouts %llu malformed %llu unmatched %llu tlv %llu/%llu final %#llx "
+             "hw errors %llu (last %#llx); refused writes %u, s_errors %#x\n", stats.tx_bytes, stats.rx_bytes, stats.commands,
+             stats.timeouts, stats.malformed, stats.unmatched_events, stats.tlv_acks, stats.tlv_sent, stats.tlv_final_status,
+             stats.hardware_errors, stats.last_hardware_error, b.refused, b.sErrors);
+    return e;
+}
+// One HCI command through qbt's host path (qbt_set_service, qbt_transmit, qbt_step; the reply reaches qReceive), the way the
+// UART.SK transport will send bluetoothd's: qbt wakes the controller first when IBS is armed (3.2 Mbaud). 0 with a Command
+// Complete of status 0 in hciEvent and at least need bytes; 2 s at most.
+int hci(uint16_t op, unsigned need) {
+    Bt &b = *gBt;
+    const uint8_t cmd[4] = {1, (uint8_t)op, (uint8_t)(op >> 8), 0};
+    b.hciLength = 0; b.hciWant = op;
+    int e = qbt_transmit(b.core, cmd, sizeof(cmd));
+    const uint64_t end = nowNs() + 2000000000ull;
+    while (!e && b.hciWant) {
+        qPump(nullptr);
+        qbt_step(b.core);
+        struct qbt_info info;
+        qbt_get_info(b.core, &info);
+        const uint64_t t = nowNs();
+        if (info.state == 3) e = info.error ? info.error : -EIO;
+        else if (b.hciWant && t >= end) e = -ETIMEDOUT;
+        else if (b.hciWant) {
+            uint64_t next = qbt_deadline(b.core);
+            if (!next || next > t + 1000000ull) next = t + 1000000ull;   // qbt run(): QBT_TX_POLL while bytes wait
+            qWait(nullptr, next);
+        }
+    }
+    b.hciWant = 0;
+    if (!e && (b.hciEvent[1] != 0x0e || b.hciEvent[6])) e = -EIO;   // Command Status, or a nonzero status
+    if (!e && b.hciLength < need) e = -EMSGSIZE;
+    if (e) WUJI_LOG("wuji bt: HCI %#06x -> %d (event %u bytes: %02x %02x .. status %02x)\n", op, e, b.hciLength, b.hciEvent[1],
+                    b.hciEvent[2], b.hciEvent[1] == 0x0f ? b.hciEvent[3] : b.hciEvent[6]);
+    return e;
+}
+// Linux hci_core's first reads after the vendor setup (hci_init1: Read Local Version Information, Read BD_ADDR). BD_ADDR comes
+// back little-endian; it should be the address qca_set_bdaddr wrote.
+int hciReads(const uint8_t bd[6]) {
+    Bt &b = *gBt;
+    qbt_set_service(b.core, true);
+    int e = hci(0x1001, 15);
+    const uint8_t *r = b.hciEvent + 7;
+    if (!e)
+        WUJI_LOG("wuji bt: HCI local version: hci %u revision %#x lmp %u subversion %#x manufacturer %#x\n", r[0], r[1] | r[2] << 8,
+                 r[3], r[6] | r[7] << 8, r[4] | r[5] << 8);
+    int e2 = hci(0x1009, 13);
+    if (!e2) {
+        bool match = true;
+        for (unsigned i = 0; i < 6; i++) match &= r[5 - i] == bd[i];
+        WUJI_LOG("wuji bt: HCI BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x, matches the address set %d\n", r[5], r[4], r[3], r[2], r[1], r[0],
+                 match);
+        if (!match) e2 = -EIO;
+    }
+    qbt_set_service(b.core, false);
+    struct qbt_stats stats;
+    qbt_get_stats(b.core, &stats);
+    WUJI_LOG("wuji bt: HCI reads -> %d/%d (wake ind %llu, wake ack %llu, sleep ind %llu, wake retries %llu, malformed %llu)\n", e, e2,
+             stats.wake_ind, stats.wake_ack, stats.sleep_ind, stats.wake_retries, stats.malformed);
+    return e ? e : e2;
+}
+
 int controller() {
     Bt &b = *gBt;
     uint8_t bd[6];
@@ -704,25 +835,16 @@ int controller() {
     if (!b.core) return -ENOMEM;
     // The firmware is read during qca_uart_setup; the Data addon is normally mounted long before this thread gets here.
     if (wuji_qcabt_firmware_wait(30)) WUJI_LOG("wuji bt: Data addon not mounted: the firmware reads will fail (EAGAIN)\n");
-    // Peach / BRAHMA: the SM8850 Linux pin's firmware-name (Xlie 0eca928 kaanapali-oneplus-infiniti-common.dts) with the TLV
-    // rampatch, and its peripheral baud handshake (patches/QcaBluetooth/0001).
-    static const char kRampatch[] __attribute__((section("__DATA_CONST,__const"))) = "brhbtfw20.tlv";
-    static const char kNvm[] __attribute__((section("__DATA_CONST,__const"))) = "brhbtnv20";
-    static const struct qbt_variant peach __attribute__((section("__DATA_CONST,__const"))) = {kRampatch, kNvm, true};
-    wuji_bt_stats[5] = 1;
-    const int e = qbt_boot_variant(b.core, kBootBaud, bd, &peach);
-    struct qbt_info info;
-    struct qbt_stats stats;
-    qbt_get_info(b.core, &info);
-    qbt_get_stats(b.core, &stats);
-    wuji_bt_stats[5] = e; wuji_bt_stats[6] = (int32_t)info.soc; wuji_bt_stats[7] = (int32_t)info.product;
-    WUJI_LOG("wuji bt: qbt_boot %u baud -> %d: state %u product %#x soc %#x rom %#x patch %#x firmware '%s' baud %u\n", kBootBaud,
-             e, info.state, info.product, info.soc, info.rom, info.patch, info.firmware, info.baud);
-    WUJI_LOG("wuji bt: qbt stats: tx %llu rx %llu commands %llu timeouts %llu malformed %llu unmatched %llu tlv %llu/%llu final %#llx "
-             "hw errors %llu (last %#llx); refused writes %u, s_errors %#x\n", stats.tx_bytes, stats.rx_bytes, stats.commands,
-             stats.timeouts, stats.malformed, stats.unmatched_events, stats.tlv_acks, stats.tlv_sent, stats.tlv_final_status,
-             stats.hardware_errors, stats.last_hardware_error, b.refused, b.sErrors);
-    return e;
+    int e = boot(kOperBaud, bd);
+    if (e) {
+        WUJI_LOG("wuji bt: %u baud boot failed (%d): power cycle, then %u baud\n", kOperBaud, e, kInitBaud);
+        const int r = restart();
+        if (r) {WUJI_LOG("wuji bt: restart -> %d\n", r); return e;}
+        e = boot(kInitBaud, bd);
+    }
+    if (e) return e;
+    wuji_bt_stats[0] = 10;
+    return hciReads(bd);
 }
 
 int run() {
@@ -775,7 +897,7 @@ int run() {
     // sheng powerOn: UART pins as GPIOs with Android's default pulls, BT_EN low 100 ms, high, settle, then the UART function with
     // the active pulls.
     NEXT("UART pins as GPIOs", kTlmm + 0x1000ull * kCts);
-    gpio(b.pin[1], 0, 0, 2, -1); gpio(b.pin[2], 0, 1, 2, -1); gpio(b.pin[3], 0, 3, 2, -1); gpio(b.pin[4], 0, 1, 2, -1);
+    pinsGpio();
     NEXT("BT_EN low (SPMI writes)", kBtEnPpid);
     if (btEnable(false)) return fail(8);
     IOSleep(100);
@@ -786,8 +908,7 @@ int run() {
     wuji_bt_stats[0] = 8;
     pinsDump(1);   // GPIO 18 (SW_CTRL) input high once the controller is up
     NEXT("UART pins to qup3_se5 (function 1)", kTlmm + 0x1000ull * kCts);
-    gpio(b.pin[1], kUartFunc, 0, 2, -1); gpio(b.pin[2], kUartFunc, 1, 2, -1); gpio(b.pin[3], kUartFunc, 3, 2, -1);
-    gpio(b.pin[4], kUartFunc, 0, 2, -1);
+    pinsUart();
     pinsDump(2);
     rxStart();
     IOSleep(20);
@@ -799,10 +920,10 @@ int run() {
     seDump(2);
     pinsDump(3);
     rxStop();
-    WUJI_LOG("wuji bt: milestone 2 -> %d (rx %u bytes, host %llu bytes, s_errors %#x); controller left powered\n", err, b.rxTotal,
-             b.hostBytes, b.sErrors);
-    if (err) return fail(9);
-    wuji_bt_stats[0] = 10;
+    WUJI_LOG("wuji bt: milestone 3 -> %d at %u baud (rx %u bytes, host %llu bytes, s_errors %#x); controller left powered\n", err,
+             b.baud, b.rxTotal, b.hostBytes, b.sErrors);
+    if (err) return wuji_bt_stats[0] == 10 ? fail(10) : fail(9);
+    wuji_bt_stats[0] = 11;
     return 0;
 }
 

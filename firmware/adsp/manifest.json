@@ -1,0 +1,260 @@
+{
+  "repository": null,
+  "commit": null,
+  "source": "/vendor/firmware_mnt/image",
+  "prefix": "firmware/qcom/adsp",
+  "consumer": "package/WujiAudioPas.c (/private/var/ngpu/firmware/qcom/adsp/<name>)",
+  "files": {
+    "adsp.b00": {
+      "bytes": 1812,
+      "sha256": "56deafc2e420fe4569bc4d9d63b27451a58347fde2125a2296f44b0281c59517"
+    },
+    "adsp.b01": {
+      "bytes": 21120,
+      "sha256": "1d860912c7d32fe21a51792c36bc412e579fb8395b838c9eb5e24c6f13ef8133"
+    },
+    "adsp.b02": {
+      "bytes": 39948,
+      "sha256": "35c98bd75a5aa76716a18c1e00f5087e2f0ee53d8004e339e6ff8d4d9217c76f"
+    },
+    "adsp.b03": {
+      "bytes": 131072,
+      "sha256": "b7b6b3814cdc56dadee7f5710a19ba143f7d52e3821dda9182a19d59e32fd4de"
+    },
+    "adsp.b04": {
+      "bytes": 33352,
+      "sha256": "8767efb42504086de5c6faef34845044b0c05941d0058762c1b37c9baf267214"
+    },
+    "adsp.b05": {
+      "bytes": 76040,
+      "sha256": "086382dcde8234b6c0ba1230758be955342af5831785cbe2e9ca27cee29bebea"
+    },
+    "adsp.b06": {
+      "bytes": 950272,
+      "sha256": "05ece77fd1189f584cb680c0c44acf624408f1d6a8983cbc55944748ea2c5081"
+    },
+    "adsp.b07": {
+      "bytes": 364,
+      "sha256": "ffc7a4135057854d7ddd146abf51799201e58456b12fd0cd9427b542bd57848b"
+    },
+    "adsp.b08": {
+      "bytes": 9332,
+      "sha256": "862cc28f99c54a7229f7e62907401cb63866c7b8cf3260987c66f4823fdabf57"
+    },
+    "adsp.b09": {
+      "bytes": 3282316,
+      "sha256": "0e298fff243d4eeed10f16f359b61b326f75a7e44abf3d6e422067d43fea8dc6"
+    },
+    "adsp.b10": {
+      "bytes": 263092,
+      "sha256": "df7091059fd8530b1312b98c3be6c59e944d1c59fb89b4040aa21c164334cf65"
+    },
+    "adsp.b11": {
+      "bytes": 2712,
+      "sha256": "8e828bf3ed38996e3673af041b427292bca3815a128b102fe41edbb9b6b5dcdc"
+    },
+    "adsp.b12": {
+      "bytes": 17040,
+      "sha256": "4f8593f675a0d8fd9df5a652f48b93534135355e2487916e595a9e1cd476f87b"
+    },
+    "adsp.b13": {
+      "bytes": 3892,
+      "sha256": "15a56a1d5536bab09f64ef6e92f91ac5d4dcd91fcc4e49b57635af09a028cd84"
+    },
+    "adsp.b14": {
+      "bytes": 273128,
+      "sha256": "0b2c833a0a4f5b1afa75b8eb33688816a5b2bd025b9a0b498fb7a1ebcca1ec1c"
+    },
+    "adsp.b15": {
+      "bytes": 171712,
+      "sha256": "45a9eb95d87468f69ceaf3355c4e2dcbb8dd99fd8d8e546ecd0f10a61fdc7ec9"
+    },
+    "adsp.b16": {
+      "bytes": 32768,
+      "sha256": "f4760deb732d18c2a3bd99e56afd00143facf55dcf3af06973961565ab639c86"
+    },
+    "adsp.b17": {
+      "bytes": 82605,
+      "sha256": "ede841d208ac7183d345c08ff39e0ae7ce084e2bb09bd8c1a336ebc353bbd436"
+    },
+    "adsp.b18": {
+      "bytes": 82,
+      "sha256": "47bd11377485acb83ae688247cb8dc9ad61c3c1712c2a02a533d7bfe83ce8544"
+    },
+    "adsp.b19": {
+      "bytes": 4096,
+      "sha256": "0bdf8bd3ed6ca76b3d227f648b581b020ae5708e2bed17a59d6729bce4c13a55"
+    },
+    "adsp.b20": {
+      "bytes": 53248,
+      "sha256": "ae0bdefd3846a8c1c7534c5ea18122f2a1ede633bf72caca35fdfce284ec5e24"
+    },
+    "adsp.b21": {
+      "bytes": 65536,
+      "sha256": "a19161e5d611b4970f66ac677ace5c686a9c2becfd5570fe1b7c589a94b1f51b"
+    },
+    "adsp.b22": {
+      "bytes": 1448188,
+      "sha256": "a15112212722e7bf1cfa34e512f846e29c287aafb40269701cd88fd3282a9464"
+    },
+    "adsp.b23": {
+      "bytes": 23292,
+      "sha256": "9b12ed4c25c29382fdc1b088e65f3a10a6de0653a2882cb892af5b75ff100742"
+    },
+    "adsp.b24": {
+      "bytes": 20,
+      "sha256": "271c5783def587733c57edd67523fd9890a97b12fd2ee0ad4237226454bb6b85"
+    },
+    "adsp.b25": {
+      "bytes": 42245,
+      "sha256": "71eaafa1d854c93251d53542b790b7052c07573459170d9c1a5fc6f61d3f7611"
+    },
+    "adsp.b26": {
+      "bytes": 1044480,
+      "sha256": "329a2780ab1e2bfb6a98d2b832017c5727951b088c3902396ba39d9e0554f61c"
+    },
+    "adsp.b27": {
+      "bytes": 3747476,
+      "sha256": "ce151777a2aa29fed403c94fc90616ab300ba97ae9855371d549278bf9abbc3f"
+    },
+    "adsp.b28": {
+      "bytes": 2461700,
+      "sha256": "f7434938934517834421933fead4bd8aac772c6e448dff966b158b4e9781397d"
+    },
+    "adsp.b30": {
+      "bytes": 29812,
+      "sha256": "9e7d059c20f7c7d609a9381a2c197bf4b4883f8955dc0d48607ff941671896da"
+    },
+    "adsp.b31": {
+      "bytes": 10940,
+      "sha256": "d2e760a935873cfcd593cd6070e4cc2b279d33c49b9e53802ecc8001aa2db81e"
+    },
+    "adsp.b32": {
+      "bytes": 39176,
+      "sha256": "c589ac568e437fca42d23bc9446e6837be7598fc008910727eb7bd812b45ace1"
+    },
+    "adsp.b33": {
+      "bytes": 451724,
+      "sha256": "3c31a4b5b2530544ee5f3523ffece8be6a1b8400f68413e1359766b08a49758d"
+    },
+    "adsp.b34": {
+      "bytes": 194937,
+      "sha256": "c5a400f4e536e6b2ebd097b90794bc2d66d470c78b654a3de77c1e965370b38e"
+    },
+    "adsp.b35": {
+      "bytes": 170388,
+      "sha256": "a19849247ce79e61d6448f6c1110a96aee4c40f288458f0ce49b81fd3051b6aa"
+    },
+    "adsp.b36": {
+      "bytes": 154964,
+      "sha256": "564676842024c05bf5f47614d25e93e37395c1c0b0790027d16e54c2e2f796c8"
+    },
+    "adsp.b37": {
+      "bytes": 19868,
+      "sha256": "14b5aa5e0fcd207dd11079f508d8357f38f2164fc16c6e25e0254feb10c70e7b"
+    },
+    "adsp.b38": {
+      "bytes": 8056,
+      "sha256": "228ddff9d5c9a824fb407879ab2d38310f3ea664ae85c256491f61803f11dd23"
+    },
+    "adsp.b39": {
+      "bytes": 19096,
+      "sha256": "1f24a8e3c5db190e3306120ab4a9d26dd146aa58e43b58d9394cb37be3567ed3"
+    },
+    "adsp.b40": {
+      "bytes": 60232,
+      "sha256": "68facc068f9dd3e412a009921ad02bd627abc11f96766461bf47ae1dfaac60d1"
+    },
+    "adsp.b41": {
+      "bytes": 68932,
+      "sha256": "1dca94a3bf4fe477ef86ffe7cca97aa005d3dc6b187ff41978d91b81d55e37a6"
+    },
+    "adsp.b42": {
+      "bytes": 745472,
+      "sha256": "7a382a11dab403b51b7706606a6becbaccbf6493fccc0ec4a6e2908cbcb895ca"
+    },
+    "adsp.b43": {
+      "bytes": 6817396,
+      "sha256": "60bace5dc270d9857a82d0bf32dfadda6d58ab63bb6600073ea4352bb7599070"
+    },
+    "adsp.b44": {
+      "bytes": 262152,
+      "sha256": "1c6460f5ca54a77d9d5896ac59e09ce17447c6a6916d7fee188987f3f4acae8e"
+    },
+    "adsp.b45": {
+      "bytes": 20,
+      "sha256": "271c5783def587733c57edd67523fd9890a97b12fd2ee0ad4237226454bb6b85"
+    },
+    "adsp.b46": {
+      "bytes": 62924,
+      "sha256": "b6be6fb4e3ed0ce8cfce69df0f1c6f40cc175c9d1e1b440fa456b4ce1bd7e1a7"
+    },
+    "adsp.b47": {
+      "bytes": 27284,
+      "sha256": "eca4bfc57657c556c9be6203ddd268317ddb8d54e27da657efffba22b6ca97ff"
+    },
+    "adsp.b48": {
+      "bytes": 32176,
+      "sha256": "06aaa7bafce9d4ce919b445f7990a9ee5a098b3722e128cbe82edb86ad912d31"
+    },
+    "adsp.b49": {
+      "bytes": 523732,
+      "sha256": "32faf3213ad33c5798bc851d7866182499a239a959437d35cff878d373c9e1e3"
+    },
+    "adsp.b50": {
+      "bytes": 10732,
+      "sha256": "cd279bda2386f105584ff36a6b10971c3c85ff2332d4f6c0a1d481f41ba731d8"
+    },
+    "adsp.b51": {
+      "bytes": 78680,
+      "sha256": "5f2dcc8b0ab8f8f5aa5d99faf4035ea44c4d6f22fbb9cd2e417e9d7c1c3b0204"
+    },
+    "adsp.b52": {
+      "bytes": 529176,
+      "sha256": "21f380208819dc5b3d812a95476485f3195c2a4080610a6d73cf1d3bd7422b63"
+    },
+    "adsp.b54": {
+      "bytes": 7996,
+      "sha256": "f16bb0b57d0988237eb768d0332e5fc08c8e02fd49d49ec0e16514bdaba28340"
+    },
+    "adsp.mdt": {
+      "bytes": 9808,
+      "sha256": "190c2e86f70e6930e3757dd682c3ffd29183ebc92c1aae4f0915c319a9d333ed"
+    },
+    "adsp_dtb.b00": {
+      "bytes": 148,
+      "sha256": "f5a6ec0bbcc8f6ac143f36720ab81688cb5db22a76e90da2dbdc461d63f9a5b8"
+    },
+    "adsp_dtb.b01": {
+      "bytes": 177304,
+      "sha256": "34090a63b0dac5ec2c45672a34c98275871350b9a89e2da3fd24db7ac28d2c58"
+    },
+    "adsp_dtb.b02": {
+      "bytes": 4096,
+      "sha256": "03e6d369a562ddf558522583de937c63edf914a73fedd8858fe87b2bb06f3954"
+    },
+    "adsp_dtb.mdt": {
+      "bytes": 4244,
+      "sha256": "4ea26bc8d5ddd843526d5fdb6465d9442e78dee2018e06ec3606aaac74cad0bb"
+    }
+  },
+  "not_staged": {
+    "adspr.jsn": {
+      "bytes": 513,
+      "sha256": "66ce8531efb7979d234e0f0eabbe18d038ac97da771a8a194f613df8f0724e81"
+    },
+    "adsps.jsn": {
+      "bytes": 515,
+      "sha256": "12ac2f3ae8ced12aa4b06b3ab3a01bc4d8efe1c92ebea503c002f209a6ec176f"
+    },
+    "adspua.jsn": {
+      "bytes": 703,
+      "sha256": "982a99853495e34726b8e44697fdfad303334de0a67cbf6cde306c8f1731000b"
+    },
+    "adspuo.jsn": {
+      "bytes": 512,
+      "sha256": "92402f429bedf262f1ab4ea5b21a39b2f65ef52f1c46fb0e885a40b5ff442a4d"
+    }
+  },
+  "provenance": "Pulled read-only from the TB324ZC (wuji) stock Android modem partition (/vendor/firmware_mnt/image) on 2026-12-16. The ADSP has not been started on wuji with them yet. Never committed."
+}
