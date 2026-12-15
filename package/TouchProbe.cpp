@@ -28,6 +28,10 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include "WujiLog.h"
+extern "C" {
+#include "WujiTouchCore.h"
+}
 
 extern "C" {
 volatile int32_t wuji_touch_stats[8];   // [0] step (negative: failed), [1] SE fw, [2] IF_DISABLE, [3] DFS level, [4] detect tries
@@ -568,7 +572,6 @@ void (*volatile gSink)(void *);
 void *volatile gSinkContext;
 constexpr unsigned kMax = 10, kXUnits = 30480, kYUnits = 20320;
 unsigned gActive;
-int gPx[kMax], gPy[kMax];
 void publish(uint32_t mask, const int *px, const int *py) {
     unsigned count = 0;
     native_touch_seq = native_touch_seq + 1;
@@ -589,6 +592,7 @@ void publish(uint32_t mask, const int *px, const int *py) {
 // well under the threshold follow slow drift (1/64 per frame). A frame with more than 5 peaks is noise and is not published.
 struct Thp {unsigned thr, swap, flip, logs, sign;} gThp = {150, 0, 0, 0, 0};
 constexpr unsigned kCells = 28 * 44, kBaseFrames = 32;
+nvt_touch_core *gCore;   // WujiTouchCore.c's state (12 KB), allocated when the loop starts: kept out of the kernel's __DATA
 int32_t gBase[kCells];   // baseline x 64
 int16_t gDelta[kCells];
 unsigned gBaseCount;
@@ -632,86 +636,36 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
             gBase[i] += (raw * 64 - gBase[i]) / 64;
         }
     }
-#define THP(r, c) ((int)gDelta[(r) * cols + (c)])
-    const int thr = (int)gThp.thr;
-    // wuji: hysteresis. Peaks down to 2/3 of the threshold are found, a finger already down keeps any of them, a new one needs the full
-    // threshold (a finger that touched lightly broke its stroke under one threshold; the user: "touch is not reliable").
-    const int thrLow = thr * 2 / 3;
-    int found = 0, fx[kMax], fy[kMax], fv[kMax], lo = 0x7fff, hi = -0x8000;
-    for (unsigned r = 0; r < rows; r++) for (unsigned c = 0; c < cols; c++) {const int v = THP(r, c); if (v < lo) lo = v; if (v > hi) hi = v;}
+    // wuji: fingers from UniXNU-sheng's touch core (WujiTouchCore.c: steepest-ascent blobs, a centroid over each blob above 30 % of its
+    // peak, edge compensation, least-cost tracking, a two-frame onset, dropout grace and an adaptive low-pass filter), on the grid's
+    // real geometry: all 44 samples of a drive line at their own centres. Sample 43, the bottom edge in portrait, is a real line but
+    // the noisiest (apfs-47: every false peak left was there), so it counts half: a finger on the edge still reaches the down threshold.
+    if (!gCore) return;
+    int lo = 0x7fff, hi = -0x8000;
+    for (unsigned i = 0; i < kCells; i++) {
+        if (i % 44 == 43) gDelta[i] = (int16_t)(gDelta[i] / 2);
+        if (gDelta[i] < lo) lo = gDelta[i]; if (gDelta[i] > hi) hi = gDelta[i];
+    }
     wuji_touch_frames[2] = lo; wuji_touch_frames[3] = hi;
-    // apfs-47: once the line common mode was gone, every false peak left was in sample 43, the last of each drive line (an edge or
-    // dummy channel): no peak is taken there.
-    for (unsigned r = 0; r < rows && found < (int)kMax; r++) {
-        for (unsigned c = 0; c + 1 < cols && found < (int)kMax; c++) {
-            const int v = THP(r, c);
-            if (v < thrLow) continue;
-            bool peak = true; long sw = 0, sr = 0, sc = 0;
-            for (int dr = -1; dr <= 1; dr++) for (int dc = -1; dc <= 1; dc++) {
-                const int rr = (int)r + dr, cc = (int)c + dc;
-                if (rr < 0 || cc < 0 || rr >= (int)rows || cc >= (int)cols) continue;
-                int w = THP(rr, cc);
-                if (w > v || (w == v && (dr < 0 || (dr == 0 && dc < 0)))) peak = false;
-                w -= thrLow / 2;
-                if (w > 0) {sw += w; sr += (long)w * (2 * rr + 1); sc += (long)w * (2 * cc + 1);}
-            }
-            if (!peak || sw == 0) continue;
-            // Centre of the cell in 1/16 cell. Rows are the 28 drive lines, across the panel's short side (x, 1600 px); columns the 44
-            // samples along its long side (y, 2560 px). wuji-touch-swap=1 exchanges them, flip bit 0 mirrors x, bit 1 mirrors y.
-            // wuji: edge stretch. The first and the last real cell's centres (8 and (n - 1) * 16 + 8 sixteenths; the last column, sample
-            // 43, is the dummy channel and has no centre) map to the panel's edges: a finger centred on the outer cell is at the edge.
-            // Mapped from 0..n * 16 as before, the outer half cell of every side could not be reached, the bottom edge among them,
-            // where the Home swipe has to start (the user: no way back to the Home screen from an app).
-            long xc = sr * 8 / sw - 8, yc = sc * 8 / sw - 8; long xn = (long)rows - 1, yn = (long)cols - 2;
-            if (gThp.swap) {const long t = xc; xc = yc; yc = t; const long tn = xn; xn = yn; yn = tn;}
-            xc = xc < 0 ? 0 : xc > xn * 16 ? xn * 16 : xc;
-            yc = yc < 0 ? 0 : yc > yn * 16 ? yn * 16 : yc;
-            if (gThp.flip & 1u) xc = xn * 16 - xc;
-            if (gThp.flip & 2u) yc = yn * 16 - yc;
-            fx[found] = (int)(xc * kXUnits / (xn * 16));
-            fy[found] = (int)(yc * kYUnits / (yn * 16));
-            fv[found] = v;
-            if (gThp.logs < 40) {gThp.logs++; IOLog("wuji touch: peak cell %u,%u value %d -> %d,%d\n", r, c, v, fx[found], fy[found]);}
-            found++;
+    (void)rows; (void)cols;
+    struct nvt_contact out[kMax];
+    const int n = nvt_touch_process(gCore, gDelta, out, (int)kMax);
+    uint32_t mask = 0; int px[kMax], py[kMax];
+    for (int k = 0; k < n; k++) {
+        const int id = out[k].tracking_id - 1;
+        if (id < 0 || id >= (int)kMax) continue;
+        // Core y: across the short side (drive lines, 0..16000), x: along the long side (samples, 0..25600); HID x follows the
+        // short side (0..kXUnits), HID y the long side, as before. wuji-touch-flip bit 0 mirrors HID x, bit 1 HID y.
+        int hx = (int)((long)out[k].y * kXUnits / NVT_SHORT_AXIS_MAX), hy = (int)((long)out[k].x * kYUnits / NVT_LONG_AXIS_MAX);
+        if (gThp.flip & 1u) hx = (int)kXUnits - 1 - hx;
+        if (gThp.flip & 2u) hy = (int)kYUnits - 1 - hy;
+        px[id] = hx; py[id] = hy; mask |= 1u << id;
+        if (!(gActive & (1u << id)) && gThp.logs < 40) {
+            gThp.logs++;
+            WUJI_LOG("wuji touch: down %d at %d,%d px (peak %d, %d nodes)\n", id, out[k].y / 10, out[k].x / 10, out[k].peak, out[k].area);
         }
     }
-#undef THP
-    if (found > 5) {static unsigned noisy; if (noisy++ < 10) IOLog("wuji touch: %d peaks, delta %d..%d: noise, not published\n", found, lo, hi); found = 0;}
-    // Keep ids: each previous finger takes its nearest peak (within 1500 units), then new ids for the rest (pandora).
-    uint32_t mask = 0, used = 0; int px[kMax], py[kMax];
-    static uint8_t miss[kMax];
-    for (unsigned id = 0; id < kMax; id++) {
-        if (!(gActive & (1u << id))) continue;
-        int best = -1; long bd = 3800L * 3800L;   // pudding tc_thp_frame: 200 px (wuji 1600 px = 30480 units)
-        for (int k = 0; k < found; k++) {
-            if (used & (1u << k)) continue;
-            const long dx = fx[k] - gPx[id], dy = fy[k] - gPy[id], dd = dx * dx + dy * dy;
-            if (dd < bd) {bd = dd; best = k;}
-        }
-        if (best >= 0) {used |= 1u << best; mask |= 1u << id; px[id] = fx[best]; py[id] = fy[best]; miss[id] = 0;}
-        // wuji: a finger missing from one or two frames (about 4 ms each while touched) is held where it was, not lifted: one weak frame
-        // ended a swipe and the next frame began a new touch.
-        else if (++miss[id] <= 2) {mask |= 1u << id; px[id] = gPx[id]; py[id] = gPy[id];}
-    }
-    // wuji: a new finger is reported once a peak at the full threshold is seen in two frames in a row, near each other (one frame of
-    // noise made a tap: the user's false touches). The first sighting waits in pend.
-    static int pendX[kMax], pendY[kMax]; static unsigned pendN;
-    int nextX[kMax], nextY[kMax]; unsigned nextN = 0;
-    for (int k = 0; k < found; k++) {
-        if ((used & (1u << k)) || fv[k] < thr) continue;
-        bool seen = false;
-        for (unsigned j = 0; j < pendN && !seen; j++) {
-            const long dx = fx[k] - pendX[j], dy = fy[k] - pendY[j];
-            seen = dx * dx + dy * dy < 3800L * 3800L;
-        }
-        if (!seen) {nextX[nextN] = fx[k]; nextY[nextN] = fy[k]; nextN++; continue;}
-        for (unsigned id = 0; id < kMax; id++)
-            if (!(mask & (1u << id)) && !(gActive & (1u << id))) {mask |= 1u << id; px[id] = fx[k]; py[id] = fy[k]; miss[id] = 0; break;}
-    }
-    for (unsigned j = 0; j < nextN; j++) {pendX[j] = nextX[j]; pendY[j] = nextY[j];}
-    pendN = nextN;
     if (mask == 0 && gActive == 0) return;   // nothing down before or now: no report
-    for (unsigned id = 0; id < kMax; id++) if (mask & (1u << id)) {gPx[id] = px[id]; gPy[id] = py[id];}
     gActive = mask;
     publish(mask, px, py);
 }
@@ -724,11 +678,15 @@ void touchLoop() {
     PE_parse_boot_argn("wuji-touch-flip", &gThp.flip, sizeof(gThp.flip));
     PE_parse_boot_argn("wuji-touch-sign", &gThp.sign, sizeof(gThp.sign));
     IOLog("wuji touch: running, threshold %u swap %u flip %u\n", gThp.thr, gThp.swap, gThp.flip);
+    gCore = static_cast<nvt_touch_core *>(IOMallocZeroData(sizeof(nvt_touch_core)));
+    if (!gCore) IOLog("wuji touch: no memory for the touch core\n");
     uint64_t lastLog = mach_absolute_time(), twoSeconds; nanoseconds_to_absolutetime(2000ull * 1000 * 1000, &twoSeconds);
     // As pudding's loop: every frame the panel makes (120 Hz) while a finger is down or was within 150 ms, else a frame per 16 ms.
     uint64_t lastTouch = 0, recent; nanoseconds_to_absolutetime(150ull * 1000 * 1000, &recent);
     for (;;) {
-        if (!irqAsserted()) {IOSleep(4); continue;}
+        // wuji: while a finger is down (or was within 150 ms) the IRQ line is looked at every millisecond, not every 4: the panel makes
+        // a frame every 8.3 ms, and 4 ms of polling put up to half a frame of jitter on each report.
+        if (!irqAsserted()) {IOSleep(gActive || mach_absolute_time() - lastTouch < recent ? 1 : 4); continue;}
         unsigned n = 0;
         if (readFrame(frame, sizeof(frame), &n)) {wuji_touch_frames[1] = wuji_touch_frames[1] + 1; IOSleep(8); continue;}
         wuji_touch_frames[0] = wuji_touch_frames[0] + 1;
