@@ -634,7 +634,10 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
     }
 #define THP(r, c) ((int)gDelta[(r) * cols + (c)])
     const int thr = (int)gThp.thr;
-    int found = 0, fx[kMax], fy[kMax], lo = 0x7fff, hi = -0x8000;
+    // wuji: hysteresis. Peaks down to 2/3 of the threshold are found, a finger already down keeps any of them, a new one needs the full
+    // threshold (a finger that touched lightly broke its stroke under one threshold; the user: "touch is not reliable").
+    const int thrLow = thr * 2 / 3;
+    int found = 0, fx[kMax], fy[kMax], fv[kMax], lo = 0x7fff, hi = -0x8000;
     for (unsigned r = 0; r < rows; r++) for (unsigned c = 0; c < cols; c++) {const int v = THP(r, c); if (v < lo) lo = v; if (v > hi) hi = v;}
     wuji_touch_frames[2] = lo; wuji_touch_frames[3] = hi;
     // apfs-47: once the line common mode was gone, every false peak left was in sample 43, the last of each drive line (an edge or
@@ -642,25 +645,32 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
     for (unsigned r = 0; r < rows && found < (int)kMax; r++) {
         for (unsigned c = 0; c + 1 < cols && found < (int)kMax; c++) {
             const int v = THP(r, c);
-            if (v < thr) continue;
+            if (v < thrLow) continue;
             bool peak = true; long sw = 0, sr = 0, sc = 0;
             for (int dr = -1; dr <= 1; dr++) for (int dc = -1; dc <= 1; dc++) {
                 const int rr = (int)r + dr, cc = (int)c + dc;
                 if (rr < 0 || cc < 0 || rr >= (int)rows || cc >= (int)cols) continue;
                 int w = THP(rr, cc);
                 if (w > v || (w == v && (dr < 0 || (dr == 0 && dc < 0)))) peak = false;
-                w -= thr / 2;
+                w -= thrLow / 2;
                 if (w > 0) {sw += w; sr += (long)w * (2 * rr + 1); sc += (long)w * (2 * cc + 1);}
             }
             if (!peak || sw == 0) continue;
             // Centre of the cell in 1/16 cell. Rows are the 28 drive lines, across the panel's short side (x, 1600 px); columns the 44
             // samples along its long side (y, 2560 px). wuji-touch-swap=1 exchanges them, flip bit 0 mirrors x, bit 1 mirrors y.
-            long xc = sr * 8 / sw, yc = sc * 8 / sw; unsigned xn = rows, yn = cols;
-            if (gThp.swap) {const long t = xc; xc = yc; yc = t; xn = cols; yn = rows;}
-            if (gThp.flip & 1u) xc = (long)xn * 16 - xc;
-            if (gThp.flip & 2u) yc = (long)yn * 16 - yc;
-            fx[found] = (int)(xc * kXUnits / ((long)xn * 16));
-            fy[found] = (int)(yc * kYUnits / ((long)yn * 16));
+            // wuji: edge stretch. The first and the last real cell's centres (8 and (n - 1) * 16 + 8 sixteenths; the last column, sample
+            // 43, is the dummy channel and has no centre) map to the panel's edges: a finger centred on the outer cell is at the edge.
+            // Mapped from 0..n * 16 as before, the outer half cell of every side could not be reached, the bottom edge among them,
+            // where the Home swipe has to start (the user: no way back to the Home screen from an app).
+            long xc = sr * 8 / sw - 8, yc = sc * 8 / sw - 8; long xn = (long)rows - 1, yn = (long)cols - 2;
+            if (gThp.swap) {const long t = xc; xc = yc; yc = t; const long tn = xn; xn = yn; yn = tn;}
+            xc = xc < 0 ? 0 : xc > xn * 16 ? xn * 16 : xc;
+            yc = yc < 0 ? 0 : yc > yn * 16 ? yn * 16 : yc;
+            if (gThp.flip & 1u) xc = xn * 16 - xc;
+            if (gThp.flip & 2u) yc = yn * 16 - yc;
+            fx[found] = (int)(xc * kXUnits / (xn * 16));
+            fy[found] = (int)(yc * kYUnits / (yn * 16));
+            fv[found] = v;
             if (gThp.logs < 40) {gThp.logs++; IOLog("wuji touch: peak cell %u,%u value %d -> %d,%d\n", r, c, v, fx[found], fy[found]);}
             found++;
         }
@@ -669,6 +679,7 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
     if (found > 5) {static unsigned noisy; if (noisy++ < 10) IOLog("wuji touch: %d peaks, delta %d..%d: noise, not published\n", found, lo, hi); found = 0;}
     // Keep ids: each previous finger takes its nearest peak (within 1500 units), then new ids for the rest (pandora).
     uint32_t mask = 0, used = 0; int px[kMax], py[kMax];
+    static uint8_t miss[kMax];
     for (unsigned id = 0; id < kMax; id++) {
         if (!(gActive & (1u << id))) continue;
         int best = -1; long bd = 3800L * 3800L;   // pudding tc_thp_frame: 200 px (wuji 1600 px = 30480 units)
@@ -677,13 +688,28 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
             const long dx = fx[k] - gPx[id], dy = fy[k] - gPy[id], dd = dx * dx + dy * dy;
             if (dd < bd) {bd = dd; best = k;}
         }
-        if (best >= 0) {used |= 1u << best; mask |= 1u << id; px[id] = fx[best]; py[id] = fy[best];}
+        if (best >= 0) {used |= 1u << best; mask |= 1u << id; px[id] = fx[best]; py[id] = fy[best]; miss[id] = 0;}
+        // wuji: a finger missing from one or two frames (about 4 ms each while touched) is held where it was, not lifted: one weak frame
+        // ended a swipe and the next frame began a new touch.
+        else if (++miss[id] <= 2) {mask |= 1u << id; px[id] = gPx[id]; py[id] = gPy[id];}
     }
+    // wuji: a new finger is reported once a peak at the full threshold is seen in two frames in a row, near each other (one frame of
+    // noise made a tap: the user's false touches). The first sighting waits in pend.
+    static int pendX[kMax], pendY[kMax]; static unsigned pendN;
+    int nextX[kMax], nextY[kMax]; unsigned nextN = 0;
     for (int k = 0; k < found; k++) {
-        if (used & (1u << k)) continue;
+        if ((used & (1u << k)) || fv[k] < thr) continue;
+        bool seen = false;
+        for (unsigned j = 0; j < pendN && !seen; j++) {
+            const long dx = fx[k] - pendX[j], dy = fy[k] - pendY[j];
+            seen = dx * dx + dy * dy < 3800L * 3800L;
+        }
+        if (!seen) {nextX[nextN] = fx[k]; nextY[nextN] = fy[k]; nextN++; continue;}
         for (unsigned id = 0; id < kMax; id++)
-            if (!(mask & (1u << id)) && !(gActive & (1u << id))) {mask |= 1u << id; px[id] = fx[k]; py[id] = fy[k]; break;}
+            if (!(mask & (1u << id)) && !(gActive & (1u << id))) {mask |= 1u << id; px[id] = fx[k]; py[id] = fy[k]; miss[id] = 0; break;}
     }
+    for (unsigned j = 0; j < nextN; j++) {pendX[j] = nextX[j]; pendY[j] = nextY[j];}
+    pendN = nextN;
     if (mask == 0 && gActive == 0) return;   // nothing down before or now: no report
     for (unsigned id = 0; id < kMax; id++) if (mask & (1u << id)) {gPx[id] = px[id]; gPy[id] = py[id];}
     gActive = mask;

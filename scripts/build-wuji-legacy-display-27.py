@@ -630,6 +630,19 @@ else:
     print(f'GPU: firmware not found in {gpu_fw}; the Adreno driver is left out')
 input_objects += gpu_objects
 
+# Panel brightness (kits/wuji/WujiBacklight.cpp): DCS 0x51 on DSI0 as UniXNU-pudding's pudding_dsi_send_bl, published to CoreBrightness
+# as UniXNU-sheng's AppleARMBacklight.cpp. Its metaclass registers through the kernel's own initializers, as the user client's does.
+compile_cpp(ROOT / 'kits/wuji/WujiBacklight.cpp', OUT / 'WujiBacklight.o')
+input_objects.append(OUT / 'WujiBacklight.o')
+# The battery (kits/wuji/WujiSoccp.cpp, WujiBattery.cpp): the SOCCP's battery manager over PMIC GLINK, attached as UniXNU-data-a-live's
+# pandora_adsp.c does, with UniXNU-sheng's SMEM, SMP2P, GLINK and battery manager code. wuji-battery=1 surveys, 2 publishes.
+for stem in ('QcomSmem', 'QcomSmp2p', 'QcomGlink', 'ShengBattmgr'):
+    compile_c(ROOT / 'kits/wuji' / (stem + '.c'), OUT / (stem + '.o'))
+    input_objects.append(OUT / (stem + '.o'))
+for stem in ('WujiSoccp', 'WujiBattery'):
+    compile_cpp(ROOT / 'kits/wuji' / (stem + '.cpp'), OUT / (stem + '.o'))
+    input_objects.append(OUT / (stem + '.o'))
+
 # The boot logo (kits/wuji/WujiBootLogo.c, drawn by patch 0057 with wuji-console-text=0): the IPSW's applelogo as UniXNU-data-a-live's
 # tools/bootlogo.py writes it (PLOGO: width, height, ARGB over black), kept as one grey byte a pixel in a header in the build
 # directory. It is Apple's: never in the repository. Without the file the header is empty and the panel is only cleared.
@@ -671,7 +684,7 @@ sources = [
     keystore_source,
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
     aes_source, ROOT / 'drivers/SoftwareAES/OriginalAESABI.h', aes_probe, aes_fixture,
-    hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
+    hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', ROOT / 'kits/wuji/WujiBacklight.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
 ]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={source_name(p): sha(p) for p in sources},

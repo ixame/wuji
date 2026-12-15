@@ -523,6 +523,8 @@ extern void native_keystore_probe(void);
 extern "C" void wuji_software_aes_probe(void);   // SoftwareAesProbe.cpp
 extern "C" void sheng_buttons_probe(void);       // ButtonProbe.cpp
 extern "C" void wuji_touch_probe(void);          // TouchProbe.cpp
+extern "C" void wuji_backlight_start(void);       // WujiBacklight.cpp
+extern "C" void wuji_battery_start(void);         // WujiBattery.cpp
 extern "C" void pudding_gpu_init(void) __attribute__((weak_import));   // WujiGpu.c (boot-arg pudding_gpu=N; absent without firmware)
 extern "C" void wuji_adreno_publish(void);   // WujiAdrenoPublish.cpp (boot-arg wuji-gpu-metal=1; absent without the accelerator)
 extern "C" void native_hid_input_probe(void);     // HidInputProbe.cpp
@@ -608,6 +610,8 @@ void native_legacy_display_late_probe(void) {
     // offline-hid-input=1 offline-hid-home=1), which loads IOHIDFamily and waits up to 5 s for its IOHIDResource.
     sheng_buttons_probe();
     wuji_touch_probe();
+    wuji_backlight_start();
+    wuji_battery_start();
     if (&pudding_gpu_init) pudding_gpu_init();
     wuji_adreno_publish();
     native_hid_input_probe();

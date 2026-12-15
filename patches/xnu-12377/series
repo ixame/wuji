@@ -53,3 +53,4 @@ arm64-sleep-hook.patch
 0055-wuji-smmu-identity-export.patch
 0056-wuji-gpu-thermal-weak.patch
 0057-wuji-console-logo.patch
+0058-wuji-mgcache-reset.patch
