@@ -247,7 +247,7 @@ class WujiBattery : public IOPMPowerSource {
 
     static void inboxAction(OSObject *owner, IOInterruptEventSource *, int) {
         WujiBattery *self = OSDynamicCast(WujiBattery, owner);
-        if (!self || !self->channel) return;
+        if (!self || !__atomic_load_n(&self->channel, __ATOMIC_ACQUIRE)) return;
         if (__atomic_exchange_n(&self->channelChanged, 0u, __ATOMIC_ACQ_REL)) {
             const bool up = __atomic_load_n(&self->channelUp, __ATOMIC_ACQUIRE) != 0;
             // A down/up pair may coalesce into one event. Remember the loss so the codec starts over.
@@ -326,9 +326,13 @@ public:
         native_battery_stats[0] = 1;
         const ShengAdspClient client = {&WujiBattery::dspState, &WujiBattery::dspReceive};
         // wuji: the SOCCP's channel (sheng: "PMIC_RTR_ADSP_APPS" on its DSP); sheng's four 1 KiB receive intents, not the initiator.
-        channel = sheng_adsp_channel("PMIC_RTR_SOCCP_APPS", 1024, 4, 0, &client, this);
-        if (!channel) return false;
-        native_battery_stats[0] = 2;
+        ShengAdspChannel *opened = sheng_adsp_channel("PMIC_RTR_SOCCP_APPS", 1024, 4, 0, &client, this);
+        if (!opened) return false;
+        native_battery_stats[0] = 2;   // before the store: the work loop sets 3 once it sees the channel up
+        __atomic_store_n(&channel, opened, __ATOMIC_RELEASE);
+        // The channel may have come up (dspState) before `channel` was set, when inboxAction returned without consuming the event:
+        // look again now (channelChanged is still set in that case; otherwise the action only drains the empty ring).
+        inbox->interruptOccurred(nullptr, nullptr, 0);
         return true;
     }
 };

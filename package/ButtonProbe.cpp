@@ -13,8 +13,9 @@
 // - Volume up is gpio-keys on TLMM GPIO 101, active low (Android: soc/gpio_keys/vol_up, linux,code 115, gpios <tlmm 101 1>). The
 //   pins sit 0x1000 apart from 0x0f100000: the downstream pinctrl adds 0x100000 to the devicetree base, and a read at 0x0f0xxxxx
 //   hangs the bus (pandora 0130). GPIO_IN_OUT at +4 bit 0.
-// Read only, polled every 20 ms as pandora does: sheng's interrupt path (PDC pin 1 to the GIC through armcpu_spi_attach) is not
-// mapped on wuji yet. The only stores are observer EXT_READL commands.
+// Read only, polled every 20 ms as pandora does while a key is down or changed in the last 10 s, every 50 ms after that (a press
+// shorter than 50 ms is the only one that can be missed): sheng's interrupt path (PDC pin 1 to the GIC through armcpu_spi_attach)
+// is not mapped on wuji yet. The only stores are observer EXT_READL commands.
 // [0] stage (1 mapped, 2 found, 3 polling; negatives: the step that failed), [1] polls, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO 101 control word, [6] arbiter version, [7] bus 0 APIDs, [8] last error, [9] failed reads
 #include <IOKit/IOLib.h>
@@ -33,7 +34,9 @@ constexpr uint64_t kCore = 0x0c400000, kChnlMap = 0x0c403000, kChnlOwner = 0x0c4
 constexpr uint64_t kTlmmGpio101 = 0x0f100000 + 0x1000 * 101;
 constexpr uint32_t kV8Min = 0x80000000u, kMaxApids = 8192, kPonPpid = 0x013;
 constexpr uint8_t kRtSts = 0x10, kPowerBit = 1u << 7, kResinBit = 1u << 6;
-constexpr unsigned kPollMs = 20;
+constexpr unsigned kPollMs = 20, kIdlePollMs = 50, kIdleAfterMs = 10000;
+// The "still polling" line: every 30 s, the first 20 times only.
+constexpr unsigned kBeatMs = 30000, kBeats = 20;
 // Report 2 bits (NativeHidInput): 1 Power, 2 Volume Increment, 3 Volume Decrement.
 constexpr uint32_t kReportPower = 1u << 1, kReportVolumeUp = 1u << 2, kReportVolumeDown = 1u << 3;
 
@@ -119,19 +122,30 @@ void buttonsThread(void *, wait_result_t) {
     if (!setup()) return;
     native_buttons_stats[0] = 3;
     uint32_t last = 0;
+    unsigned quietMs = 0, beatMs = 0, beats = 0;
     for (;;) {
         const uint32_t mask = pressed();
         native_buttons_stats[1] = native_buttons_stats[1] + 1;
+        if (mask) quietMs = 0;
         if (mask != last) {
+            quietMs = 0;
             last = mask;
             native_buttons_stats[3] = (int32_t)mask;
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
             IOLog("wuji buttons: pressed %#x (sink %s)\n", mask, sink ? "yes" : "none");
         }
-        if (native_buttons_stats[1] % 1500 == 0)   // every 30 s: still polling
-            IOLog("wuji buttons: %d polls, %d reports, %d failed reads\n", native_buttons_stats[1], native_buttons_stats[2], native_buttons_stats[9]);
-        IOSleep(kPollMs);
+        const unsigned period = quietMs >= kIdleAfterMs ? kIdlePollMs : kPollMs;
+        beatMs += period;
+        if (beatMs >= kBeatMs) {   // still polling
+            beatMs = 0;
+            if (beats < kBeats) {
+                beats++;
+                IOLog("wuji buttons: %d polls, %d reports, %d failed reads\n", native_buttons_stats[1], native_buttons_stats[2], native_buttons_stats[9]);
+            }
+        }
+        IOSleep(period);
+        if (quietMs < kIdleAfterMs) quietMs += period;
     }
 }
 }  // namespace

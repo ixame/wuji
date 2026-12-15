@@ -289,7 +289,9 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
             // An otherwise quiet matrix with only distant noise is a release.
             ++slot->missed;
             if ((active_elsewhere || reason == NVT_MISS_WEAK) && slot->age >= 2 && slot->missed <= NVT_HOLD_FRAMES) continue;
-            ++core->ends[slot->miss_reason];slot->active=0;continue;
+            ++core->ends[slot->miss_reason];
+            if (slot->tracking_id>0 && slot->tracking_id<=NVT_SLOTS) core->end_reason[slot->tracking_id]=(unsigned char)slot->miss_reason;
+            slot->active=0;continue;
         }
         const int dx=found[best].x-slot->x,dy=found[best].y-slot->y,ax=dx<0?-dx:dx,ay=dy<0?-dy:dy;
         slot->dx=dx/(slot->missed+1);slot->dy=dy/(slot->missed+1);

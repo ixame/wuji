@@ -67,6 +67,8 @@ constexpr unsigned kTouchIdleMs = 100;
 // After a power-key wake, the time the OS has to present something before the panel goes dark again (apfs-100: a copied frame takes 0.4 s).
 constexpr unsigned kWakeHoldMs = 5000;
 constexpr uint32_t kReportPower = 1u << 1;   // ButtonProbe.cpp kReportPower
+// Pause after a "next:" line before the access it names: longer than the console's flush to disk (about once a second).
+constexpr unsigned kNextMs = 1200;
 
 IOMemoryMap *gMap;
 volatile uint32_t *gDsi;
@@ -126,7 +128,7 @@ bool dcs(uint8_t type, const uint8_t *payload, unsigned length, bool lowPower, c
         words[1] = data;
         count = 2; bytes = 8;
     }
-    IOLockLock(gDsiLock);   // allocated before the thread starts, never freed
+    IOLockLock(gDsiLock);   // allocated by attach() before the thread's loop starts, never freed
     const bool done = fifoSend(words, count, bytes, lowPower);
     IOLockUnlock(gDsiLock);
     if (done) wuji_power_stats[3] = wuji_power_stats[3] + 1;
@@ -236,8 +238,31 @@ bool forceOn(const char *why) {
     return false;
 }
 
+// DSI0 mapped and checked on this thread, not on the late probe's: the pause after the checkpoint line (longer than the console's
+// once-a-second flush to disk, apfs-103 lost its last second) would otherwise hold up the GPU start behind wuji_power_start.
+// Until the lock exists, wuji_power_backlight_begin answers 0 and the backlight writes as without this feature.
+bool attach() {
+    WUJI_LOG("wuji power: next: first read of DSI0 at %#llx\n", kDsi0);
+    IOSleep(kNextMs);
+    IODeviceMemory *memory = IODeviceMemory::withRange(kDsi0, 0x1000);
+    gMap = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (memory) memory->release();
+    gDsi = gMap ? reinterpret_cast<volatile uint32_t *>(gMap->getVirtualAddress()) : nullptr;
+    if (!gDsi) {wuji_power_stats[0] = -3; WUJI_LOG("wuji power: DSI0 not mapped\n"); return false;}
+    const uint32_t ctrl = rd(kCtrl);
+    if ((ctrl & 5u) != 5u) {wuji_power_stats[0] = -4; WUJI_LOG("wuji power: DSI0 ctrl %x not in command mode\n", ctrl); return false;}
+    IOLock *lock = IOLockAlloc();
+    if (!lock) {wuji_power_stats[0] = -5; WUJI_LOG("wuji power: no lock\n"); return false;}
+    __atomic_store_n(&gDsiLock, lock, __ATOMIC_RELEASE);
+    WUJI_LOG("wuji power: watching the display (flags %x%s%s), panel off after %u ms blank\n", gFlags,
+             (gFlags & WUJI_F_SLEEP_DRY_RUN) ? DC(", dry run") : DC(""), (gFlags & WUJI_F_SLEEP_NO_SLEEP_IN) ? DC(", no sleep-in") : DC(""),
+             kOffDelayMs);
+    return true;
+}
+
 void powerThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), DC("wuji power"));
+    if (!attach()) return;
     wuji_power_stats[0] = 2;
     uint32_t swaps = native_legacy_swapstat[0], blanks = native_legacy_swapstat[8];
     uint32_t swapsAtOff = 0, blanksAtOff = 0;
@@ -342,22 +367,8 @@ extern "C" void wuji_power_start(void) {
     if (!PE_parse_boot_argn(DC("wuji-f"), &flags, sizeof flags) || !(flags & WUJI_F_SLEEP) || wuji_power_stats[0]) return;
     gFlags = flags;
     if (!&native_legacy_swapstat) {wuji_power_stats[0] = -1; WUJI_LOG("wuji power: no display counters\n"); return;}
-    WUJI_LOG("wuji power: next: first read of DSI0 at %#llx\n", kDsi0);
-    IOSleep(50);
-    IODeviceMemory *memory = IODeviceMemory::withRange(kDsi0, 0x1000);
-    gMap = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-    if (memory) memory->release();
-    gDsi = gMap ? reinterpret_cast<volatile uint32_t *>(gMap->getVirtualAddress()) : nullptr;
-    if (!gDsi) {wuji_power_stats[0] = -3; WUJI_LOG("wuji power: DSI0 not mapped\n"); return;}
-    const uint32_t ctrl = rd(kCtrl);
-    if ((ctrl & 5u) != 5u) {wuji_power_stats[0] = -4; WUJI_LOG("wuji power: DSI0 ctrl %x not in command mode\n", ctrl); return;}
-    IOLock *lock = IOLockAlloc();
-    if (!lock) {wuji_power_stats[0] = -5; WUJI_LOG("wuji power: no lock\n"); return;}
-    __atomic_store_n(&gDsiLock, lock, __ATOMIC_RELEASE);
-    wuji_power_stats[0] = 1;
+    wuji_power_stats[0] = 1;   // started: the thread maps DSI0 (attach), then 2 while it runs
     thread_t thread = nullptr;
     if (kernel_thread_start(powerThread, nullptr, &thread) != KERN_SUCCESS) {wuji_power_stats[0] = -6; WUJI_LOG("wuji power: no thread\n"); return;}
     thread_deallocate(thread);
-    WUJI_LOG("wuji power: watching the display (flags %x%s%s), panel off after %u ms blank\n", flags,
-             (flags & WUJI_F_SLEEP_DRY_RUN) ? DC(", dry run") : DC(""), (flags & WUJI_F_SLEEP_NO_SLEEP_IN) ? DC(", no sleep-in") : DC(""), kOffDelayMs);
 }

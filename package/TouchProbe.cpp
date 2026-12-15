@@ -336,12 +336,23 @@ void tre(unsigned k, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) {
     gWp[k] = (gWp[k] + 1) % kRing;
 }
 void ringDb(unsigned k) {__asm__ volatile("dsb sy" ::: "memory"); wr(gGpi, gpiChDb(k), (uint32_t)gDmaPa + ringOff(k) + 16 * gWp[k]);}
-// pandora pt_gpi_wait: drain events until end-of-transfer (code 2) has come from every channel in want.
-int gpiWait(unsigned want) {
+// wuji: set once the running loop starts (wuji-touch-spin=1 keeps it clear): a transfer whose wire time is long enough first blocks
+// on a timer for most of it, then spin-polls the rest. IODelay(1) is under the 50 us idle latency, so every frame read spun a core
+// for ~1.45 ms (3410 bytes at 19.2 MHz); bring-up keeps pandora's pure poll.
+bool gBlock;
+// pandora pt_gpi_wait: drain events until end-of-transfer (code 2) has come from every channel in want. n: the transfer's bytes.
+int gpiWait(unsigned want, unsigned n) {
+    if (gBlock) {
+        const unsigned wire = n * 8u * kSpiDiv * 1000u / 19200u;   // us on the wire at 19.2 MHz / kSpiDiv
+        if (wire >= 64u + 100u) delay_for_interval(wire - 100u, NSEC_PER_USEC);   // >= 64 us: above the idle latency, so it blocks
+    }
     unsigned seen = 0;
     for (unsigned us = 0; us < 50000; us++) {
         const uint32_t hw = rd(gGpi, kGpiEv + 0x10);
         bool bad = false;
+        // wuji: the event doorbell and the IEOB clear only after events were consumed (pandora writes both every microsecond: two
+        // device writes with a dsb each, thousands per frame, that change nothing while the ring is empty).
+        if (hw == (uint32_t)gDmaPa + kEvOff + 16 * gEvRp) {IODelay(1); continue;}
         while (hw != (uint32_t)gDmaPa + kEvOff + 16 * gEvRp) {
             dmaSync(kEvOff + 16 * gEvRp, 16);
             volatile uint32_t *e = (volatile uint32_t *)(gDma + kEvOff + 16 * gEvRp);
@@ -372,12 +383,12 @@ int spi(const uint8_t *tx, uint8_t *rx, unsigned n) {
     tre(0, 3u, 0, n, 0x00200801u);                                                          // GO: full duplex, RX length
     tre(0, (uint32_t)gDmaPa + kTxbOff, hi, n, 0x00100200u);
     ringDb(1); ringDb(0);
-    const int err = gpiWait(3u);
+    const int err = gpiWait(3u, n);
     if (err) {
         static unsigned fails;
         if (fails++ < 10) IOLog("wuji touch: SPI over GPI failed %d (n %u), ch0 %#x ch1 %#x err log %#x\n", err, n,
                                 rd(gGpi, gpiCh(0)), rd(gGpi, gpiCh(1)), rd(gGpi, kGpii + 0x200));
-        if (gpiInit()) gDead = true;
+        if (gpiInit()) {gDead = true; WUJI_LOG("wuji touch: GPII 1 did not come back after a failed transfer: SPI off for this boot\n");}
         return err;
     }
     dmaSync(kRxbOff, n);
@@ -463,7 +474,9 @@ int rpmhVote() {
 }
 
 // ---- GT9976N (Berlin-D framing, GT9976N_PROTOCOL.md section 1) ----
-uint8_t gTx[kXferMax], gRx[kXferMax];
+// wuji: the large buffers (SPI, frame, IC info, baseline, deltas) come from one IOMallocZeroData block (allocBuffers, before step 2):
+// native __DATA overlaps retained segments, so no big static or global arrays (they were ~29 KB of __bss).
+uint8_t *gTx, *gRx, *gFrame, *gInfo;
 int gdixRead(uint32_t addr, uint8_t *data, unsigned len) {
     if (len + 8 > kXferMax) return -1;
     gTx[0] = 0xf1; OSWriteBigInt32(gTx, 1, addr); memset(gTx + 5, 0xff, 3 + len);
@@ -501,14 +514,22 @@ constexpr uint32_t kFrameAddr = 0x10474;   // cmd_addr 0x10274, reply 0x10284, f
 bool irqAsserted() {return !(rd(gPin[5], 4) & 1u);}   // GPIO 158, active low
 // One frame as goodix_thp_get_frame reads it: the 16-byte header (sync 0x80, index, cur_frame_len, data_en, sum8 checksum), then the
 // whole frame, header included, in one read. 0 and the length, or a negative step.
-int readFrame(uint8_t *frame, unsigned cap, unsigned *len) {
+// wuji: 1 when the header's index is last (the frame was read before: the IRQ line stays low after the edge), before the whole frame
+// is read again (a 3.4 KB transfer per repeat). The whole frame's own header must check too and agree with the first read (sync,
+// index, length): a frame the firmware rewrote between the two reads is not used (-5).
+bool headerOk(const uint8_t *h) {
+    unsigned sum = 0; for (unsigned i = 0; i < 14; i++) sum += h[i];
+    return (sum & 0xffff) == (unsigned)(h[14] | h[15] << 8);
+}
+int readFrame(uint8_t *frame, unsigned cap, unsigned *len, unsigned last) {
     uint8_t h[16];
     if (gdixRead(kFrameAddr, h, 16)) return -1;
-    unsigned sum = 0; for (unsigned i = 0; i < 14; i++) sum += h[i];
-    if ((sum & 0xffff) != (unsigned)(h[14] | h[15] << 8)) return -2;
-    const unsigned n = h[3] | h[4] << 8;
+    if (!headerOk(h)) return -2;
+    if ((unsigned)(h[1] | h[2] << 8) == last) return 1;
+    const unsigned n = (unsigned)(h[3] | h[4] << 8);
     if (n < 16 || n > cap) return -3;
     if (gdixRead(kFrameAddr, frame, n)) return -4;
+    if (!headerOk(frame) || memcmp(frame, h, 5)) return -5;
     *len = n;
     return 0;
 }
@@ -525,14 +546,14 @@ void frameLog(const uint8_t *f, unsigned n) {
     IOLog("wuji touch: packages (%u):%s\n", f[10], line);
 }
 int frames() {
-    static uint8_t frame[kXferMax];
+    uint8_t *const frame = gFrame;
     unsigned seconds = 3; PE_parse_boot_argn("wuji-touch-wait", &seconds, sizeof(seconds));
     // Interrupt-driven first, as the kernel driver: the IRQ line low means a frame is ready.
     unsigned irqs = 0, good = 0, bad = 0;
     for (unsigned ms = 0; ms < seconds * 1000 && good < 4; ms++) {
         if (!irqAsserted()) {IOSleep(1); continue;}
         irqs++;
-        unsigned n = 0; const int err = readFrame(frame, sizeof(frame), &n);
+        unsigned n = 0; const int err = readFrame(frame, kXferMax, &n, 0x10000u);
         if (err) {if (bad++ < 4) IOLog("wuji touch: frame read %d\n", err); IOSleep(5); continue;}
         if (good++ < 3) {frameLog(frame, n); hexLog("frame", kFrameAddr, frame, n < 96 ? n : 96);}
         IOSleep(5);
@@ -546,7 +567,7 @@ int frames() {
         uint8_t h[16];
         if (!gdixRead(kFrameAddr, h, 16) && h[0] == 0x80) {
             unsigned n = 0;
-            if (!readFrame(frame, sizeof(frame), &n)) {frameLog(frame, n); return 100;}
+            if (!readFrame(frame, kXferMax, &n, 0x10000u)) {frameLog(frame, n); return 100;}
         }
         IOSleep(10);
     }
@@ -592,16 +613,27 @@ void publish(uint32_t mask, const int *px, const int *py) {
 // well under the threshold follow slow drift (1/64 per frame). A frame with more than 5 peaks is noise and is not published.
 struct Thp {unsigned thr, swap, flip, logs, sign;} gThp = {150, 0, 0, 0, 0};
 constexpr unsigned kCells = 28 * 44, kBaseFrames = 32;
+constexpr unsigned kLogBudget = 20;
 unsigned gDupFrames;   // frames read again (same index) and skipped
 nvt_touch_core *gCore;   // WujiTouchCore.c's state (12 KB), allocated when the loop starts: kept out of the kernel's __DATA
-int32_t gBase[kCells];   // baseline x 64
-int16_t gDelta[kCells];
+int32_t *gBase;   // baseline x 64 (allocBuffers)
+int16_t *gDelta;
+int32_t *gRawDelta;   // thpFrame's scratch
 unsigned gBaseCount;
+// wuji: one zeroed block for every large buffer (16-byte aligned pieces: the 32-bit arrays first, kCells * 2 is a multiple of 16).
+bool allocBuffers() {
+    const size_t size = kCells * (2 * sizeof(int32_t) + sizeof(int16_t)) + 3 * kXferMax + 256;
+    uint8_t *p = static_cast<uint8_t *>(IOMallocZeroData(size));
+    if (!p) return false;
+    gBase = reinterpret_cast<int32_t *>(p); gRawDelta = gBase + kCells; gDelta = reinterpret_cast<int16_t *>(gRawDelta + kCells);
+    gTx = reinterpret_cast<uint8_t *>(gDelta + kCells); gRx = gTx + kXferMax; gFrame = gRx + kXferMax; gInfo = gFrame + kXferMax;
+    return true;
+}
 void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
     int rawLo = 0x7fff, rawHi = -0x8000;
     // apfs-45: raw about 10000 per cell, and the whole frame moves by +-150 from one frame to the next (common mode), so the
     // frame's mean delta is taken off every cell as well.
-    static int32_t delta[kCells];
+    int32_t *const delta = gRawDelta;
     long sum = 0;
     for (unsigned i = 0; i < kCells; i++) {
         const int raw = (int)(int16_t)(d[2 * i] | (d[2 * i + 1] << 8));
@@ -655,6 +687,8 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
     struct nvt_contact out[kMax];
     const int n = nvt_touch_process(gCore, gDelta, out, (int)kMax);
     uint32_t mask = 0; int px[kMax], py[kMax];
+    // wuji: each id's last position (panel px) and frames down, for the 'up' log.
+    static int lastX[kMax], lastY[kMax]; static unsigned age[kMax];
     for (int k = 0; k < n; k++) {
         const int id = out[k].tracking_id - 1;
         if (id < 0 || id >= (int)kMax) continue;
@@ -664,7 +698,10 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         if (gThp.flip & 1u) hx = (int)kXUnits - 1 - hx;
         if (gThp.flip & 2u) hy = (int)kYUnits - 1 - hy;
         px[id] = hx; py[id] = hy; mask |= 1u << id;
-        if (!(gActive & (1u << id)) && gThp.logs < 40) {
+        if (!(gActive & (1u << id))) age[id] = 0;
+        age[id]++; lastX[id] = out[k].y / 10; lastY[id] = out[k].x / 10;
+        // wuji: up to kLogBudget down/up lines every 2 s (touchLoop resets gThp.logs), not 40 for the whole boot (spent by ~63 s).
+        if (!(gActive & (1u << id)) && gThp.logs < kLogBudget) {
             gThp.logs++;
             WUJI_LOG("wuji touch: down %d at %d,%d px (peak %d, %d nodes)\n", id, out[k].y / 10, out[k].x / 10, out[k].peak, out[k].area);
         }
@@ -672,7 +709,7 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
     // wuji: contacts that have not moved 30 px for 8 s (about 1000 frames) are taken for a stale baseline, not fingers: they are
     // lifted and the baseline is taken again (32 frames), as touch firmware recalibrates under a stuck touch.
     static int anchorX[kMax], anchorY[kMax]; static uint32_t anchorMask; static unsigned still;
-    bool same = mask != 0 && mask == anchorMask;
+    bool same = mask != 0 && mask == anchorMask, rebased = false;
     for (unsigned id = 0; id < kMax && same; id++)
         if (mask & (1u << id)) same = px[id] - anchorX[id] < 600 && anchorX[id] - px[id] < 600 && py[id] - anchorY[id] < 250 && anchorY[id] - py[id] < 250;
     if (!same) {
@@ -683,16 +720,39 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         if (rebases++ < 20) WUJI_LOG("wuji touch: contacts %#x still for 8 s: lifted, baseline taken again\n", mask);
         nvt_touch_reset(gCore);
         for (unsigned i = 0; i < kCells; i++) gBase[i] = 0;
-        gBaseCount = 0; anchorMask = 0; still = 0; mask = 0;
+        gBaseCount = 0; anchorMask = 0; still = 0; mask = 0; rebased = true;   // logged above: no 'up' lines
     }
     if (mask == 0 && gActive == 0) return;   // nothing down before or now: no report
+    // wuji: lifts, with the core's reason (NVT_MISS_*: 0 none, 1 far, 2 weak, 3 palm, 4 taken) and frames down.
+    for (unsigned id = 0, lifted = rebased ? 0u : gActive & ~mask; id < kMax && lifted; id++) {
+        if (!(lifted & (1u << id)) || gThp.logs >= kLogBudget) continue;
+        gThp.logs++;
+        WUJI_LOG("wuji touch: up %u at %d,%d px after %u frames (reason %u)\n", id, lastX[id], lastY[id], age[id],
+                 (unsigned)gCore->end_reason[id + 1]);
+    }
     gActive = mask;
     publish(mask, px, py);
+}
+// wuji: contacts are lifted only by thpFrame, which runs only on a new frame: when frames stop (read errors, SPI dead, firmware stuck on
+// one index, the panel not scanning) every reported finger stayed down in backboardd. touchLoop lifts them all after 250 ms without a
+// new frame (120 Hz while touched: 30 frames), and only after 32 looks at the line, so a loop that was not scheduled for a while
+// reads the waiting frame first.
+void liftStalled() {
+    static unsigned logs;
+    if (logs++ < 20)
+        WUJI_LOG("wuji touch: no new frame for 250 ms with contacts %#x down: lifted (%d bad frames, SPI dead %d)\n", gActive,
+                 wuji_touch_frames[1], gDead ? 1 : 0);
+    if (gCore) for (unsigned s = 0; s < NVT_SLOTS; s++) gCore->slots[s].active = 0;
+    gActive = 0;
+    publish(0, nullptr, nullptr);
 }
 // The running loop: a frame whenever the IRQ line is low; while touched every frame, otherwise at most 60 a second (apfs-45 read every frame the panel made, about 120 a
 // second, each 3402 bytes with the CPU spinning on the DMA: the tablet ran hot); the grid's range every 2 s.
 void touchLoop() {
-    static uint8_t frame[kXferMax];
+    uint8_t *const frame = gFrame;
+    static const char kSpinArg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-touch-spin";
+    unsigned spin = 0; PE_parse_boot_argn(kSpinArg, &spin, sizeof(spin));
+    gBlock = !spin;
     PE_parse_boot_argn("wuji-touch-thr", &gThp.thr, sizeof(gThp.thr));
     PE_parse_boot_argn("wuji-touch-swap", &gThp.swap, sizeof(gThp.swap));
     PE_parse_boot_argn("wuji-touch-flip", &gThp.flip, sizeof(gThp.flip));
@@ -703,21 +763,23 @@ void touchLoop() {
     uint64_t lastLog = mach_absolute_time(), twoSeconds; nanoseconds_to_absolutetime(2000ull * 1000 * 1000, &twoSeconds);
     // As pudding's loop: every frame the panel makes (120 Hz) while a finger is down or was within 150 ms, else a frame per 16 ms.
     uint64_t lastTouch = 0, recent; nanoseconds_to_absolutetime(150ull * 1000 * 1000, &recent);
+    uint64_t lastNew = mach_absolute_time(), stall; nanoseconds_to_absolutetime(250ull * 1000 * 1000, &stall);
+    unsigned looks = 0, lastIndex = 0x10000u;
     for (;;) {
+        if (looks < 1000) looks++;
+        if (gActive && looks >= 32 && mach_absolute_time() - lastNew > stall) liftStalled();
         // wuji: while a finger is down (or was within 150 ms) the IRQ line is looked at every millisecond, not every 4: the panel makes
         // a frame every 8.3 ms, and 4 ms of polling put up to half a frame of jitter on each report.
         if (!irqAsserted()) {IOSleep(gActive || mach_absolute_time() - lastTouch < recent ? 1 : 4); continue;}
         unsigned n = 0;
-        if (readFrame(frame, sizeof(frame), &n)) {wuji_touch_frames[1] = wuji_touch_frames[1] + 1; IOSleep(8); continue;}
         // wuji: the IRQ is a falling edge on Android (one per frame); polling its level read the same frame again while the line
         // stayed low (apfs-100: about 340 "frames" a second while touched), which also undid the two-frame onset. A frame whose index
-        // repeats the last one is skipped.
-        {
-            static unsigned lastIndex = 0x10000u;
-            const unsigned index = frame[1] | frame[2] << 8;
-            if (index == lastIndex) {gDupFrames++; IOSleep(1); continue;}
-            lastIndex = index;
-        }
+        // repeats the last one is skipped, now from its 16-byte header alone (readFrame 1).
+        const int got = readFrame(frame, kXferMax, &n, lastIndex);
+        if (got > 0) {gDupFrames++; IOSleep(1); continue;}
+        if (got) {wuji_touch_frames[1] = wuji_touch_frames[1] + 1; IOSleep(got == -5 ? 1 : 8); continue;}
+        lastIndex = (unsigned)(frame[1] | frame[2] << 8);
+        looks = 0; lastNew = mach_absolute_time();
         wuji_touch_frames[0] = wuji_touch_frames[0] + 1;
         for (unsigned o = 16, k = 0; o + 4 <= n && k < frame[10]; k++) {
             const unsigned plen = frame[o] | frame[o + 1] << 8, ptype = frame[o + 2] | frame[o + 3] << 8;
@@ -735,6 +797,14 @@ void touchLoop() {
                   wuji_touch_frames[1], wuji_touch_frames[6], wuji_touch_frames[7], wuji_touch_frames[2], wuji_touch_frames[3],
                   wuji_touch_frames[4], wuji_touch_frames[5], gSink ? "set" : "none");
             WUJI_LOG("wuji touch: %u repeated frames skipped\n", gDupFrames);
+            gThp.logs = 0;
+            if (gCore)
+                WUJI_LOG("wuji touch: core lifts none %lu far %lu weak %lu palm %lu taken %lu, holds bridged %lu, merges %lu, peaks max %lu "
+                         "overflows %lu, jitter %lu over %lu frames max %d, smoothed %lu max %d, reference frames %lu\n",
+                         gCore->ends[NVT_MISS_NONE], gCore->ends[NVT_MISS_FAR], gCore->ends[NVT_MISS_WEAK], gCore->ends[NVT_MISS_PALM],
+                         gCore->ends[NVT_MISS_TAKEN], gCore->holds_bridged, gCore->merges, gCore->peaks_max, gCore->peak_overflows,
+                         gCore->jitter_sum, gCore->jitter_frames, gCore->jitter_max, gCore->smoothed_sum, gCore->smoothed_max,
+                         gCore->reference_frames);
         }
         if (gActive) lastTouch = now;
         IOSleep(now - lastTouch < recent ? 1 : 8);   // wuji: idle 8 ms (pudding), not 16: a new touch waited up to 16 ms for its first frame
@@ -794,8 +864,7 @@ int step2() {
         IOLog("wuji touch: version sum %#x stored %#x; rom_pid %.6s patch_pid %.8s sensor %u\n", sum & 0xffff,
               version[26] | (version[27] << 8), (const char *)version, (const char *)version + 10, version[23]);
     }
-    static uint8_t info[256];
-    if (!gdixRead(0x10070, info, sizeof(info))) hexLog("ic-info", 0x10070, info, sizeof(info));
+    if (!gdixRead(0x10070, gInfo, 256)) hexLog("ic-info", 0x10070, gInfo, 256);
     const int got = frames();
     IOLog("wuji touch: frames -> %d\n", got);
     if (got > 0) touchLoop();
@@ -825,6 +894,7 @@ void touchThread(void *, wait_result_t) {
     IOLog("wuji touch: probe done (SE0 %s)\n", (rd(gSe, 0x64) & 1u) ? "FIFO disabled: GPI DMA only" : "FIFO available");
     unsigned level = 0; PE_parse_boot_argn("wuji-touch", &level, sizeof(level));
     if (level < 2) return;
+    if (!allocBuffers()) {WUJI_LOG("wuji touch: no memory for the touch buffers\n"); fail(4); return;}
     const int err = step2();
     wuji_touch_stats[0] = err ? 10 * err : 4;
     IOLog("wuji touch: step 2 -> %d\n", err);

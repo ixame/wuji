@@ -14,6 +14,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include "WujiLog.h"
+#include "WujiPower.h"
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
@@ -27,7 +28,8 @@
 #include <sys/proc.h>
 
 // [0] stage (1 mapped, 2 work loop up, 3 published, 4 published as AppleARMBacklight, negative: the step that failed), [1] brightness
-// requests, [2] last level written, [3] DSI0 CTRL at start, [4] DCS writes done, [5] DCS write timeouts, [6] last fade milliseconds.
+// requests, [2] last level written, [3] DSI0 CTRL at start, [4] DCS writes done, [5] DCS write timeouts, [6] last fade milliseconds,
+// [7] longest wait for CMD_DMA_DONE so far, microseconds (the bound is 50 ms).
 extern "C" {volatile int32_t wuji_backlight_stats[8];}
 
 namespace {
@@ -41,15 +43,22 @@ IOMemoryMap *gMap;
 volatile uint32_t *gDsi;
 bool gCmdMode;
 volatile uint64_t gRequest;
+// Set by a timed-out DCS write: the steps of the fade that follow are skipped (each would busy-wait the 50 ms bound again on the work
+// loop) until the next brightness request; the last step of a fade is still tried, so a fade's goal is never silently dropped.
+bool gStalled;
 
 uint32_t rd(uint32_t reg) {return gDsi[reg / 4];}
 void wr(uint32_t reg, uint32_t value) {gDsi[reg / 4] = value; __asm__ volatile("dsb sy" ::: "memory");}
 
 // pudding_dsi_send_bl: DCS long write (0x39, word count 3) of 0x51, high byte, low byte through the command DMA FIFO, triggered by software,
-// done when the interrupt status shows CMD_DMA_DONE.
-bool sendLevel(uint32_t level) {
+// done when the interrupt status shows CMD_DMA_DONE. Called only from the work loop. The command FIFO is shared with WujiPower.cpp's DCS
+// commands: wuji_power_backlight_begin/end hold its lock around the sequence while that feature runs (wuji-f 0x20; no-ops otherwise).
+bool sendLevel(uint32_t level, bool last) {
     if (!gDsi || !gCmdMode) return false;
+    if (gStalled && !last) return false;
     if (level > kMaxLevel) level = kMaxLevel;
+    const int held = wuji_power_backlight_begin(level);
+    if (held < 0) return true;   // the panel is off: WujiPower.cpp keeps the level and writes it when the panel comes back
     wr(0x110u, (rd(0x110u) & 0xeeffffffu) | 1u);
     wr(0x15cu, 0x30006u);
     wr(0x17cu, 0xc0390003u);
@@ -59,7 +68,8 @@ bool sendLevel(uint32_t level) {
     wr(0x4cu, 8u);
     wr(0x90u, 1u);
     bool done = false;
-    for (int i = 0; i < 50000; i++) {
+    int waited = 0;
+    for (; waited < 50000; waited++) {
         if (rd(0x110u) & 1u) {done = true; break;}
         IODelay(1);
     }
@@ -67,8 +77,11 @@ bool sendLevel(uint32_t level) {
     wr(0x1ecu, 1u);
     IODelay(1);
     wr(0x1ecu, 0u);
+    if (done) wr(0x110u, (rd(0x110u) & 0xeeffffffu) | 1u);
+    wuji_power_backlight_end(held);
+    gStalled = !done;
+    if (waited > wuji_backlight_stats[7]) wuji_backlight_stats[7] = waited;
     if (done) {
-        wr(0x110u, (rd(0x110u) & 0xeeffffffu) | 1u);
         wuji_backlight_stats[2] = (int32_t)level;
         wuji_backlight_stats[4] = wuji_backlight_stats[4] + 1;
     } else {
@@ -87,12 +100,13 @@ class WujiBacklight : public IOService {
     uint64_t start = 0, period = 0;
 
     static uint64_t now() {return mach_absolute_time();}
-    void setLevel(uint32_t value) {(void)sendLevel(value);}
+    void setLevel(uint32_t value, bool last) {(void)sendLevel(value, last);}
 
     static void requestFired(OSObject *owner, IOTimerEventSource *) {
         WujiBacklight *self = static_cast<WujiBacklight *>(owner);   // see impersonate()
         if (!self) return;
         const uint64_t pending = __atomic_exchange_n(&gRequest, 0ull, __ATOMIC_ACQUIRE);
+        gStalled = false;   // a new request tries the DSI again after a timeout
         if (pending >> 63) self->beginFade((uint32_t)(pending >> 16) & 0xffff, (uint32_t)pending & 0xffff);
     }
     static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
@@ -102,7 +116,7 @@ class WujiBacklight : public IOService {
         uint32_t next = self->to;
         if (elapsed < self->period)
             next = (uint32_t)((int64_t)self->from + ((int64_t)self->to - (int64_t)self->from) * (int64_t)elapsed / (int64_t)self->period);
-        if (next != self->level) {self->setLevel(next); self->level = next;}
+        if (next != self->level) {self->setLevel(next, next == self->to); self->level = next;}
         if (next != self->to) sender->setTimeoutMS(kStepMs);
     }
     void beginFade(uint32_t goal, uint32_t milliseconds) {

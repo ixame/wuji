@@ -99,7 +99,9 @@ QcomSmem gSmem;
 QcomSmemPartition gPart;
 QcomSmp2p gP2p;
 int gMasterEntry = -1;
-QcomGlink gGlink;
+// 5.4 KB: on the heap, not in the kernel's native __DATA (it is full: apfs-105 overlapped a retained segment).
+QcomGlink *gGlinkHeap;
+#define gGlink (*gGlinkHeap)
 bool gGlinkStarted, gAgreedNoted;
 uint64_t gGlinkAt, gAttachAt;
 unsigned gMode;
@@ -220,9 +222,10 @@ void survey() {
         const int index = check ? -1 : qcom_smp2p_find_in(&view, "slave-kernel");
         if (index >= 0) wuji_soccp_stats[3] = (int32_t)qcom_smp2p_in_value(&view, index);
         // apfs-90 logged sk -1 with item 617 present: the header words tell a SOCCP that never wrote its item (magic 0) from one with
-        // other pids or no "slave-kernel" entry yet (its first entry name follows the 4 header words).
-        WUJI_LOG("soccp: smp2p in %08x %08x %08x %08x check %d entry %d %.16s\n", view.in[0], view.in[1], view.in[2], view.in[3],
-              check, index, check ? "" : (const char *)(view.in + 4));
+        // other pids or no "slave-kernel" entry yet (its first entry name follows the 5 header words: magic, version, pids, counts,
+        // flags; QcomSmp2p.c W_ENTRY).
+        WUJI_LOG("soccp: smp2p in %08x %08x %08x %08x flags %08x check %d entry %d %.16s\n", view.in[0], view.in[1], view.in[2],
+              view.in[3], view.in[4], check, index, check ? "" : (const char *)(view.in + 5));
     }
     uint32_t dsize = 0;
     volatile uint8_t *desc = item(kItemGlinkDesc, &dsize);
@@ -438,6 +441,7 @@ bool startGlink() {
     volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(desc);
     // Descriptor words: our FIFO's tail and head, then the SOCCP's FIFO's tail and head.
     const QcomGlinkFifo tx = {&d[1], &d[0], txf, size}, rx = {&d[3], &d[2], nullptr, 0};
+    if (!gGlinkHeap && !(gGlinkHeap = static_cast<QcomGlink *>(IOMallocZero(sizeof(QcomGlink))))) {fail(StGlink, -12); return false;}
     qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
     if (old && !gStartedByUs) {
         const bool keep = was[2] < kGlinkFifo && !(was[2] & 7u);

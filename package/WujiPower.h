@@ -16,7 +16,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-// LegacyDisplayProbe.cpp native_legacy_display_late_probe, right after wuji_backlight_start(): starts the "wuji power" thread.
+// LegacyDisplayProbe.cpp native_legacy_display_late_probe, right after wuji_backlight_start(): starts the "wuji power" thread, which
+// maps and checks DSI0 itself (the late probe is not held up by its checkpoint pause).
 void wuji_power_start(void);
 // True while the panel is in display off / sleep-in. For TouchProbe.cpp (poll slower) and WujiBacklight.cpp (defer 0x51 writes).
 bool wuji_power_panel_is_off(void);
@@ -33,7 +34,7 @@ unsigned wuji_power_touch_idle_ms(void);
 // only what begin took (a lock allocated between the two calls is never unlocked unowned). Not from interrupt context (IOLock).
 int wuji_power_backlight_begin(uint32_t level);
 void wuji_power_backlight_end(int held);
-// [0] stage (1 mapped, 2 running, negative: the step that failed), [1] panel offs, [2] panel ons, [3] DCS commands sent, [4] DCS
+// [0] stage (1 started: the thread maps DSI0 after a 1.2 s checkpoint, 2 running, negative: the step that failed), [1] panel offs, [2] panel ons, [3] DCS commands sent, [4] DCS
 // timeouts, [5] wakes by the power key, [6] wakes by a presented frame, [7] blank frames seen, [8] display PM callbacks seen,
 // [9] last PM ordinal, [10] milliseconds the backlight took to go quiet before the last off, [11] state (0 on, 1 off)
 extern volatile int32_t wuji_power_stats[12];

@@ -179,6 +179,11 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void pudding_fbcon_mark(const char *);
 void pandora_gpu_init(void);
 void pudding_gpu_init(void);
+/* wuji: printf with the format in __DATA_CONST (as WujiLog.h's WUJI_LOG): the kernel's __TEXT hole is full. */
+#define GPU_LOG(format, ...) do { \
+	static const char gpu_log_format[] __attribute__((section("__DATA_CONST,__const"))) = format; \
+	printf(gpu_log_format, ##__VA_ARGS__); \
+} while (0)
 
 static void
 pg_printf(const char *fmt, ...)
@@ -1436,6 +1441,10 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 	/* a6xx_hfi_queue_write */
 	hfi_inval(cq, 48);
 	uint32_t w = cq[11], r = cq[10];
+	if (w >= HFI_QUEUE_DWORDS || r >= HFI_QUEUE_DWORDS) {   /* wuji: never index cdata with a corrupt header */
+		GPU_LOG("[PUGPU]: HFI command queue header bad (r %u w %u)\n", r, w);
+		return false;
+	}
 	uint32_t space = (r - w - 1) & (HFI_QUEUE_DWORDS - 1);
 	if (space < dwords) {
 		printf("[PUGPU]: HFI command queue full (r %u w %u)\n", r, w);
@@ -1465,17 +1474,23 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 			return false;
 		}
 		gmu_wr(GMU_GMU2HOST_INTR_CLR, 1);
-		for (;;) {
+		/* wuji: bounded (a queue holds at most HFI_QUEUE_DWORDS / 4 messages), and only with sane indices: a zero-size
+		 * header used to leave the read index where it was and spin here for good. */
+		for (unsigned drained = 0; ; drained++) {
 			hfi_inval(rq, 48);
 			hfi_inval(rdata, 0x1000);
 			uint32_t ri = rq[10];
+			if (ri >= HFI_QUEUE_DWORDS || rq[11] >= HFI_QUEUE_DWORDS || drained >= HFI_QUEUE_DWORDS / 4) {
+				GPU_LOG("[PUGPU]: HFI response queue bad (r %u w %u, %u drained)\n", ri, rq[11], drained);
+				return false;
+			}
 			if (ri == rq[11]) {
 				rq[8] = 1;      /* rx_request */
 				hfi_clean(rq, 48);
 				break;
 			}
 			uint32_t resp[19] = {0}, hdr = rdata[ri], size = (hdr >> 8) & 0xff;
-			if (size > 19) {
+			if (size == 0 || size > 19) {
 				printf("[PUGPU]: HFI response size %u too large (hdr %08x)\n", size, hdr);
 				return false;
 			}
@@ -1854,7 +1869,15 @@ ring_put(uint32_t v)
 static void
 ring_kick(void)
 {
-	clean_dcache64((addr64_t)gpu_bufs[0].pa, (unsigned)gpu_bufs[0].bytes, TRUE);
+	/* wuji: only the dwords put since the last kick (ring_put is the ring's only writer), not the whole ring each time. */
+	static uint32_t kicked;
+	if (ring_wptr >= kicked) {
+		clean_dcache64((addr64_t)gpu_bufs[0].pa + 4ull * kicked, 4u * (ring_wptr - kicked), TRUE);
+	} else {
+		clean_dcache64((addr64_t)gpu_bufs[0].pa + 4ull * kicked, (unsigned)gpu_bufs[0].bytes - 4u * kicked, TRUE);
+		clean_dcache64((addr64_t)gpu_bufs[0].pa, 4u * ring_wptr, TRUE);
+	}
+	kicked = ring_wptr;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	unsigned tries = 0;
 	do {
@@ -2243,7 +2266,7 @@ gpu_level12(void)
 static bool
 smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *pages, uint64_t bytes,
     unsigned perm);
-static void smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes);
+static bool smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes);
 
 #define SMMU_TLBI_PAGES   512u      /* Linux arm-smmu-v3's CMDQ_MAX_TLBI_OPS: more pages, the whole ASID */
 #define SMMU_CB_TLBIVAL   0x620u
@@ -2297,6 +2320,9 @@ smmu_tlb_inv(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
 	}
 	if (pages > SMMU_TLBI_PAGES) {
 		ArmSmmu4KStatus st = ArmSmmu4KSyncContextTlb(&smmu_io, c->cb, c->ctx.asid, 0, 1000, &r);
+		if (st != ArmSmmu4KSuccess) {   /* wuji: once more with a longer (still bounded) poll before giving up */
+			st = ArmSmmu4KSyncContextTlb(&smmu_io, c->cb, c->ctx.asid, 0, 100000, &r);
+		}
 		if (st != ArmSmmu4KSuccess) {
 			printf("[PUGPU]: TLB invalidate (ASID %u) for bank %u: status %d\n", c->ctx.asid, c->bank, st);
 		}
@@ -2309,11 +2335,15 @@ smmu_tlb_inv(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
 	(void)smmu_io.barrier(smmu_io.cookie);
 	(void)smmu_io.write32(smmu_io.cookie, c->cb + SMMU_CB_TLBSYNC, UINT32_MAX);
 	(void)smmu_io.barrier(smmu_io.cookie);
-	for (unsigned i = 0; i < 1000; i++) {
+	/* wuji: 1000 quick looks, then up to about 10 ms more at 1 us a look before the caller keeps the memory. */
+	for (unsigned i = 0; i < 1000 + 10000; i++) {
 		uint32_t status = 1;
 		if (smmu_io.read32(smmu_io.cookie, c->cb + SMMU_CB_TLBSTATUS, &status) == 0 && !(status & 1)) {
 			(void)smmu_io.barrier(smmu_io.cookie);
 			return true;
+		}
+		if (i >= 1000) {
+			delay(1);
 		}
 	}
 	printf("[PUGPU]: TLB sync for bank %u did not finish (%llu pages at %#llx)\n", c->bank, pages, iova);
@@ -2372,7 +2402,9 @@ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *p
 		attr = (attr & ~(3ull << 8)) | (3u << 8) | (1u << 2);
 	}
 	unsigned in = c->tcfg.input_bits, start = c->tables.start_level;
-	if (((iova | pa | bytes) & 0xfff) || !bytes || iova + bytes > (1ull << in) || !(perm & ArmSmmu4KRead)) {
+	/* wuji: no iova + bytes (it can wrap past the input range's check) */
+	if (((iova | pa | bytes) & 0xfff) || !bytes || iova >= (1ull << in) || bytes > (1ull << in) - iova ||
+	    !(perm & ArmSmmu4KRead)) {
 		return false;
 	}
 	if (!(perm & ArmSmmu4KExecute)) {
@@ -2413,7 +2445,7 @@ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *p
 		if (!ok) {
 			smmu_clean_run(run, run_end);
 			if (off) {
-				smmu_unmap(c, iova, off);
+				(void)smmu_unmap(c, iova, off);
 			}
 			return false;
 		}
@@ -2840,22 +2872,63 @@ static struct gpu_bo *gpu_bos;
 /* iokit/Kernel/arm/PandoraAdrenoGpu.cpp: unpin an imported buffer's pages. */
 extern void pandora_gpu_release_ref(void *ref);
 
-/* Under the lock: unmap and give back a buffer, from the pool or imported. */
-static void
-gpu_bo_release(struct gpu_bo *b)
+/* Under the lock: take a buffer's GPU mapping away; false when the TLB invalidate did not finish. */
+static bool
+gpu_bo_unmap(struct gpu_bo *b)
 {
+	bool ok = true;
 	if (b->iova) {
-		smmu_unmap(&gpu_smmu, b->iova, b->bytes);
+		ok = smmu_unmap(&gpu_smmu, b->iova, b->bytes);
+		b->iova = 0;
 	}
+	return ok;
+}
+
+/* Under the lock: free the slot; GIVE_BACK returns its memory (the pool range, the import's pinned pages). wuji: without
+ * it the memory stays taken for good, since the GPU may still reach it. */
+static void
+gpu_bo_drop(struct gpu_bo *b, bool give_back)
+{
 	if (b->pages) {
 		kfree_data(b->pages, (vm_size_t)(b->bytes >> 12) * sizeof(uint64_t));
-		pandora_gpu_release_ref(b->ref);
-	} else {
+		if (give_back) {
+			pandora_gpu_release_ref(b->ref);
+		}
+	} else if (give_back) {
 		gpu_pool_free(b->off, b->bytes);
 	}
 	b->pages = NULL;
 	b->ref = NULL;
 	b->used = false;
+}
+
+/* Under the lock: unmap and give back a buffer, from the pool or imported. */
+static void
+gpu_bo_release(struct gpu_bo *b)
+{
+	gpu_bo_drop(b, gpu_bo_unmap(b));
+}
+
+/*
+ * wuji: buffers of a closed client whose work had not retired (pandora_gpu_close): unmapped, so the GPU faults rather than
+ * reach memory given to someone else, but kept (client -1, the fence to wait for in map_seq) until that fence retires.
+ * Under the lock.
+ */
+#define GPU_BO_ZOMBIE   (-1)
+#define GPU_BO_PENDING  (-2)    /* being zeroed by pandora_gpu_bo_alloc outside the lock */
+static uint32_t gpu_zombies;
+static bool gpu_fence_done(uint32_t seq);
+
+static void
+gpu_bo_reap(void)
+{
+	for (unsigned i = 0; gpu_zombies && i < GPU_MAX_BOS; i++) {
+		struct gpu_bo *b = &gpu_bos[i];
+		if (b->used && b->client == GPU_BO_ZOMBIE && gpu_fence_done(b->map_seq)) {
+			gpu_bo_drop(b, true);
+			gpu_zombies--;
+		}
+	}
 }
 static struct {
 	bool used, reset;
@@ -2901,8 +2974,8 @@ pandora_gpu_chip_id(void)
 }
 
 /* Clear the leaves of [iova, iova + bytes), then invalidate them in the TLB (0224: smmu_tlb_inv);
- * table pages stay. */
-static void
+ * table pages stay. wuji: false when the invalidate did not finish (the GPU may still reach the old pages). */
+static bool
 smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
 {
 	uint64_t pool = c->tables.root_physical;
@@ -2933,7 +3006,14 @@ smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
 	}
 	smmu_clean_run(run, run_end);
 	__asm__ volatile ("dsb sy" ::: "memory");
-	(void)smmu_tlb_inv(c, iova, bytes);
+	return smmu_tlb_inv(c, iova, bytes);
+}
+
+/* wuji: whether mapped buffer B holds [va, va + len), without a sum that can wrap. */
+static bool
+gpu_bo_holds(const struct gpu_bo *b, uint64_t va, uint64_t len)
+{
+	return va >= b->iova && va - b->iova <= b->bytes && len <= b->bytes - (va - b->iova);
 }
 
 static struct gpu_bo *
@@ -3050,13 +3130,16 @@ pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns)
 		return EINVAL;
 	}
 	if (!__atomic_load_n(&gpu_irq_on, __ATOMIC_ACQUIRE)) {
-		uint64_t t0 = mach_absolute_time(), ns = 0;
+		/* wuji: polls 64, 128, then every 256 us (was every 100 us: about 10,000 timer wakeups a second for each
+		 * waiter), never past the timeout. */
+		uint64_t t0 = mach_absolute_time(), ns = 0, step = 64;
 		while (!gpu_fence_done(seq)) {
 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 			if (ns >= timeout_ns) {
 				return ETIMEDOUT;
 			}
-			delay(100);
+			delay((int)MIN(step, (timeout_ns - ns) / 1000 + 1));   /* (no + 999: a UINT64_MAX timeout wrapped to 0) */
+			step = MIN(step * 2, 256ull);
 		}
 		return 0;
 	}
@@ -3157,19 +3240,38 @@ void pandora_gpu_close(int client);
 void
 pandora_gpu_close(int client)
 {
-	(void)pandora_gpu_wait(gpu_seqno, 2000000000ull);
+	const uint32_t before = gpu_seqno;
+	(void)pandora_gpu_wait(before, 2000000000ull);
 	lck_mtx_lock(&gpu_lock);
-	unsigned n = 0;
+	/* wuji: what the wait left running (or the client's own later work) keeps its buffers' memory until it retires
+	 * (gpu_bo_reap), unmapped meanwhile. */
+	const uint32_t own = gpu_clients[client].fence;
+	const uint32_t fence = (int32_t)(own - before) > 0 ? own : before;
+	const bool idle = gpu_fence_done(fence);
+	gpu_bo_reap();
+	unsigned n = 0, kept = 0;
 	for (unsigned i = 0; i < GPU_MAX_BOS; i++) {
 		struct gpu_bo *b = &gpu_bos[i];
 		if (b->used && b->client == client) {
-			gpu_bo_release(b);
+			if (idle) {
+				gpu_bo_release(b);
+			} else if (!gpu_bo_unmap(b)) {
+				gpu_bo_drop(b, false);
+			} else {
+				b->client = GPU_BO_ZOMBIE;
+				b->map_seq = fence;
+				gpu_zombies++;
+				kept++;
+			}
 			n++;
 		}
 	}
 	gpu_clients[client].used = false;
 	lck_mtx_unlock(&gpu_lock);
 	printf("[PUGPU]: client %d closed, %u buffers freed\n", client, n);
+	if (kept) {
+		GPU_LOG("[PUGPU]: client %d: GPU busy at close, %u buffers kept until fence %u\n", client, kept, fence);
+	}
 }
 
 /*
@@ -3204,17 +3306,27 @@ pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *
 	}
 	int err = ENOMEM;
 	lck_mtx_lock(&gpu_lock);
+	gpu_bo_reap();
 	const unsigned i = gpu_bo_free_slot();   /* 0331 */
 	const uint64_t off = i < GPU_MAX_BOS ? gpu_pool_alloc(bytes, 1ull << align_log2) : ~0ull;
 	if (off != ~0ull) {
 		struct gpu_bo *b = &gpu_bos[i];
 		/* Zeroed, and out of the CPU caches when the kernel's view is cacheable: the
-		 * client maps it write-combined and the GPU reads it non-cacheably. */
+		 * client maps it write-combined and the GPU reads it non-cacheably. wuji: zeroed without the lock (up to
+		 * 256 MiB held every submission up), the slot taken but no one's (GPU_BO_PENDING) meanwhile. */
+		*b = (struct gpu_bo){ .used = true, .client = GPU_BO_PENDING, .off = off, .bytes = bytes };
+		lck_mtx_unlock(&gpu_lock);
 		gpu_pool_zero(off, bytes);
-		*b = (struct gpu_bo){ .used = true, .client = client, .gen = ++gpu_bo_gen, .off = off, .bytes = bytes };
-		*handle = ((uint64_t)b->gen << 32) | (i + 1);
-		err = 0;
-		gpu_clients[client].allocs++;
+		lck_mtx_lock(&gpu_lock);
+		if (!gpu_clients[client].used) {     /* closed meanwhile */
+			gpu_bo_drop(b, true);
+		} else {
+			b->client = client;
+			b->gen = ++gpu_bo_gen;
+			*handle = ((uint64_t)b->gen << 32) | (i + 1);
+			err = 0;
+			gpu_clients[client].allocs++;
+		}
 	} else {
 		static uint32_t nomem_logs;
 		if (nomem_logs < 4u) {
@@ -3259,7 +3371,8 @@ pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
 	lck_mtx_lock(&gpu_lock);
 	struct gpu_bo *b = gpu_bo_get(client, handle);
 	uint64_t ws = gpu_clients[client].va_start, we = ws + gpu_clients[client].va_size;
-	if (!b || (iova & 0xfff) || !(perm & 1) || (perm & ~3u) || iova < ws || iova + b->bytes > we) {
+	/* wuji: no iova + bytes, which wraps for a large iova and let a mapping outside the window through */
+	if (!b || (iova & 0xfff) || !(perm & 1) || (perm & ~3u) || iova < ws || iova >= we || b->bytes > we - iova) {
 		err = EINVAL;
 	} else if (b->iova) {
 		err = EBUSY;
@@ -3364,6 +3477,7 @@ pandora_gpu_bo_import(int client, const uint64_t *pages, uint32_t n, void *ref, 
 	memcpy(copy, pages, n * sizeof(uint64_t));
 	int err = ENOMEM;
 	lck_mtx_lock(&gpu_lock);
+	gpu_bo_reap();
 	const unsigned i = gpu_bo_free_slot();   /* 0331 */
 	if (i < GPU_MAX_BOS) {
 		struct gpu_bo *b = &gpu_bos[i];
@@ -3512,7 +3626,7 @@ pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *io
 	lck_mtx_lock(&gpu_lock);
 	for (unsigned i = 0; i < n; i++) {
 		const struct gpu_bo *b = gpu_bo_get(client, handle[i]);
-		if (b && b->iova && iova[i] >= b->iova && iova[i] + bytes[i] <= b->iova + b->bytes) {
+		if (b && b->iova && gpu_bo_holds(b, iova[i], bytes[i])) {
 			continue;
 		}
 		gpu_stale_count++;
@@ -3573,15 +3687,17 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 	}
 	int err = 0;
 	lck_mtx_lock(&gpu_lock);
+	unsigned hint = 0;   /* wuji: the previous IB's buffer, looked at first (IBs mostly share one) */
 	for (unsigned i = 0; i < n && !err; i++) {
 		err = EINVAL;
 		if ((iova[i] & 3) || !bytes[i] || (bytes[i] & 3) || bytes[i] / 4 > 0xfffff) {
 			break;
 		}
-		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
+		for (unsigned t = 0; t < GPU_MAX_BOS; t++) {
+			const unsigned j = (hint + t) % GPU_MAX_BOS;
 			struct gpu_bo *b = &gpu_bos[j];
-			if (b->used && b->client == client && b->iova && (b->perm & 1) && iova[i] >= b->iova &&
-			    iova[i] + bytes[i] <= b->iova + b->bytes) {
+			if (b->used && b->client == client && b->iova && (b->perm & 1) && gpu_bo_holds(b, iova[i], bytes[i])) {
+				hint = j;
 				if (i == 0 && !b->pages) {
 					uint64_t pa = gpu_pool_pa + b->off + (iova[i] - b->iova);
 					gpu_pool_sync(pa - gpu_pool_pa, 4, true);
@@ -3618,6 +3734,7 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
 			struct gpu_bo *b = &gpu_bos[j];
 			if (b->used && b->client == client && b->pages && b->iova) {
+				ppnum_t seen = 0;   /* the last kernel page looked at (dirty-only mode) */
 				for (uint64_t k = 0; k < b->bytes >> 12; k++) {
 					/* wuji: only RAM: the display's scanout (a no-map carve-out, gpu_nc_lo..hi) has no physmap
 					 * address, and flushing it stopped the system (apfs-63). */
@@ -3625,24 +3742,32 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 					if ((pa >= gpu_nc_lo && pa < gpu_nc_hi) || !pmap_valid_address(pa)) {
 						continue;
 					}
-					/* wuji: only pages a CPU wrote since the last flush (the pmap's modified bit, cleared once the
-					 * page's last 4 KiB is done). apfs-71/72 flushed 111 MiB at every submission, nearly all of it
-					 * backboardd's GPU-drawn 15.6 MiB frames, with the little cores at 105 C, and both boots
-					 * reset at 143 s. Off with wuji-gpu-flush-dirty=0. */
+					/* wuji: only pages a CPU wrote since the last flush (the pmap's modified bit). apfs-71/72
+					 * flushed 111 MiB at every submission, nearly all of it backboardd's GPU-drawn 15.6 MiB frames,
+					 * with the little cores at 105 C, and both boots reset at 143 s. Off with wuji-gpu-flush-dirty=0.
+					 * One look per kernel page: the bit is cleared first and then the whole page flushed, so a
+					 * CPU write after the clear marks it again (before, the bit was cleared after its 4 KiB
+					 * pieces were flushed, and a write in between was never flushed). */
 					static int dirty_only = -1;
 					if (dirty_only < 0) {
 						dirty_only = 1;
 						(void)PE_parse_boot_argn("wuji-gpu-flush-dirty", &dirty_only, sizeof(dirty_only));
 					}
-					if (dirty_only) {
-						const ppnum_t pn = (ppnum_t)(pa >> PAGE_SHIFT);
-						const bool last = ((pa + 0x1000) & PAGE_MASK) == 0;
+					const ppnum_t pn = (ppnum_t)(pa >> PAGE_SHIFT);
+					const uint64_t base = pa & ~(uint64_t)PAGE_MASK;
+					/* (a kernel page the scanout's range also covers: always, 4 KiB at a time, below) */
+					if (dirty_only && !(base < gpu_nc_hi && base + PAGE_SIZE > gpu_nc_lo)) {
+						if (pn == seen) {
+							continue;   /* flushed (or found clean) just before */
+						}
+						seen = pn;
 						if (!pmap_is_modified(pn)) {
 							continue;
 						}
-						if (last) {
-							pmap_clear_modify(pn);
-						}
+						pmap_clear_modify(pn);
+						flush_dcache64((addr64_t)base, PAGE_SIZE, TRUE);
+						gpu_stat_flushed += PAGE_SIZE;
+						continue;
 					}
 					flush_dcache64((addr64_t)pa, 0x1000, TRUE);
 					gpu_stat_flushed += 0x1000;
@@ -4054,7 +4179,7 @@ gpu_bo_at(uint64_t va, uint64_t len)
 {
 	for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
 		const struct gpu_bo *b = &gpu_bos[j];
-		if (b->used && b->iova && va >= b->iova && va + len <= b->iova + b->bytes) {
+		if (b->used && b->iova && gpu_bo_holds(b, va, len)) {
 			return b;
 		}
 	}
@@ -4254,6 +4379,7 @@ gpu_watch(void)
 	for (unsigned t = 0; ; t++) {   /* 0193: as long as the system runs (lines only on change) */
 		gpu_sleep(5000);
 		lck_mtx_lock(&gpu_lock);
+		gpu_bo_reap();   /* wuji: buffers of closed clients whose work has retired since */
 		/* 0219: how much of each window is mapped, and of the pool taken (allocations; imports are the caller's pages). */
 		uint64_t mapped[GPU_MAX_CLIENTS] = {}, pooled = 0;
 		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
@@ -4454,9 +4580,11 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	uint64_t win_busy = 0, win_ns = 0, at_level[NGPU] = {};
 	uint32_t down = 0, hold = 0, changes = 0, failed = 0, boosts = 0, dcvs_logs = 0, step = 0, nom_logs = 0, gmu_ticks = 0;
 	(void)PE_parse_boot_argn("wuji-gpu-dcvs-step", &step, sizeof(step));
+	/* wuji: idle at the initial level: a look a second (the fault check), until pandora_gpu_submit's kick wakes us. */
+	bool doze = false;
 	for (;;) {
 		uint64_t deadline;
-		clock_interval_to_deadline(DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
+		clock_interval_to_deadline(doze ? 1000u : DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
 		(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
 		thread_block(THREAD_CONTINUE_NULL);
 		gpu_fault_check();   /* 0324 */
@@ -4549,6 +4677,11 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 				failed++;
 			}
 			down = 0;
+		}
+		{
+			uint64_t idle_ns;
+			absolutetime_to_nanoseconds(t - idle_since, &idle_ns);
+			doze = !active && cur == initial && since >= boost_until && idle_ns >= DCVS_IDLE_NS;
 		}
 		if (win_ns >= 10ull * NSEC_PER_SEC) {
 			char used[200];

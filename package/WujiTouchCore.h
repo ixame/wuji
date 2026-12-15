@@ -33,7 +33,9 @@
 #define NVT_MERGE_SPAN 2
 // Grace for partial dropouts (8.3 ms per scan at 120 Hz). A quiet scan releases immediately.
 #define NVT_HOLD_FRAMES 3
-#define NVT_SLOTS 12
+// wuji: 10, not sheng's 12: TouchProbe publishes ids 0..9 (kMax); a slot with id 11 or 12 (apfs-101 reached 9) was tracked, and
+// held the reference frozen, but was never reported.
+#define NVT_SLOTS 10
 // Output axes (short axis follows rows, long axis follows columns), before any display orientation.
 #define NVT_LONG_AXIS_MAX 25600
 #define NVT_SHORT_AXIS_MAX 16000
@@ -95,6 +97,8 @@ struct nvt_touch_core {
     unsigned long peaks_max, peak_overflows, reference_frames;
     // Fingers that went unseen and came back within NVT_HOLD_FRAMES, fingers lifted per miss reason, and frames by type (2 / 4).
     unsigned long holds_bridged, ends[NVT_MISS_KINDS], frames_by_type[2];
+    // wuji: the miss reason (NVT_MISS_*) of the last lift of each tracking id (1..NVT_SLOTS), for TouchProbe's 'up' log.
+    unsigned char end_reason[NVT_SLOTS + 1];
     // Frames since the last finger or palm, counted up to NVT_REFERENCE_SETTLE.
     unsigned quiet_frames;
     struct nvt_slot slots[NVT_SLOTS];
