@@ -1,5 +1,5 @@
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index 4560ea7..15c428f 100644
+index 4560ea7..a83dcee 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
 @@ -1,6 +1,10 @@
@@ -52,6 +52,17 @@ index 4560ea7..15c428f 100644
    IOLockLock (gHost.lock);
    int ok = 0;
    *value = 0xffffffffU;
+@@ -1915,6 +1935,10 @@ extern "C" int native_ufs_log_panic (void)
+ // Re-read the GPT header and entry array and compare their CRCs with what was recorded at root start. 0 = unchanged.
+ extern "C" unsigned native_ufs_store_gpt_check (void)
+ {
++#if defined(WUJI_TRANSPORT) && WUJI_TRANSPORT
++  // wuji: the root layout comes from pinned files, not a GPT partition, and nothing here writes the partition table.
++  if (gStoreGeometry.valid && gHost.ready) return 0;
++#endif
+   if (!gStoreGeometry.valid || !gHost.ready) return 1;
+   static uint8_t block[4096];
+   if (hostRead4k (0, 1, 1, block) != kIOReturnSuccess) return 2;
 diff --git a/RootCommands.h b/RootCommands.h
 index 3115036..42a0e4e 100644
 --- a/RootCommands.h

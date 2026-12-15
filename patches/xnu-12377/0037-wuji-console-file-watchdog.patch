@@ -1,0 +1,88 @@
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index c48fc3b..7aab196 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -2502,9 +2502,15 @@ wuji_var_tmpfs_init(proc_t p)
+  * against them right before it is issued. Block 0 is the header, blocks 1.. a ring of the console stream
+  * (osfmk/console/serial_console.c wuji_log_ring): stream byte n is at ring offset n % ring_bytes. wuji-log=0 turns it off.
+  */
++/* 0037: /data/unixnu/wuji-con.img. UniXNU's BootLog (log=1) owns wuji-log.img, the last blocks of the virtual userdata disk;
++ * this console mirror writes its own file directly through the UFS transport, so it keeps going when BootLog cannot. */
+ static const struct wuji_ufs_extent wuji_log_extents[] = {
+-	{ 0ULL, 4916736ULL, 7680ULL },
+-	{ 7680ULL, 4924928ULL, 512ULL },
++	{ 0ULL, 6608384ULL, 512ULL },
++	{ 512ULL, 6672896ULL, 512ULL },
++	{ 1024ULL, 6673920ULL, 512ULL },
++	{ 1536ULL, 6717952ULL, 1024ULL },
++	{ 2560ULL, 6719488ULL, 512ULL },
++	{ 3072ULL, 6724608ULL, 5120ULL },
+ };
+ #define WUJI_LOG_FILE_BLOCKS 8192ULL
+ #define WUJI_LOG_RING_BLOCKS (WUJI_LOG_FILE_BLOCKS - 1)
+@@ -2659,6 +2665,10 @@ wuji_log_start(void)
+ {
+ 	uint32_t on = 1;
+ 	(void)PE_parse_boot_argn("wuji-log", &on, sizeof(on));
++	extern int wuji_ufs_vready(void);
++	if (on) {
++		(void)wuji_ufs_vready();   /* probes the controller when this runs before storage does */
++	}
+ 	if (!on || wuji_log_on || !wuji_ufs.ready || !wuji_userdata_first_valid) {
+ 		printf("wuji-log: off (arg %u, ufs %d)\n", on, wuji_ufs.ready);
+ 		return;
+@@ -2677,7 +2687,7 @@ wuji_log_start(void)
+ 	(void)PE_parse_boot_argn("wuji-tag", wuji_log_hdr.tag, sizeof(wuji_log_hdr.tag));
+ 	wuji_log_hdr.tag[sizeof(wuji_log_hdr.tag) - 1] = '\0';
+ 	wuji_log_on = TRUE;
+-	printf("wuji-log: console to /data/unixnu/wuji-log.img (userdata+%llu, %llu blocks), tag %s\n",
++	printf("wuji-log: console to /data/unixnu/wuji-con.img (userdata+%llu, %llu blocks), tag %s\n",
+ 	    wuji_log_extents[0].part_block, WUJI_LOG_FILE_BLOCKS, wuji_log_hdr.tag[0] ? wuji_log_hdr.tag : "-");
+ 	wuji_log_flush(FALSE);
+ 	thread_t thread = THREAD_NULL;
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 7bab5fa..93f5bc4 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -794,6 +794,12 @@ bsd_init(void)
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
++	{
++		/* wuji bring-up: the console file, the Gunyah watchdog and the unattended reset (bsd/kern/kern_xxx.c), before storage
++		 * starts, so that a hang there is logged and recovered from. */
++		extern void wuji_autoreset_start(void);
++		wuji_autoreset_start();
++	}
+ 	{
+ 		/*
+ 		 * wuji: UniXNU's source storage (ShengUfs root windows, Apple APFS, RamBlock Data) with native-source-storage=1,
+@@ -1184,9 +1190,6 @@ bsd_init(void)
+ 	}
+ #endif /* DEVFS */
+ 	{
+-		/* wuji bring-up: console to ramoops and the unattended return path (bsd/kern/kern_xxx.c). */
+-		extern void wuji_autoreset_start(void);
+-		wuji_autoreset_start();
+ 		extern int wuji_ufs_mount_cryptex(void);
+ 		(void)wuji_ufs_mount_cryptex();
+ 	}
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+index d4afd2c..0871102 100644
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -575,6 +575,14 @@ wuji_autoreset_start(void)
+ 	if (wuji_autoreset_secs <= 0) {
+ 		return;
+ 	}
++	{
++		/* A hang or a panic stops every thread, the reset below included: the Gunyah watchdog (UniXNU-sheng's BootReset.c, 30 s,
++		 * pinged every 10 s while the kernel runs) then resets the device. */
++		extern int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) __attribute__((weak_import));
++		char text[160] = "no BootReset";
++		int rc = &boot_reset_watchdog ? boot_reset_watchdog(0, text, sizeof(text)) : -1;
++		printf("wuji-autoreset: %s (%d)\n", text, rc);
++	}
+ 	const uint64_t ver = wuji_psci(0x84000000ULL, 0, 0);
+ 	printf("wuji-autoreset: armed, %d s; PSCI version 0x%llx, SYSTEM_RESET2 features %lld\n", wuji_autoreset_secs,
+ 	    (unsigned long long)ver, (long long)(int64_t)wuji_psci(0x8400000aULL, 0xc4000012ULL, 0));

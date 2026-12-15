@@ -32,3 +32,9 @@ arm64-sleep-hook.patch
 0034-wuji-renamex-swap-emulation.patch
 0035-wuji-ufs-log-autoreset.patch
 0036-wuji-official-storage.patch
+0037-wuji-console-file-watchdog.patch
+0038-wuji-ufs-stall-report.patch
+0039-wuji-stall-from-read-path.patch
+0040-wuji-clear-sigp.patch
+0041-sheng-sigp-reinit-assert.patch
+0042-wuji-early-watchdog.patch

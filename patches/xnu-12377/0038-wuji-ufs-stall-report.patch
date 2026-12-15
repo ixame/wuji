@@ -1,0 +1,282 @@
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index 7aab196..b1c3b81 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -163,6 +163,57 @@ static LCK_MTX_DECLARE(wuji_ufs_cmd_lock, &wuji_ufs_lock_grp);
+  */
+ static LCK_MTX_DECLARE(wuji_ufs_bounce_lock, &wuji_ufs_lock_grp);
+ 
++/*
++ * 0038: who holds the UFS command lock, since when, and the command in flight, for the stall report (wuji_ufs_stall_text):
++ * on 6 of 8 source-storage boots both log writers stopped within a second of storage start while APFS kept reading.
++ */
++volatile uint64_t wuji_cmd_owner_tid, wuji_cmd_owner_since, wuji_cmd_op_lba, wuji_cmd_op_start, wuji_cmd_count, wuji_cmd_timeouts;
++volatile uint32_t wuji_cmd_op, wuji_cmd_waiters;
++static char wuji_cmd_owner_name[32];
++/* Set only by the stall report's own thread while it writes with the lock held elsewhere (wuji_log_flush_emergency). */
++static volatile boolean_t wuji_ufs_emergency;
++static thread_t volatile wuji_ufs_emergency_thread;
++
++static void
++wuji_cmd_owned(void)
++{
++	wuji_cmd_owner_tid = thread_tid(current_thread());
++	wuji_cmd_owner_since = mach_absolute_time();
++	strlcpy(wuji_cmd_owner_name, proc_best_name(current_proc()), sizeof(wuji_cmd_owner_name));
++}
++
++static void
++wuji_cmd_lock(void)
++{
++	if (__improbable(wuji_ufs_emergency) && current_thread() == wuji_ufs_emergency_thread) {
++		return;
++	}
++	os_atomic_inc(&wuji_cmd_waiters, relaxed);
++	lck_mtx_lock(&wuji_ufs_cmd_lock);
++	os_atomic_dec(&wuji_cmd_waiters, relaxed);
++	wuji_cmd_owned();
++}
++
++static boolean_t
++wuji_cmd_trylock(void)
++{
++	if (!lck_mtx_try_lock(&wuji_ufs_cmd_lock)) {
++		return FALSE;
++	}
++	wuji_cmd_owned();
++	return TRUE;
++}
++
++static void
++wuji_cmd_unlock(void)
++{
++	if (__improbable(wuji_ufs_emergency) && current_thread() == wuji_ufs_emergency_thread) {
++		return;
++	}
++	wuji_cmd_owner_tid = 0;
++	lck_mtx_unlock(&wuji_ufs_cmd_lock);
++}
++
+ /* The data path the probe chose, for the periodic log (bsd/dev/wuji_cpu.c). */
+ char wuji_ufs_dma_status[128] = "not probed";
+ 
+@@ -299,9 +350,28 @@ ufs_put32(uint8_t *base, size_t offset, uint32_t value)
+  * completion.  Returns 0 when the device reports success, otherwise an errno
+  * and the OCS/response bytes in the log.
+  */
++static int ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
++    uint32_t length, boolean_t to_device, uint32_t *ocs_out);
++
+ static int
+ ufs_command_unlocked(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+     uint32_t length, boolean_t to_device, uint32_t *ocs_out)
++{
++	wuji_cmd_op_lba = cdb_len >= 6 ? ((uint64_t)cdb[2] << 24 | (uint64_t)cdb[3] << 16 | (uint64_t)cdb[4] << 8 | cdb[5]) : 0;
++	wuji_cmd_op_start = mach_absolute_time();
++	wuji_cmd_op = 0x100u | cdb[0];
++	os_atomic_inc(&wuji_cmd_count, relaxed);
++	int error = ufs_command_unlocked_raw(lun, cdb, cdb_len, length, to_device, ocs_out);
++	if (error == ETIMEDOUT) {
++		os_atomic_inc(&wuji_cmd_timeouts, relaxed);
++	}
++	wuji_cmd_op = 0;
++	return error;
++}
++
++static int
++ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
++    uint32_t length, boolean_t to_device, uint32_t *ocs_out)
+ {
+ 	uint8_t *utrd = wuji_ufs.ctrl + UTRD_OFF;
+ 	uint8_t *ucd = wuji_ufs.ctrl + UCD_OFF;
+@@ -399,9 +469,9 @@ ufs_command(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+     uint32_t length, boolean_t to_device, uint32_t *ocs_out)
+ {
+ 	int error;
+-	lck_mtx_lock(&wuji_ufs_cmd_lock);
++	wuji_cmd_lock();
+ 	error = ufs_command_unlocked(lun, cdb, cdb_len, length, to_device, ocs_out);
+-	lck_mtx_unlock(&wuji_ufs_cmd_lock);
++	wuji_cmd_unlock();
+ 	return error;
+ }
+ 
+@@ -433,11 +503,11 @@ ufs_read_blocks_mode(uint64_t lba, uint32_t blocks, void *dst,
+ 		length = run * WUJI_UFS_BLOCK;
+ 		if (!command_locked) {
+ 			if (command_try) {
+-				if (!lck_mtx_try_lock(&wuji_ufs_cmd_lock)) {
++				if (!wuji_cmd_trylock()) {
+ 					return EBUSY;
+ 				}
+ 			} else {
+-				lck_mtx_lock(&wuji_ufs_cmd_lock);
++				wuji_cmd_lock();
+ 			}
+ 		}
+ 		cdb[0] = 0x28;                /* READ(10) */
+@@ -455,7 +525,7 @@ ufs_read_blocks_mode(uint64_t lba, uint32_t blocks, void *dst,
+ 			memcpy(out, wuji_ufs.data, length);
+ 		}
+ 		if (!command_locked) {
+-			lck_mtx_unlock(&wuji_ufs_cmd_lock);
++			wuji_cmd_unlock();
+ 		}
+ 		if (error) {
+ 			return error;
+@@ -2551,10 +2621,10 @@ ufs_write_blocks_fua(uint64_t lba, uint32_t blocks, const void *src)
+ 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+ 		0, (uint8_t)(blocks >> 8), (uint8_t)blocks, 0 };
+ 	uint32_t ocs = 0;
+-	lck_mtx_lock(&wuji_ufs_cmd_lock);
++	wuji_cmd_lock();
+ 	memcpy(wuji_ufs.data, src, (size_t)blocks * WUJI_UFS_BLOCK);
+ 	int error = ufs_command_unlocked(0, cdb, sizeof(cdb), blocks * WUJI_UFS_BLOCK, TRUE, &ocs);
+-	lck_mtx_unlock(&wuji_ufs_cmd_lock);
++	wuji_cmd_unlock();
+ 	return error;
+ }
+ 
+@@ -2595,10 +2665,20 @@ wuji_log_write(uint64_t file_block, uint32_t blocks, const uint8_t *src)
+ 	return 0;
+ }
+ 
++static void wuji_log_flush_body(boolean_t final);
++
+ static void
+ wuji_log_flush(boolean_t final)
+ {
+ 	lck_mtx_lock(&wuji_log_lock);
++	wuji_log_flush_body(final);
++	lck_mtx_unlock(&wuji_log_lock);
++}
++
++/* wuji_log_lock held, or the stall report's emergency write (the lock's holder is stuck). */
++static void
++wuji_log_flush_body(boolean_t final)
++{
+ 	const uint64_t ring = WUJI_LOG_RING_BLOCKS * WUJI_UFS_BLOCK;
+ 	uint64_t total = os_atomic_load(&wuji_log_ring_total, relaxed);
+ 	uint64_t from = wuji_log_flushed & ~(uint64_t)(WUJI_UFS_BLOCK - 1);
+@@ -2637,7 +2717,6 @@ wuji_log_flush(boolean_t final)
+ 	if (wuji_log_write(0, 1, wuji_log_buf) != 0) {
+ 		wuji_log_hdr.errors++;
+ 	}
+-	lck_mtx_unlock(&wuji_log_lock);
+ }
+ 
+ void wuji_log_flush_final(void);
+@@ -2817,10 +2896,10 @@ wuji_ufs_vwrite(uint64_t lba, uint32_t blocks, const void *src, int fua)
+ 			(uint8_t)(physical >> 24), (uint8_t)(physical >> 16), (uint8_t)(physical >> 8), (uint8_t)physical,
+ 			0, (uint8_t)(run >> 8), (uint8_t)run, 0 };
+ 		uint32_t ocs = 0;
+-		lck_mtx_lock(&wuji_ufs_cmd_lock);
++		wuji_cmd_lock();
+ 		memcpy(wuji_ufs.data, in, (size_t)run * WUJI_UFS_BLOCK);
+ 		int error = ufs_command_unlocked(0, cdb, sizeof(cdb), run * WUJI_UFS_BLOCK, TRUE, &ocs);
+-		lck_mtx_unlock(&wuji_ufs_cmd_lock);
++		wuji_cmd_unlock();
+ 		if (error) {
+ 			return error;
+ 		}
+@@ -2860,3 +2939,60 @@ wuji_retire_builtin_apfs(void)
+ 	int error = entry ? vfs_fsremove((vfstable_t)entry) : ENOENT;
+ 	printf("wuji-vud: built-in apfs retired: %d\n", error);
+ }
++
++/* 0038: the command lock and the command in flight, as text, for the stall report of bsd/kern/kern_xxx.c. */
++void wuji_ufs_stall_text(char *out, size_t size);
++void
++wuji_ufs_stall_text(char *out, size_t size)
++{
++	uint64_t now = mach_absolute_time(), held = 0, op_ns = 0;
++	uint64_t since = wuji_cmd_owner_since, start = wuji_cmd_op_start, tid = wuji_cmd_owner_tid;
++	uint32_t op = wuji_cmd_op;
++	if (tid && since && now > since) {
++		absolutetime_to_nanoseconds(now - since, &held);
++	}
++	if (op && start && now > start) {
++		absolutetime_to_nanoseconds(now - start, &op_ns);
++	}
++	snprintf(out, size, "wuji-stall: ufs lock owner tid %llu (%s) held %llu ms, waiters %u, command %s op 0x%02x lba %llu for %llu ms, "
++	    "commands %llu timeouts %llu, doorbell 0x%x is 0x%x hcs 0x%x",
++	    tid, tid ? wuji_cmd_owner_name : "-", held / 1000000, wuji_cmd_waiters, op ? "in flight" : "none", op & 0xff,
++	    wuji_cmd_op_lba, op_ns / 1000000, wuji_cmd_count, wuji_cmd_timeouts,
++	    wuji_ufs.ready ? ufs_read(UFS_UTRLDBR) : 0, wuji_ufs.ready ? ufs_read(UFS_IS) : 0, wuji_ufs.ready ? ufs_read(UFS_HCS) : 0);
++}
++
++/* 0038: write the console mirror once more without waiting: through the lock when free, else directly when the lock's owner
++ * has no command in flight (it waits elsewhere, so the controller is idle); never while a command runs. */
++uint64_t wuji_log_seq(void);
++uint64_t
++wuji_log_seq(void)
++{
++	return wuji_log_hdr.seq;
++}
++
++void wuji_log_flush_emergency(void);
++void
++wuji_log_flush_emergency(void)
++{
++	if (!wuji_log_on) {
++		return;
++	}
++	/* The mirror's own writer may be the one stuck (holding wuji_log_lock while it waits for the command lock): the body is
++	 * run here without wuji_log_lock, that writer cannot move meanwhile. */
++	boolean_t log_locked = lck_mtx_try_lock(&wuji_log_lock);
++	if (wuji_cmd_trylock()) {
++		wuji_cmd_unlock();
++		wuji_log_flush_body(FALSE);
++	} else if (wuji_cmd_op != 0) {
++		printf("wuji-stall: a command is in flight, the mirror is not written\n");
++	} else {
++		/* The command lock's owner waits elsewhere, the controller is idle: write directly, that lock not taken. */
++		wuji_ufs_emergency_thread = current_thread();
++		wuji_ufs_emergency = TRUE;
++		wuji_log_flush_body(FALSE);
++		wuji_ufs_emergency = FALSE;
++	}
++	if (log_locked) {
++		lck_mtx_unlock(&wuji_log_lock);
++	}
++}
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+index 0871102..3bef107 100644
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -543,10 +543,35 @@ static void
+ wuji_autoreset_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	uint64_t snapshot_ns = 0;
++	/* 0038: both log writers still for 6 s (UniXNU's BootLog rounds, the console mirror's flushes): report the UFS command lock. */
++	extern volatile uint32_t boot_log_rounds __attribute__((weak_import));
++	extern uint64_t wuji_log_seq(void);
++	extern void wuji_ufs_stall_text(char *out, size_t size);
++	extern void wuji_log_flush_emergency(void);
++	uint32_t last_rounds = 0;
++	uint64_t last_seq = 0, still_since = 0;
++	int stall_reports = 0;
+ 	for (;;) {
+ 		assert_wait_timeout((event_t)&wuji_autoreset_secs, THREAD_UNINT, 1000, NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 		uint64_t now = wuji_uptime_ns();
++		{
++			uint32_t rounds = &boot_log_rounds ? boot_log_rounds : 0;
++			uint64_t seq = wuji_log_seq();
++			if (rounds != last_rounds || seq != last_seq || seq == 0) {
++				last_rounds = rounds;
++				last_seq = seq;
++				still_since = now;
++			} else if (now - still_since >= 6 * NSEC_PER_SEC && stall_reports < 3) {
++				char text[300];
++				wuji_ufs_stall_text(text, sizeof(text));
++				printf("%s; BootLog rounds %u, mirror flushes %llu, still for %llu s\n", text, rounds, seq,
++				    (now - still_since) / NSEC_PER_SEC);
++				wuji_log_flush_emergency();
++				stall_reports++;
++				still_since = now;
++			}
++		}
+ 		if (wuji_snapshot_taken && snapshot_ns == 0) {
+ 			snapshot_ns = now;
+ 		}

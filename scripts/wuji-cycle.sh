@@ -24,7 +24,18 @@ serial=$(adb_serial)
 if [ -n "$serial" ]; then
   adb -s "$serial" exec-out "$READ" > "$OUT/before.bin" 2>/dev/null
   before=$(python3 "$HERE/wuji-log-read.py" "$OUT/before.bin" /dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("boot_id",0))')
-  log "android $serial: reboot bootloader"
+  # Clear block 0 of both log files (BootLog's window and the kernel's console mirror), raw and only if it still holds what was
+  # read: a run that stops before its first write then shows no log, not the previous run's (as apfs-13-ipifix-1 did). Each
+  # previous log was already pulled by the cycle that ran it.
+  head -c 4096 /dev/zero > "$OUT/zero4k"
+  adb -s "$serial" push "$OUT/zero4k" /data/local/tmp/zero4k >/dev/null 2>&1
+  for f in wuji-log wuji-con; do
+    OLDSUM=$(adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawreadat /data/unixnu/$f.img /dev/block/by-name/userdata 0 4096 2>/dev/null'" | shasum -a 256 | cut -c1-64)
+    adb -s "$serial" shell "su -c '/data/local/tmp/pinfile rawwriteat /data/unixnu/$f.img /dev/block/by-name/userdata 0 $OLDSUM --yes < /data/local/tmp/zero4k'" >> "$OUT/cycle.log" 2>&1
+    NOW=$(adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawreadat /data/unixnu/$f.img /dev/block/by-name/userdata 0 4096 2>/dev/null'" | shasum -a 256 | cut -c1-64)
+    if [ "$NOW" != "$(shasum -a 256 < "$OUT/zero4k" | cut -c1-64)" ]; then log "$f.img: header not cleared"; exit 6; fi
+  done
+  log "android $serial: log headers cleared; reboot bootloader"
   adb -s "$serial" reboot bootloader
 elif [ -z "$(fb_serial)" ]; then
   log "no device in Android or fastboot"; exit 2
@@ -54,6 +65,10 @@ for _ in $(seq 1 120); do
 done
 adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawread /data/unixnu/wuji-log.img /dev/block/by-name/userdata 2>/dev/null'" > "$OUT/log.bin" 2>/dev/null
 adb -s "$serial" shell 'getprop ro.boot.bootreason; getprop sys.boot.reason' > "$OUT/bootreason.txt" 2>&1
+# The kernel's own console mirror (patch 0037), written directly through the UFS transport: present even when BootLog stalls.
+adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawread /data/unixnu/wuji-con.img /dev/block/by-name/userdata 2>/dev/null'" > "$OUT/con.bin" 2>/dev/null
+python3 "$HERE/wuji-log-read.py" "$OUT/con.bin" "$OUT/console-wuji.txt" > "$OUT/con-header.json" 2>/dev/null
+log "console mirror $(cat "$OUT/con-header.json" 2>/dev/null)"
 magic=$(head -c 8 "$OUT/log.bin" 2>/dev/null)
 if [ "$magic" = "SHLOG001" ]; then
   # UniXNU's BootLog (log=1) writes this file through ShengUfs: decode with UniXNU-sheng's reader.

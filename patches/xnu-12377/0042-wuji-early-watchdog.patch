@@ -1,0 +1,75 @@
+diff --git a/osfmk/arm/wuji_cpu_idle.c b/osfmk/arm/wuji_cpu_idle.c
+index 7b6775c..f155482 100644
+--- a/osfmk/arm/wuji_cpu_idle.c
++++ b/osfmk/arm/wuji_cpu_idle.c
+@@ -230,9 +230,53 @@ wuji_clear_sigp_all(void)
+ 	for (unsigned i = 0; i <= (unsigned)ml_get_max_cpu_number(); i++) {
+ 		cpu_data_t *cd = (cpu_data_t *)CpuDataEntries[i].cpu_data_vaddr;
+ 		if (cd != NULL && cd->cpu_running && (cd->cpu_signal & SIGPdisabled)) {
+-			os_atomic_andnot(&cd->cpu_signal, SIGPdisabled, relaxed);
++			/* Counted as a recovery first: a core still on its way through processor_cpu_reinit must not assert (0041). */
++			extern volatile uint32_t sheng_sigp_recovered;
++			os_atomic_inc(&sheng_sigp_recovered, relaxed);
++			os_atomic_andnot(&cd->cpu_signal, SIGPdisabled, acq_rel);
+ 			cleared++;
+ 		}
+ 	}
+ 	printf("wuji-clear-sigp: SIGPdisabled cleared on %u cores\n", cleared);
+ }
++
++/*
++ * 0042: the Gunyah watchdog (SMC 0x86000005..8, as UniXNU-sheng's package/BootReset.c) armed once, before IOKit starts and the secondary
++ * cores come up. Until bsd_init takes it over and pings it (wuji_autoreset_start), nothing pings it: a boot that stops in between, where
++ * there is no log and no thread to reset the device, is back in Android after 30 s instead of waiting for the power key.
++ */
++#define WUJI_WDT_CONTROL  0x86000005ULL
++#define WUJI_WDT_STATUS   0x86000006ULL
++#define WUJI_WDT_SET_TIME 0x86000008ULL
++#define WUJI_WDT_ENABLE   3
++#define WUJI_WDT_DISABLE  2
++static uint64_t
++wuji_wdt_smc(uint64_t fid, uint64_t a1, uint64_t a2)
++{
++	register uint64_t x0 __asm__("x0") = fid;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory", "x4", "x5", "x6", "x7", "x8",
++	    "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
++	return x0;
++}
++
++void wuji_early_watchdog(void);
++void
++wuji_early_watchdog(void)
++{
++	int secs = 0;
++	if (!PE_parse_boot_argn("wuji-autoreset", &secs, sizeof(secs)) || secs <= 0) {
++		return;
++	}
++	const int64_t status = (int64_t)wuji_wdt_smc(WUJI_WDT_STATUS, 0, 0);
++	if (status != 0) {
++		printf("wuji-early-watchdog: status %lld, not armed\n", (long long)status);
++		return;
++	}
++	(void)wuji_wdt_smc(WUJI_WDT_CONTROL, WUJI_WDT_DISABLE, 0);
++	const int64_t set = (int64_t)wuji_wdt_smc(WUJI_WDT_SET_TIME, 30000, 30000);
++	const int64_t enable = set == 0 ? (int64_t)wuji_wdt_smc(WUJI_WDT_CONTROL, WUJI_WDT_ENABLE, 0) : -1;
++	printf("wuji-early-watchdog: set %lld enable %lld\n", (long long)set, (long long)enable);
++}
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index cf7a3c9..7fe0f96 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -802,6 +802,11 @@ kernel_bootstrap_thread(void)
+ 	vm_kernel_addrhash_salt_ext = early_random();
+ 
+ #ifdef  IOKIT
++	{
++		/* wuji: the Gunyah watchdog from here on, so that a hang or panic before bsd_init resets the device too. */
++		extern void wuji_early_watchdog(void);
++		wuji_early_watchdog();
++	}
+ 	kernel_bootstrap_log("PE_init_iokit");
+ 	PE_init_iokit();
+ #endif

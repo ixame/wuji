@@ -104,6 +104,16 @@ int boot_reset_probe(char *text, unsigned cap) {
   const uint64_t ver = psci(PsciVersion, 0);
   const int64_t f_reset = (int64_t)psci(PsciFeatures, PsciSystemReset), f2_32 = (int64_t)psci(PsciFeatures, PsciSystemReset2_32),
                 f2_64 = (int64_t)psci(PsciFeatures, PsciSystemReset2_64);
+  // wuji (SM8850): the SPMI arbiter and SDAM facts above are SM8550's and unverified here, and wuji returns to Android
+  // through PSCI alone; an arbiter transaction at BootLog's start lined up with the hangs right after storage start.
+  // reset-probe=1 runs it anyway.
+  uint32_t spmi = 0;
+  PE_parse_boot_argn("reset-probe", &spmi, sizeof spmi);
+  if (spmi != 1) {
+    snprintf(text, cap, "psci v%x reset=%lld reset2_32=%lld reset2_64=%lld | spmi not probed (wuji)", (unsigned)ver,
+             (long long)f_reset, (long long)f2_32, (long long)f2_64);
+    return 1;
+  }
   struct reset_maps m;
   uint8_t cell = 0xff;
   int open_rc = open_maps(&m, 0), read_rc = -1;

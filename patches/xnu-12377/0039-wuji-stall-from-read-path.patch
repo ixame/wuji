@@ -1,0 +1,102 @@
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index b1c3b81..5556611 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -2848,11 +2848,59 @@ wuji_vud_run(uint64_t lba, uint32_t blocks, uint64_t *physical, uint32_t *run)
+ 	return s;
+ }
+ 
++/*
++ * 0039: the stall check without a timer. On the hanging boots every thread that sleeps on a timer stopped (the Gunyah
++ * watchdog's pinger, BootLog's writer, the console mirror and the autoreset thread) while APFS kept reading; this runs from
++ * that read path at most once a second.
++ */
++extern volatile uint32_t boot_log_rounds __attribute__((weak_import));
++extern void wuji_cpu_stall_text(char *out, size_t size);
++void wuji_ufs_stall_text(char *out, size_t size);
++void wuji_log_flush_emergency(void);
++uint64_t wuji_log_seq(void);
++static volatile uint64_t wuji_stall_last_poll;
++static uint64_t wuji_stall_still_since, wuji_stall_last_seq;
++static uint32_t wuji_stall_last_rounds;
++static int wuji_stall_reports;
++
++static void
++wuji_stall_poll(void)
++{
++	static uint64_t second;
++	if (second == 0) {
++		nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
++	}
++	uint64_t now = mach_absolute_time(), last = wuji_stall_last_poll;
++	if (now - last < second || !os_atomic_cmpxchg(&wuji_stall_last_poll, last, now, relaxed)) {
++		return;
++	}
++	uint32_t rounds = &boot_log_rounds ? boot_log_rounds : 0;
++	uint64_t seq = wuji_log_seq();
++	if (rounds != wuji_stall_last_rounds || seq != wuji_stall_last_seq || seq == 0) {
++		wuji_stall_last_rounds = rounds;
++		wuji_stall_last_seq = seq;
++		wuji_stall_still_since = now;
++		return;
++	}
++	if (now - wuji_stall_still_since < 3 * second || wuji_stall_reports >= 3) {
++		return;
++	}
++	wuji_stall_reports++;
++	wuji_stall_still_since = now;
++	char text[1024];
++	wuji_ufs_stall_text(text, sizeof(text));
++	printf("%s; BootLog rounds %u, mirror flushes %llu (read path)\n", text, rounds, seq);
++	wuji_cpu_stall_text(text, sizeof(text));
++	printf("%s\n", text);
++	wuji_log_flush_emergency();
++}
++
+ int wuji_ufs_vread(uint64_t lba, uint32_t blocks, void *dst);
+ int
+ wuji_ufs_vread(uint64_t lba, uint32_t blocks, void *dst)
+ {
+ 	uint8_t *out = (uint8_t *)dst;
++	wuji_stall_poll();
+ 	if (!wuji_ufs_vready() || dst == NULL) {
+ 		return EIO;
+ 	}
+diff --git a/osfmk/arm/wuji_cpu_idle.c b/osfmk/arm/wuji_cpu_idle.c
+index 8d14348..c7a9518 100644
+--- a/osfmk/arm/wuji_cpu_idle.c
++++ b/osfmk/arm/wuji_cpu_idle.c
+@@ -180,3 +180,33 @@ pandora_idle_log(void)
+ 	    pidle_fail[0] + pidle_fail[1] + pidle_fail[2] + pidle_fail[3] + pidle_fail[4] + pidle_fail[5] + pidle_fail[6] +
+ 	    pidle_fail[7], pidle_error);
+ }
++
++/*
++ * 0039: every CPU's state for the stall report (bsd/dev/wuji_ufs.c wuji_stall_poll), which runs from the UFS read path so that
++ * it needs no timer: the thread it runs, whether that is its idle thread, its next timer deadline against now, and its
++ * interrupt, IPI and timer counts. A CPU whose counts stop and whose deadline lies in the past is the one that no longer takes
++ * interrupts.
++ */
++#include <arm/cpu_data_internal.h>
++#include <kern/thread.h>
++void wuji_cpu_stall_text(char *out, size_t size);
++void
++wuji_cpu_stall_text(char *out, size_t size)
++{
++	size_t at = 0;
++	uint64_t now = mach_absolute_time();
++	at += (size_t)snprintf(out + at, size - at, "wuji-stall: cpus (now %llu):", now);
++	for (unsigned i = 0; i <= (unsigned)ml_get_max_cpu_number() && at + 1 < size; i++) {
++		cpu_data_t *cd = (cpu_data_t *)CpuDataEntries[i].cpu_data_vaddr;
++		if (cd == NULL) {
++			continue;
++		}
++		thread_t th = cd->cpu_active_thread;
++		processor_t pr = cpu_to_processor((int)i);
++		const bool idle = th != THREAD_NULL && pr != PROCESSOR_NULL && th == pr->idle_thread;
++		int64_t due = (int64_t)(cd->rtclock_timer.deadline - now);
++		at += (size_t)snprintf(out + at, size - at, " [%u %s tid=%llu run=%d due=%lldus irq=%llu ipi=%llu tmr=%llu sig=0x%x]",
++		    i, idle ? "idle" : "busy", th ? thread_tid(th) : 0ULL, cd->cpu_running ? 1 : 0, due / 24,
++		    cd->cpu_stat.irq_ex_cnt, cd->cpu_stat.ipi_cnt, cd->cpu_stat.timer_cnt, (unsigned)cd->cpu_signal);
++	}
++}
