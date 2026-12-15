@@ -24,6 +24,10 @@ static IOService *activeGOPPresenter,*activeGOPNub;
 // GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
 static IOService *gpuHandoffPresenter;
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
+// display120 (WujiDpu.c, WujiDpuPresent.cpp; wuji-f bit 0x8): weak, they are linked with the GPU objects only.
+extern "C" bool wuji_dpu_offer(IOService *,void *,IOMemoryDescriptor *,uint64_t,uint32_t,uint32_t,uint32_t) __attribute__((weak_import));
+extern "C" void wuji_dpu_note_prepare(void) __attribute__((weak_import));
+extern "C" void wuji_dpu_start(void) __attribute__((weak_import));
 extern "C" void native_gop_presenter_set_source(IOService *presenter,IOService *nub);
 volatile uint32_t native_legacy_gpu_fallbacks,native_legacy_gpu_last_status;
 static IOService *activeLegacyDisplay;
@@ -97,6 +101,7 @@ bool native_legacy_prepare_scanout(void) {
     // Yield to any in-flight diagnostic writer; never spin on a preempted
     // holder or claim a frame that the console can still overwrite.
     const uint64_t began=probeNowUs();
+    if (&wuji_dpu_note_prepare) wuji_dpu_note_prepare();
     for (unsigned attempt=0;attempt<100;++attempt) {
         native_legacy_prepare_attempts=attempt+1;
         if (boot_progress_prepare_scanout()) {
@@ -289,6 +294,7 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,c
     }
 }
 bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t format) {
+    if (&wuji_dpu_offer && wuji_dpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format)) return true;
     return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format);
 }
 void native_legacy_gpu_fallback_observed(int status) {
@@ -526,6 +532,8 @@ extern "C" void wuji_touch_probe(void);          // TouchProbe.cpp
 extern "C" void wuji_backlight_start(void);       // WujiBacklight.cpp
 extern "C" void wuji_battery_start(void);         // WujiBattery.cpp
 extern "C" void wuji_usb_start(void);             // WujiUsb.cpp (wuji-f bit 0x1)
+extern "C" void wuji_usb_xdci_start(void);        // WujiUsbXdci.cpp (wuji-f bit 0x100)
+extern "C" void wuji_power_start(void);           // WujiPower.cpp (wuji-f bit 0x20)
 extern "C" void pudding_gpu_init(void) __attribute__((weak_import));   // WujiGpu.c (boot-arg pudding_gpu=N; absent without firmware)
 extern "C" void wuji_adreno_publish(void);   // WujiAdrenoPublish.cpp (boot-arg wuji-gpu-metal=1; absent without the accelerator)
 extern "C" void native_hid_input_probe(void);     // HidInputProbe.cpp
@@ -614,6 +622,9 @@ void native_legacy_display_late_probe(void) {
     wuji_backlight_start();
     wuji_battery_start();
     wuji_usb_start();
+    wuji_usb_xdci_start();
+    wuji_power_start();
+    if (&wuji_dpu_start) wuji_dpu_start();
     if (&pudding_gpu_init) pudding_gpu_init();
     wuji_adreno_publish();
     native_hid_input_probe();

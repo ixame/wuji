@@ -4,8 +4,8 @@
 // Mac, /dev/cu.usbmodem* (cat or screen it). It replays the console ring from its start (the whole boot, up to 1 MiB) and then
 // follows it. This is how UniXNU-pudding (scripts/pudding_usb.c, Xiaomi 17, SM8850) and data-a-live (wsl/pandora_usb.c, Xiaomi 17
 // Pro, SM8850) get their live logs, with the same core (QcomXnuUsbDebug: WujiUsbCdc.c, WujiUsbDwc3.c, WujiUsbQualify.c,
-// WujiUsbBypass.c). The Apple device stack (AppleUSBXDCI, IOUSBDeviceFamily, usbmuxd, idevicesyslog) is milestone 2: it needs
-// UniXNU-sheng's drivers/QcomDwc3, whose submodule is not checked out (refs/UniXNU-sheng/drivers/QcomDwc3 is empty).
+// WujiUsbBypass.c). The Apple device stack (AppleUSBXDCI, IOUSBDeviceFamily, usbmuxd, idevicesyslog) is milestone 2
+// (WujiUsbXdci.cpp, wuji-f 0x100, from UniXNU-sheng's drivers/QcomDwc3): it drives the same controller and refuses to start with 0x1.
 //
 // Order, as pandora's pu_probe and pu_serial, one kernel thread:
 //  1. Survey, reads only, each region named before its first access (TouchProbe.cpp next()): GCC USB30_PRIM (five clocks, BCR,
@@ -121,7 +121,7 @@ int survey() {
     IOSleep(100);
     dwcDump(kLater);
     if (!mapWindow(gSmmu, kSmmu, kSmmuBytes)) return -4;
-    next(kWhatSmmu, kSmmu, 50);
+    next(kWhatSmmu, kSmmu, 1200);   // as the other regions: long enough for wuji_ufs.c to copy the line before a possible hang
     // TouchProbe.cpp smmuDump: the stream match registers and the bank they select (SMMUv2: banks from (1 << (NUMPAGENDXB + 1))
     // pages; GR1 one page in: CBAR n at +4n, CBA2R n at +0x800 + 4n).
     const uint32_t cr0 = rd(gSmmu, 0), idr0 = rd(gSmmu, 0x20), idr1 = rd(gSmmu, 0x24), nsmr = idr0 & 0xffu;

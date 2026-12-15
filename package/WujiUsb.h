@@ -6,10 +6,12 @@
 
 // wuji-f bit 0x1: USB on. Without it nothing below runs and no register is touched.
 #define WUJI_F_USB            0x00000001u
-// Sub-options, only looked at with WUJI_F_USB set (bits 16-18 are USB's; the lead may move them, only these macros name them):
-#define WUJI_F_USB_AUDIT      0x00010000u   // read-only survey (GCC USB30_PRIM, DWC3, QSCRATCH, SMMU stream 0x40); no write at all
-#define WUJI_F_USB_FAST       0x00020000u   // poll every 1 ms always (default: 1 ms while busy, 10 ms idle, 50 ms with no host)
-#define WUJI_F_USB_LIVE_ONLY  0x00040000u   // start at the console ring's end instead of replaying the boot (up to 1 MiB)
+// Sub-options, only looked at with WUJI_F_USB set (bits 12-14 are USB's; only these macros name them). Not 0x10000/0x20000/0x40000:
+// those are WujiWifi.c WUJI_F_WIFI_SURVEY/_FW and WujiAudio.h WUJI_F_AUDIO_LOOK, so wuji-f=0x10003 would have made Wi-Fi survey-only too.
+// Taken elsewhere: 0x100/0x200/0x800 (WujiUsbXdci.h), 0x400 (WujiAudio.h), 0x80000 and up (DPU, GPU, sleep, audio).
+#define WUJI_F_USB_AUDIT      0x00001000u   // read-only survey (GCC USB30_PRIM, DWC3, QSCRATCH, SMMU stream 0x40); no write at all
+#define WUJI_F_USB_FAST       0x00002000u   // poll every 1 ms always (default: 1 ms while busy, 10 ms idle, 50 ms with no host)
+#define WUJI_F_USB_LIVE_ONLY  0x00004000u   // start at the console ring's end instead of replaying the boot (up to 1 MiB)
 
 #ifdef __cplusplus
 extern "C" {

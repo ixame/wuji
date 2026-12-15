@@ -1,0 +1,985 @@
+/*
+ * SPDX-License-Identifier: BSD-2-Clause-Patent
+ *
+ * wuji (Lenovo TB324ZC, SM8850 / Kaanapali, DPU v13.0) display controller: survey and zero-copy hardware scanout (display120).
+ *
+ * Gate: boot-arg wuji-f bit 0x8 (WUJI_F_DISPLAY120, WujiDpu.h). With it clear nothing here maps or touches a register.
+ *
+ * Ported from UniXNU-pudding scripts/pudding_dpu.c (Xiaomi 17, the same SoC, DPU and apps SMMU: "pudding_dpu.c:<line>" below), itself
+ * data-a-live patches 0215 + 0217, and from UniXNU-data-a-live wsl/pandora_dpu.c (SM8850 in command mode with autorefresh, panel memory at
+ * 0xfc800000 like wuji's: "pandora_dpu.c:<line>"). Register names and offsets are mainline Linux dpu1's (catalog/dpu_13_0_kaanapali.h,
+ * dpu_hw_sspp_v13.c, dpu_hw_ctl.c, dpu_hw_intf.c), as pandora_dpu.c:5-9 states.
+ *
+ * What wuji has (Android DT captures/wuji-gpu/wuji.dts):
+ *   - mdss_mdp@9800000, qcom,sde-hw-version 0xd0000000; apps-smmu@15000000 with qcom,handoff-smrs <0x800 0x02>: the display stream;
+ *   - panel qcom,mdss_dsi_wuji_rm693a0_tianma_dvt2_cmd: Tianma RM693A0 AMOLED, 1600x2560, DSI command mode with the TE pin,
+ *     DSC 1.1 10 bpc (two 800x256 slices, topology 2 LM / 2 DSC / 1 INTF), timings 120 (timing@0, default), 165, 144 and 60 Hz,
+ *     switched by DCS FE 00, 38, FE 00, 2F <07|00|05|06>;
+ *   - the boot loader's panel memory: 0xfc800000, 0xfa0000 bytes (1600 x 2560 x 4), which the GPU hand-off copies every frame into
+ *     today (console-wuji.txt: "[PUGPU-UC] scanout for the hand-off: pa fc800000 segment fa0000"). Nothing in the kernel kicks the
+ *     DPU, yet every copy reaches the panel: the boot loader left INTF1's tear-check autorefresh on (as pandora_dpu.c:295 found on its
+ *     command-mode panel), so the pipes re-read that memory at every tear effect - while the GPU writes it (tearing).
+ *
+ * Register safety: before the first access to a region its name and address are logged (TouchProbe.cpp next()), reads come before
+ * writes, and the only writes outside the scanout path are none (the survey is read only).
+ */
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/errno.h>
+#include <stdarg.h>
+#include <kern/clock.h>
+#include <pexpert/pexpert.h>
+#include <machine/machine_routines.h>
+#include <vm/pmap.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>     /* xnu-12377: kmem_alloc_contig and KMA_* (as WujiGpu.c:161) */
+#include <arm/caches_internal.h>
+#include "WujiLog.h"
+#include "WujiDpu.h"
+#include "adreno/ArmSmmu4K.h"
+#include "adreno/ArmSmmu4KContext.h"
+#include "adreno/ArmSmmu4KProgram.h"
+#include "adreno/ArmSmmu4KMmio.h"
+
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
+extern void ml_io_unmap(vm_offset_t, vm_size_t);
+extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+extern void IOSleep(unsigned int milliseconds);
+
+/* pudding_dpu.c:41 (ml_io_map_unmappable, not ml_io_map: pandora_dpu.c:35-38, the io_submap is small). */
+#define dpu_map(pa, len)  ml_io_map_unmappable((vm_offset_t)(pa), (vm_size_t)(len), VM_WIMG_IO)
+
+/* pudding_dpu.c:43-54 */
+#define DPU_MDSS_PA       0x09800000u
+#define DPU_MDSS_LEN      0x001c8800u
+#define DPU_MDP           0x1000u
+#define DPU_CTL(n)        (DPU_MDP + 0x1f000u + 0x1000u * (n))
+#define DPU_LM(n)         (DPU_MDP + 0x103000u + 0x8000u * (n))
+#define DPU_INTF(n)       (DPU_MDP + 0x18d000u + 0x1000u * (n))
+#define DPU_TEARI(n)      (DPU_MDP + 0x18d800u + 0x1000u * (n))
+#define DPU_REC0          0x1000u
+#define DPU_REC1          0x3000u
+#define DPU_SMMU_PA       0x15000000u
+#define DPU_SID           0x800u
+#define DPU_DSI0_PA       0x09ac0000u    /* WujiBacklight.cpp kDsi0 */
+
+/* CTL (dpu_hw_ctl.c) */
+#define CTL_FLUSH         0x18u
+#define CTL_START         0x1cu
+#define CTL_INTF_ACTIVE   0xf4u
+#define CTL_FETCH_ACTIVE  0xfcu
+#define CTL_ACTIVE_BIT    (1u << 17)     /* pudding_dpu.c:519 */
+/* INTF (dpu_hw_intf.c; the tear check and autorefresh sit in INTF on v13, pandora_dpu.c:49 and 266-269, sheng DisplayTimingProbe.cpp:42) */
+#define INTF_TIMING_EN    0x000u
+#define INTF_FRAME_COUNT  0x0acu
+#define INTF_LINE_COUNT   0x0b0u
+#define INTF_TEAR_CHECK   0x284u
+#define INTF_TEAR_LINE    0x2b0u
+#define INTF_AUTOREFRESH  0x2b4u
+#define AUTOREFRESH_EN    (1u << 31)
+
+/* pudding_dpu.c:56-77 (slots: 8 x 32 MiB instead of 16 x 16 MiB, a 1600 x 2560 surface may exceed 16 MiB with its stride padding) */
+#define SC_SMMU_BYTES     0x100000u
+#define SC_SMR_VALID      (1u << 31)
+#define SC_FSR_FAULT      (0x1feu | (1u << 30) | (1u << 31))
+#define SC_ACTLR          0x1u               /* DT qcom,actlr <0x800 0x02 0x01> (pudding_dpu.c:61) */
+#define SC_TABLE_PAGES    256u
+#define SC_SLOT_BASE      0x80000000u
+#define SC_SLOT_BYTES     (32u << 20)
+#define SC_SLOTS          8u
+#define SC_MAX_PIPES      4u
+#define SC_OP_MODE        0x08u
+#define SC_SRC_SIZE       0x14u
+#define SC_SRC_XY         0x18u
+#define SC_OUT_SIZE       0x1cu
+#define SC_OUT_XY         0x20u
+#define SC_SRC0_ADDR      0x4cu
+#define SC_SRC1_ADDR      0x50u              /* plane 1 (unused for one-plane RGB), printed by pandora_dpu.c:239; read only */
+#define SC_YSTRIDE0       0x5cu
+#define SC_CURRENT0       0x64u
+#define SC_ACTIVE         0xc8u
+#define SC_PIPE_FLUSH     0xd4u
+
+/* pudding_dpu.c:79-94; names inline (no string literals: the native __TEXT is full) and the table in __DATA_CONST. */
+struct dpu_sspp_desc {
+	char name[5];
+	uint8_t flush_bit;
+	uint8_t fetch_bit;
+	uint32_t base;
+};
+static const struct dpu_sspp_desc dpu_sspp[] __attribute__((section("__DATA_CONST,__const"))) = {
+	{ "vig0",  0u, 16u, 0x2b000u },
+	{ "vig1",  1u, 17u, 0x34000u },
+	{ "vig2",  2u, 18u, 0x3d000u },
+	{ "vig3", 18u, 19u, 0x46000u },
+	{ "dma0", 11u,  0u, 0x97000u },
+	{ "dma1", 12u,  1u, 0xa0000u },
+	{ "dma2", 24u,  2u, 0xa9000u },
+	{ "dma3", 25u,  3u, 0xb2000u },
+	{ "dma4", 13u,  4u, 0xbb000u },
+	{ "dma5", 14u,  5u, 0xc4000u },
+};
+#define DPU_NSSPP (sizeof(dpu_sspp) / sizeof(dpu_sspp[0]))
+
+static vm_offset_t dpu_va;
+static uint32_t dpu_te_hz;
+
+uint32_t
+wuji_dpu_flags(void)
+{
+	static const char arg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-f";
+	uint32_t v = 0;
+	if (!PE_parse_boot_argn(arg, &v, sizeof(v)) || !(v & WUJI_F_DISPLAY120)) {
+		return 0;
+	}
+	return v;
+}
+
+/* TouchProbe.cpp next(): a bus hang on first access leaves this as the last line. */
+static void
+dpu_next(const char *what, uint64_t pa)
+{
+	WUJI_LOG("wuji dpu: next: first access to %s at %#llx\n", what, (unsigned long long)pa);
+	IOSleep(50);
+}
+
+static inline uint32_t
+dpu_rd(uint32_t off)
+{
+	return *(volatile uint32_t *)(dpu_va + off);
+}
+
+static inline void
+dpu_wr(uint32_t off, uint32_t v)
+{
+	*(volatile uint32_t *)(dpu_va + off) = v;
+}
+
+static inline uint32_t
+io_rd(vm_offset_t va, uint32_t off)
+{
+	return *(volatile uint32_t *)(va + off);
+}
+
+static bool
+dpu_mapped(void)
+{
+	if (!dpu_va) {
+		static const char what[] __attribute__((section("__DATA_CONST,__const"))) = "MDSS (DPU v13)";
+		dpu_next(what, DPU_MDSS_PA);
+		dpu_va = dpu_map(DPU_MDSS_PA, DPU_MDSS_LEN);
+	}
+	return dpu_va != 0;
+}
+
+/* pudding_dpu.c:128-136, the page unmapped again (WujiGpu.c:131: ml_io_map_unmappable windows can be taken back). */
+static uint64_t
+phys_rd64(uint64_t pa)
+{
+	vm_offset_t va = dpu_map(pa & ~0xfffull, 0x1000u);
+	if (!va) {
+		return 0;
+	}
+	const uint64_t v = *(volatile uint64_t *)(va + (pa & 0xff8u));
+	ml_io_unmap(va, 0x1000u);
+	return v;
+}
+
+/* pudding_dpu.c:138-163 */
+static uint64_t
+dpu_walk(uint64_t ttbr, uint32_t tcr, uint64_t iova)
+{
+	const unsigned t0sz = tcr & 0x3fu, bits = 64u - t0sz;
+	unsigned level = bits > 39u ? 0u : bits > 30u ? 1u : 2u;
+	uint64_t table = ttbr & 0x0000fffffffff000ull;
+	if (((tcr >> 14) & 3u) != 0u) {
+		return ~0ull;
+	}
+	for (; level <= 3u; level++) {
+		const unsigned shift = 12u + 9u * (3u - level);
+		const uint64_t d = phys_rd64(table + 8u * ((iova >> shift) & 0x1ffu));
+		if ((d & 1u) == 0u) {
+			return ~0ull;
+		}
+		if (level < 3u && (d & 2u) == 0u) {
+			return (d & 0x0000fffffffff000ull & ~((1ull << shift) - 1ull)) | (iova & ((1ull << shift) - 1ull));
+		}
+		if (level == 3u) {
+			return (d & 0x0000fffffffff000ull) | (iova & 0xfffu);
+		}
+		table = d & 0x0000fffffffff000ull;
+	}
+	return ~0ull;
+}
+
+/* pudding_dpu.c:165-213 (one mapping of the SMMU window for all reads) */
+static void
+dpu_smmu_dump(uint64_t fetch, uint64_t fb)
+{
+	static const char what[] __attribute__((section("__DATA_CONST,__const"))) = "apps SMMU (read)";
+	dpu_next(what, DPU_SMMU_PA);
+	vm_offset_t smmu = dpu_map(DPU_SMMU_PA, SC_SMMU_BYTES);
+	if (!smmu) {
+		WUJI_LOG("wuji dpu: apps SMMU not mapped\n");
+		return;
+	}
+	const uint32_t id0 = io_rd(smmu, 0x20u), id1 = io_rd(smmu, 0x24u), nsmr = id0 & 0xffu;
+	const uint64_t page = (id1 & (1u << 31)) ? 0x10000ull : 0x1000ull;
+	const uint64_t numpage = 1ull << (((id1 >> 28) & 7u) + 1u);
+	bool any = false;
+	for (unsigned i = 0; i < nsmr; i++) {
+		const uint32_t smr = io_rd(smmu, 0x800u + 4u * i);
+		if (!(smr & SC_SMR_VALID) || ((DPU_SID ^ smr) & ~(smr >> 16) & 0x7fffu) != 0u) {
+			continue;
+		}
+		any = true;
+		const uint32_t s2cr = io_rd(smmu, 0xc00u + 4u * i);
+		const uint32_t type = (s2cr >> 16) & 3u, cb = s2cr & 0xffu;
+		WUJI_LOG("wuji dpu: SMMU SMR %u %08x (id %#x mask %#x) S2CR %08x (type %u: 0 translate 1 bypass 2 fault, bank %u)\n",
+		    i, smr, smr & 0x7fffu, (smr >> 16) & 0x7fffu, s2cr, type, cb);
+		const uint64_t cb_off = numpage * page + cb * page;
+		if (type != 0u || cb_off + 0x1000u > SC_SMMU_BYTES) {
+			continue;
+		}
+		const uint32_t cbar = io_rd(smmu, (uint32_t)(page + 4u * cb)), cba2r = io_rd(smmu, (uint32_t)(page + 0x800u + 4u * cb));
+		const uint32_t sctlr = io_rd(smmu, (uint32_t)cb_off), tcr = io_rd(smmu, (uint32_t)cb_off + 0x30u);
+		const uint64_t ttbr0 = io_rd(smmu, (uint32_t)cb_off + 0x20u) | ((uint64_t)io_rd(smmu, (uint32_t)cb_off + 0x24u) << 32);
+		WUJI_LOG("wuji dpu: SMMU bank %u: cbar %08x cba2r %08x sctlr %08x actlr %08x tcr %08x ttbr0 %#llx fsr %08x\n",
+		    cb, cbar, cba2r, sctlr, io_rd(smmu, (uint32_t)cb_off + 4u), tcr, (unsigned long long)ttbr0,
+		    io_rd(smmu, (uint32_t)cb_off + 0x58u));
+		if ((sctlr & 1u) && fetch) {
+			const uint64_t pa = dpu_walk(ttbr0, tcr, fetch);
+			WUJI_LOG("wuji dpu: SMMU walk %#llx -> %#llx (fb %#llx)\n", (unsigned long long)fetch, (unsigned long long)pa,
+			    (unsigned long long)fb);
+		} else if (fetch) {
+			WUJI_LOG("wuji dpu: SMMU bank %u translation off: the pipes fetch %#llx as it is\n", cb, (unsigned long long)fetch);
+		}
+	}
+	if (!any) {
+		WUJI_LOG("wuji dpu: no SMMU stream match for %#x (of %u)\n", DPU_SID, nsmr);
+	}
+	ml_io_unmap(smmu, SC_SMMU_BYTES);
+}
+
+/* pudding_dpu.c:215-233 / pandora_dpu.c:174-189 */
+static void
+dpu_sample(uint32_t when, uint32_t pipes)
+{
+	WUJI_LOG("wuji dpu: t+%ums: intf1 frame %u line %u tear-line %u st %08x intr %08x | ctl0 flush %08x ctl1 flush %08x\n",
+	    when, dpu_rd(DPU_INTF(1) + INTF_FRAME_COUNT), dpu_rd(DPU_INTF(1) + INTF_LINE_COUNT), dpu_rd(DPU_INTF(1) + INTF_TEAR_LINE),
+	    dpu_rd(DPU_INTF(1) + 0x26cu), dpu_rd(DPU_INTF(1) + 0x1c4u), dpu_rd(DPU_CTL(0) + CTL_FLUSH), dpu_rd(DPU_CTL(1) + CTL_FLUSH));
+	for (unsigned p = 0; p < DPU_NSSPP; p++) {
+		if (pipes & (1u << p)) {
+			const uint32_t b = DPU_MDP + dpu_sspp[p].base;
+			WUJI_LOG("wuji dpu: t+%ums: %s cur %08x/%08x act %08x fl %08x\n", when, dpu_sspp[p].name,
+			    dpu_rd(b + DPU_REC0 + SC_CURRENT0), dpu_rd(b + DPU_REC1 + SC_CURRENT0), dpu_rd(b + DPU_REC0 + SC_ACTIVE),
+			    dpu_rd(b + DPU_REC0 + SC_PIPE_FLUSH));
+		}
+	}
+}
+
+/*
+ * The panel's tear-effect rate, read only: INTF1's tear line counter restarts at every TE (the tear check counts lines from the panel's
+ * vsync); 100 ms of samples about every 20 us, a restart is a value well below the last one. 0 when nothing moved (no TE, tear check off).
+ */
+static uint32_t
+dpu_measure_te(void)
+{
+	uint32_t last = dpu_rd(DPU_INTF(1) + INTF_TEAR_LINE), restarts = 0, moved = 0;
+	const uint32_t f0 = dpu_rd(DPU_INTF(1) + INTF_FRAME_COUNT);
+	const uint64_t t0 = mach_absolute_time();
+	uint64_t ns = 0;
+	/* delay() above the spin threshold sleeps and overshoots: the rate is taken over the time that really passed. */
+	while (ns < 100000000ull) {
+		delay(20);
+		const uint32_t now = dpu_rd(DPU_INTF(1) + INTF_TEAR_LINE);
+		if (now != last) {
+			moved++;
+		}
+		if (now + 16u < last) {
+			restarts++;
+		}
+		last = now;
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	}
+	const uint32_t f1 = dpu_rd(DPU_INTF(1) + INTF_FRAME_COUNT);
+	const uint32_t hz = (uint32_t)(((uint64_t)restarts * 1000000000ull + ns / 2u) / ns);
+	WUJI_LOG("wuji dpu: tear effect: %u restarts of the tear line counter in %llu us (%u changes), intf1 frame count +%u: %u Hz\n",
+	    restarts, (unsigned long long)(ns / 1000u), moved, f1 - f0, hz);
+	return hz;
+}
+
+/*
+ * The 120 Hz timing switch of the panel (DT timing@0 qcom,mdss-dsi-timing-switch-command: FE 00, 38, FE 00, 2F 07), each a DCS long
+ * write through DSI0's command DMA, the register sequence of WujiBacklight.cpp sendLevel (pudding_power_services.cpp:274-300) with a word
+ * count of 2 (or 1). Only with WUJI_F_DPU_PANEL120 and a measured rate of about 60 Hz; the DSI controller must be in command mode.
+ */
+static bool
+dsi_dcs_long(vm_offset_t dsi, uint8_t b0, uint8_t b1, unsigned n)
+{
+#define DSI_RD(o)    (*(volatile uint32_t *)(dsi + (o)))
+#define DSI_WR(o, v) do { *(volatile uint32_t *)(dsi + (o)) = (v); __asm__ volatile ("dsb sy" ::: "memory"); } while (0)
+	DSI_WR(0x110u, (DSI_RD(0x110u) & 0xeeffffffu) | 1u);
+	DSI_WR(0x15cu, 0x30006u);
+	DSI_WR(0x17cu, 0xc0390000u | n);
+	/* payload bytes first, padded with 0xff (WujiBacklight.cpp sendLevel) */
+	DSI_WR(0x17cu, n == 2u ? (0xffff0000u | ((uint32_t)b1 << 8) | b0) : (0xffffff00u | b0));
+	DSI_WR(0x3cu, (DSI_RD(0x3cu) & 0x2bffffffu) | 0x10000000u);
+	DSI_WR(0x390u, DSI_RD(0x390u) & ~2u);
+	DSI_WR(0x4cu, 8u);
+	DSI_WR(0x90u, 1u);
+	bool done = false;
+	for (int i = 0; i < 50000 && !done; i++) {
+		done = (DSI_RD(0x110u) & 1u) != 0u;
+		if (!done) {
+			delay(1);
+		}
+	}
+	DSI_WR(0x15cu, 0u);
+	DSI_WR(0x1ecu, 1u);
+	delay(1);
+	DSI_WR(0x1ecu, 0u);
+	if (done) {
+		DSI_WR(0x110u, (DSI_RD(0x110u) & 0xeeffffffu) | 1u);
+	}
+	return done;
+#undef DSI_RD
+#undef DSI_WR
+}
+
+static void
+dpu_panel120(void)
+{
+	static const char what[] __attribute__((section("__DATA_CONST,__const"))) = "DSI0 (panel timing switch)";
+	dpu_next(what, DPU_DSI0_PA);
+	vm_offset_t dsi = dpu_map(DPU_DSI0_PA, 0x1000u);
+	if (!dsi) {
+		return;
+	}
+	const uint32_t ctrl = io_rd(dsi, 0x4u);
+	if ((ctrl & 5u) != 5u) {   /* DSI_EN + CMD_MODE_EN (pudding_power_services.cpp:253) */
+		WUJI_LOG("wuji dpu: DSI0 ctrl %08x not in command mode: no timing switch\n", ctrl);
+		ml_io_unmap(dsi, 0x1000u);
+		return;
+	}
+	const bool a = dsi_dcs_long(dsi, 0xfeu, 0x00u, 2u);
+	const bool b = a && dsi_dcs_long(dsi, 0x38u, 0x00u, 1u);
+	const bool c = b && dsi_dcs_long(dsi, 0xfeu, 0x00u, 2u);
+	const bool d = c && dsi_dcs_long(dsi, 0x2fu, 0x07u, 2u);
+	ml_io_unmap(dsi, 0x1000u);
+	WUJI_LOG("wuji dpu: panel timing switch to 120 Hz (FE 00, 38, FE 00, 2F 07): %u of 4 sent\n",
+	    (unsigned)a + (unsigned)b + (unsigned)c + (unsigned)d);
+	IOSleep(50);
+	dpu_te_hz = dpu_measure_te();
+}
+
+/* pudding_dpu.c:235-302, with pandora_dpu.c:255-269 (mixers, tear check and autorefresh) and the tear-effect rate. */
+void
+wuji_dpu_probe(uint64_t fb)
+{
+	static bool probed = false;
+	if (probed || !(wuji_dpu_flags() & WUJI_F_DISPLAY120)) {
+		return;
+	}
+	probed = true;
+	if (!dpu_mapped()) {
+		WUJI_LOG("wuji dpu: MDSS not mapped\n");
+		return;
+	}
+	WUJI_LOG("wuji dpu: MDSS hw %08x DPU top %08x %08x %08x %08x\n",
+	    dpu_rd(0u), dpu_rd(DPU_MDP), dpu_rd(DPU_MDP + 4u), dpu_rd(DPU_MDP + 8u), dpu_rd(DPU_MDP + 0xcu));
+	for (unsigned n = 0; n < 6u; n++) {
+		const uint32_t c = DPU_CTL(n);
+		const uint32_t intf = dpu_rd(c + CTL_INTF_ACTIVE), fetch = dpu_rd(c + CTL_FETCH_ACTIVE), pipe = dpu_rd(c + 0x12cu);
+		if (intf == 0u && fetch == 0u && pipe == 0u) {
+			continue;
+		}
+		WUJI_LOG("wuji dpu: ctl%u: top %08x fl %08x start %08x intf %08x fetch %08x pipe %08x layer %08x merge3d %08x dsc %08x\n",
+		    n, dpu_rd(c + 0x14u), dpu_rd(c + CTL_FLUSH), dpu_rd(c + CTL_START), intf, fetch, pipe, dpu_rd(c + 0x130u),
+		    dpu_rd(c + 0xe4u), dpu_rd(c + 0xe8u));
+	}
+	uint32_t pipes = 0;
+	uint64_t fetch = 0;
+	for (unsigned p = 0; p < DPU_NSSPP; p++) {
+		const uint32_t b = DPU_MDP + dpu_sspp[p].base;
+		for (unsigned r = 0; r < 2u; r++) {
+			const uint32_t q = b + (r ? DPU_REC1 : DPU_REC0);
+			const uint32_t size = dpu_rd(q + SC_SRC_SIZE), addr = dpu_rd(q + SC_SRC0_ADDR), cur = dpu_rd(q + SC_CURRENT0);
+			if (size == 0u && addr == 0u && cur == 0u) {
+				continue;
+			}
+			pipes |= 1u << p;
+			if (!fetch && (cur || addr)) {
+				fetch = cur ? cur : addr;
+			}
+			WUJI_LOG("wuji dpu: %s r%u: fmt %08x unp %08x op %08x src %08x xy %08x out %08x oxy %08x addr %08x src1 %08x str %08x cur %08x\n",
+			    dpu_sspp[p].name, r, dpu_rd(q + 0x0u), dpu_rd(q + 0x4u), dpu_rd(q + SC_OP_MODE), size, dpu_rd(q + SC_SRC_XY),
+			    dpu_rd(q + SC_OUT_SIZE), dpu_rd(q + SC_OUT_XY), addr, dpu_rd(q + SC_SRC1_ADDR), dpu_rd(q + SC_YSTRIDE0), cur);
+		}
+	}
+	for (unsigned n = 0; n < 4u; n++) {
+		const uint32_t m = DPU_LM(n);
+		WUJI_LOG("wuji dpu: lm%u: op %08x out %08x stage0 op %08x fg %08x stage1 op %08x fg %08x\n", n, dpu_rd(m + 0x0u),
+		    dpu_rd(m + 0x4u), dpu_rd(m + 0x40u), dpu_rd(m + 0x44u), dpu_rd(m + 0x70u), dpu_rd(m + 0x74u));
+	}
+	for (unsigned n = 1u; n <= 2u; n++) {
+		const uint32_t i = DPU_INTF(n);
+		WUJI_LOG("wuji dpu: intf%u: eng %08x cfg %08x cfg2 %08x fmt %08x trig %08x mux %08x st %08x cnt %08x\n",
+		    n, dpu_rd(i + INTF_TIMING_EN), dpu_rd(i + 0x4u), dpu_rd(i + 0x60u), dpu_rd(i + 0x90u), dpu_rd(i + 0x84u),
+		    dpu_rd(i + 0x25cu), dpu_rd(i + 0x26cu), dpu_rd(i + 0xa8u));
+		WUJI_LOG("wuji dpu: intf%u tear: sel %08x check %08x sync %08x height %08x init %08x start %08x rd-ptr %08x autorefresh %08x\n",
+		    n, dpu_rd(i + 0x280u), dpu_rd(i + INTF_TEAR_CHECK), dpu_rd(i + 0x288u), dpu_rd(i + 0x28cu), dpu_rd(i + 0x294u),
+		    dpu_rd(i + 0x2a0u), dpu_rd(i + 0x2a4u), dpu_rd(i + INTF_AUTOREFRESH));
+	}
+	dpu_sample(0u, pipes);
+	dpu_te_hz = dpu_measure_te();
+	dpu_sample(100u, pipes);
+	WUJI_LOG("wuji dpu: tear effect about %u Hz, autorefresh %08x (every %u TE)\n", dpu_te_hz,
+	    dpu_rd(DPU_INTF(1) + INTF_AUTOREFRESH), dpu_rd(DPU_INTF(1) + INTF_AUTOREFRESH) & 0xffffu);
+	dpu_smmu_dump(fetch, fb);
+	if ((wuji_dpu_flags() & WUJI_F_DPU_PANEL120) && dpu_te_hz >= 50u && dpu_te_hz <= 70u) {
+		dpu_panel120();
+	}
+}
+
+uint32_t
+wuji_dpu_te_hz(void)
+{
+	return dpu_te_hz;
+}
+
+/* ---------------- Zero-copy hardware scanout (pudding_dpu.c:304-825) ---------------- */
+
+struct sc_pipe {
+	uint32_t rec;
+	uint32_t orig_addr;
+	uint32_t addr_off;
+	uint32_t orig_stride;
+	uint8_t sspp;
+};
+
+static struct {
+	bool ready;
+	bool on_panel;
+	bool kick;                    /* no autorefresh: every flip is started by CTL_START (dpu_hw_ctl.c trigger_start) */
+	vm_offset_t smmu;
+	ArmSmmu4KMmio mmio;
+	ArmSmmu4KIo io;
+	ArmSmmu4KConfig tcfg;
+	ArmSmmu4KResult tables;
+	ArmSmmu4KContextConfig ctx;
+	vm_offset_t tva;
+	uint64_t tpa;
+	unsigned tnext, bank, smr;
+	uint32_t panel_s2cr, cb_off;
+	uint32_t ctl, intf, flush_mask;
+	unsigned npipes;
+	struct sc_pipe pipes[SC_MAX_PIPES];
+	bool slot_used[SC_SLOTS];
+	uint64_t shows, latches, latch_us, latch_max_us, timeouts, faults, maps, map_failures;
+} sc;
+
+static inline uint32_t
+sc_rd(uint32_t off)
+{
+	return *(volatile uint32_t *)(sc.smmu + off);
+}
+
+static inline void
+sc_wr(uint32_t off, uint32_t v)
+{
+	*(volatile uint32_t *)(sc.smmu + off) = v;
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+/* pudding_dpu.c:347-386 */
+static bool
+sc_map(uint64_t iova, const uint64_t *pages, uint32_t npages)
+{
+	const uint64_t pool = sc.tables.root_physical;
+	const uint64_t out_limit = 1ull << sc.tcfg.output_bits;
+	/* L3 valid page, AttrIndx=0 (MAIR0 0x44 NC), AP=RO, SH=OS, AF=1, nG=1, UXN+PXN (pudding_dpu.c:352) */
+	const uint64_t attr = (1u << 11) | (1u << 10) | (2u << 8) | (1u << 7) | (1u << 6) | 3u | (3ull << 53);
+	const unsigned in = sc.tcfg.input_bits, start = sc.tables.start_level;
+	for (uint32_t i = 0; i < npages; i++) {
+		const uint64_t va = iova + 0x1000ull * i;
+		const uint64_t page = pages[i];
+		if ((page & 0xfffu) != 0u || page >= out_limit) {
+			WUJI_LOG("wuji dpu: map bad pa %#llx (oas %u)\n", (unsigned long long)page, sc.tcfg.output_bits);
+			return false;
+		}
+		uint64_t *t = (uint64_t *)sc.tva;
+		for (unsigned level = start; level < 3u; level++) {
+			const unsigned shift = 39u - 9u * level;
+			const unsigned width = level == start ? in - shift : 9u;
+			uint64_t *e = &t[(va >> shift) & ((1u << width) - 1u)];
+			if (!*e) {
+				if (sc.tnext >= SC_TABLE_PAGES) {
+					WUJI_LOG("wuji dpu: table pool full at iova %#llx\n", (unsigned long long)va);
+					return false;
+				}
+				*e = (pool + 0x1000ull * sc.tnext++) | 3u;
+				clean_dcache64((addr64_t)(pool + ((vm_offset_t)e - sc.tva)), 8u, TRUE);
+			}
+			t = (uint64_t *)(sc.tva + ((*e & 0xfffffffff000ull) - pool));
+		}
+		uint64_t *leaf = &t[(va >> 12) & 511u];
+		*leaf = (page & 0xfffffffff000ull) | attr;
+		clean_dcache64((addr64_t)(pool + ((vm_offset_t)leaf - sc.tva)), 8u, TRUE);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	ArmSmmu4KProgramResult r;
+	return ArmSmmu4KInvalidateAllOwnedContext(&sc.io, sc.bank, &sc.ctx, 1000u, &r) == ArmSmmu4KSuccess;
+}
+
+/* pudding_dpu.c:388-411 */
+static void
+sc_unmap(uint64_t iova, uint32_t npages)
+{
+	const uint64_t pool = sc.tables.root_physical;
+	const unsigned in = sc.tcfg.input_bits, start = sc.tables.start_level;
+	for (uint32_t i = 0; i < npages; i++) {
+		const uint64_t va = iova + 0x1000ull * i;
+		uint64_t *t = (uint64_t *)sc.tva;
+		for (unsigned level = start; level < 3u && t; level++) {
+			const unsigned shift = 39u - 9u * level;
+			const unsigned width = level == start ? in - shift : 9u;
+			const uint64_t e = t[(va >> shift) & ((1u << width) - 1u)];
+			t = e ? (uint64_t *)(sc.tva + ((e & 0xfffffffff000ull) - pool)) : NULL;
+		}
+		if (t) {
+			t[(va >> 12) & 511u] = 0;
+			clean_dcache64((addr64_t)(pool + ((vm_offset_t)&t[(va >> 12) & 511u] - sc.tva)), 8u, TRUE);
+		}
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	ArmSmmu4KProgramResult r;
+	(void)ArmSmmu4KInvalidateAllOwnedContext(&sc.io, sc.bank, &sc.ctx, 1000u, &r);
+}
+
+/* pudding_dpu.c:413-424 (25 ms at most) */
+static bool
+sc_flush_idle(void)
+{
+	for (unsigned i = 0; i < 250u; i++) {
+		if ((dpu_rd(DPU_CTL(sc.ctl) + CTL_FLUSH) & sc.flush_mask) == 0u) {
+			return true;
+		}
+		delay(100);
+	}
+	return false;
+}
+
+static void
+sc_commit(void)
+{
+	__asm__ volatile ("dsb sy" ::: "memory");
+	dpu_wr(DPU_CTL(sc.ctl) + CTL_FLUSH, sc.flush_mask);
+	if (sc.kick) {
+		__asm__ volatile ("dsb sy" ::: "memory");
+		dpu_wr(DPU_CTL(sc.ctl) + CTL_START, 1u);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+/* pudding_dpu.c:426-437 */
+static void
+sc_restore_panel_pipes(void)
+{
+	for (unsigned p = 0; p < sc.npipes; p++) {
+		dpu_wr(sc.pipes[p].rec + SC_SRC0_ADDR, sc.pipes[p].orig_addr);
+		dpu_wr(sc.pipes[p].rec + SC_YSTRIDE0, sc.pipes[p].orig_stride);
+	}
+	sc_commit();
+	sc.on_panel = true;
+}
+
+/* pudding_dpu.c:439-668, with REC1 rectangles (DMA multirect) and the command-mode kick decided from the autorefresh configuration. */
+int
+wuji_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t h)
+{
+	if (sc.ready) {
+		return 0;
+	}
+	if (!(wuji_dpu_flags() & WUJI_F_DPU_SCANOUT)) {
+		return ENOTSUP;
+	}
+	if (!dpu_mapped()) {
+		return ENOMEM;
+	}
+	if (!sc.smmu) {
+		static const char what[] __attribute__((section("__DATA_CONST,__const"))) = "apps SMMU (scanout bank)";
+		dpu_next(what, DPU_SMMU_PA);
+		sc.smmu = dpu_map(DPU_SMMU_PA, SC_SMMU_BYTES);
+	}
+	if (!sc.smmu) {
+		WUJI_LOG("wuji dpu: scanout map failed: GPU copy stays\n");
+		return ENOMEM;
+	}
+
+	/* 1. The active CTL driving INTF1 / DSI0 (pudding_dpu.c:470-491). */
+	uint32_t found_ctl = ~0u, found_intf = 1u;
+	for (unsigned n = 0; n < 6u; n++) {
+		const uint32_t intf = dpu_rd(DPU_CTL(n) + CTL_INTF_ACTIVE), fetch = dpu_rd(DPU_CTL(n) + CTL_FETCH_ACTIVE);
+		if ((intf & (1u << 1)) && fetch != 0u) {
+			found_ctl = n;
+			found_intf = 1u;
+			break;
+		}
+		if (found_ctl == ~0u && intf != 0u && fetch != 0u) {
+			found_ctl = n;
+			found_intf = (intf & (1u << 2)) ? 2u : 1u;
+		}
+	}
+	if (found_ctl == ~0u) {
+		WUJI_LOG("wuji dpu: scanout: no active CTL: GPU copy stays\n");
+		return ENODEV;
+	}
+	sc.ctl = found_ctl;
+	sc.intf = found_intf;
+
+	/* 2. Its pipes' rectangles that read the boot framebuffer (pudding_dpu.c:493-528; REC1 too). */
+	const uint32_t ctl_fetch = dpu_rd(DPU_CTL(sc.ctl) + CTL_FETCH_ACTIVE);
+	const uint64_t min_fb_bytes = MAX(fb_bytes, (uint64_t)w * (uint64_t)h * 4ull);
+	sc.npipes = 0;
+	sc.flush_mask = CTL_ACTIVE_BIT;
+	for (unsigned p = 0; p < DPU_NSSPP && sc.npipes < SC_MAX_PIPES; p++) {
+		if ((ctl_fetch & (1u << dpu_sspp[p].fetch_bit)) == 0u) {
+			continue;
+		}
+		for (unsigned r = 0; r < 2u && sc.npipes < SC_MAX_PIPES; r++) {
+			const uint32_t rec = DPU_MDP + dpu_sspp[p].base + (r ? DPU_REC1 : DPU_REC0);
+			const uint32_t a = dpu_rd(rec + SC_SRC0_ADDR), cur = dpu_rd(rec + SC_CURRENT0);
+			const uint32_t ref = a ? a : cur;
+			const uint32_t st_reg = dpu_rd(rec + SC_YSTRIDE0), stride = st_reg & 0xffffu;
+			if (r && dpu_rd(rec + SC_SRC_SIZE) == 0u) {
+				continue;
+			}
+			if (ref < fb_pa || ref >= fb_pa + min_fb_bytes || stride < 4u || (uint64_t)ref - fb_pa >= stride) {
+				continue;
+			}
+			sc.pipes[sc.npipes++] = (struct sc_pipe){ rec, ref, (uint32_t)((uint64_t)ref - fb_pa), st_reg, (uint8_t)p };
+			sc.flush_mask |= 1u << dpu_sspp[p].flush_bit;
+		}
+	}
+	if (sc.npipes == 0u) {
+		WUJI_LOG("wuji dpu: scanout: no pipe on ctl%u (fetch %08x) reads fb %#llx: GPU copy stays\n", sc.ctl, ctl_fetch,
+		    (unsigned long long)fb_pa);
+		return ENODEV;
+	}
+
+	/* 3. Everything any pipe reads now stays mapped one to one (pudding_dpu.c:530-556). */
+	uint64_t lo = fb_pa, hi = fb_pa + min_fb_bytes;
+	for (unsigned p = 0; p < DPU_NSSPP; p++) {
+		for (unsigned r = 0; r < 2u; r++) {
+			const uint32_t q = DPU_MDP + dpu_sspp[p].base + (r ? DPU_REC1 : DPU_REC0);
+			const uint32_t ra = dpu_rd(q + SC_SRC0_ADDR), rs = dpu_rd(q + SC_YSTRIDE0) & 0xffffu, rh = dpu_rd(q + SC_SRC_SIZE) >> 16;
+			if (ra != 0u && rs != 0u && rh != 0u && rh <= 4096u) {
+				const uint64_t rend = (uint64_t)ra + (uint64_t)rs * (uint64_t)rh;
+				if (rend <= 0x100000000ull && rend > (uint64_t)ra) {
+					if (ra < lo && (lo - ra) <= (32ull << 20)) {
+						lo = ra;
+					}
+					if (rend > hi && (rend - hi) <= (32ull << 20)) {
+						hi = rend;
+					}
+				}
+			}
+		}
+	}
+	lo &= ~0xfffull;
+	hi = (hi + 0xfffu) & ~0xfffull;
+	if (hi > 0x100000000ull || (hi - lo) > (64ull << 20) ||
+	    (hi > SC_SLOT_BASE && lo < SC_SLOT_BASE + (uint64_t)SC_SLOTS * SC_SLOT_BYTES)) {
+		WUJI_LOG("wuji dpu: scanout: bad panel range %#llx..%#llx: GPU copy stays\n", (unsigned long long)lo, (unsigned long long)hi);
+		return ENODEV;
+	}
+
+	/* Command mode: autorefresh latches flushed registers at the next TE (pandora_dpu.c:295-296); without it every flip is kicked. */
+	const uint32_t ar = dpu_rd(DPU_INTF(sc.intf) + INTF_AUTOREFRESH);
+	const bool video = (dpu_rd(DPU_INTF(sc.intf) + INTF_TIMING_EN) & 1u) != 0u;
+	sc.kick = !video && (ar & AUTOREFRESH_EN) == 0u;
+
+	/* 4. The display stream's SMR / S2CR / bank (pudding_dpu.c:558-591). */
+	const uint32_t id0 = sc_rd(0x20u), id1 = sc_rd(0x24u), id2 = sc_rd(0x28u), nsmr = id0 & 0xffu;
+	const uint64_t page = (id1 & (1u << 31)) ? 0x10000ull : 0x1000ull;
+	const uint64_t numpage = 1ull << (((id1 >> 28) & 7u) + 1u);
+	sc.smr = ~0u;
+	for (unsigned i = 0; i < nsmr; i++) {
+		const uint32_t smr = sc_rd(0x800u + 4u * i), s2cr = sc_rd(0xc00u + 4u * i);
+		if (!(smr & SC_SMR_VALID) || ((DPU_SID ^ smr) & ~(smr >> 16) & 0x7fffu) != 0u) {
+			continue;
+		}
+		sc.smr = i;
+		sc.panel_s2cr = s2cr;
+		if ((smr & 0x7fffu) == DPU_SID && ((smr >> 16) & 0x7fffu) == 0x2u) {
+			break;
+		}
+	}
+	if (sc.smr == ~0u || ((sc.panel_s2cr >> 16) & 3u) != 0u) {
+		WUJI_LOG("wuji dpu: scanout: no translating SMR for %#x (smr %u s2cr %08x): GPU copy stays\n", DPU_SID, sc.smr, sc.panel_s2cr);
+		return ENODEV;
+	}
+	sc.bank = sc.panel_s2cr & 0xffu;
+	sc.cb_off = (uint32_t)(numpage * page + sc.bank * page);
+	if (sc.cb_off + 0x1000u > SC_SMMU_BYTES) {
+		return ENODEV;
+	}
+	const uint32_t was_sctlr = sc_rd(sc.cb_off), was_actlr = sc_rd(sc.cb_off + 4u);
+	const uint32_t was_cbar = sc_rd((uint32_t)(page + 4u * sc.bank)), was_cba2r = sc_rd((uint32_t)(page + 0x800u + 4u * sc.bank));
+	if (was_sctlr & 1u) {
+		WUJI_LOG("wuji dpu: scanout: bank %u already translating (sctlr %08x): GPU copy stays\n", sc.bank, was_sctlr);
+		return ENODEV;
+	}
+	/*
+	 * An ASID no other translating bank uses (WujiWifi.c wifi_dma's bank scan, pudding_wifi.c:878-975). Every stage-1 bank that
+	 * ArmSmmu4K programs has VMID 0 (ArmSmmu4KContext.c: cbar 0x1f300), so two banks with one ASID share TLB entries and each
+	 * other's TLBIASID; pudding_dpu.c:621 fixed ASID 1, which Wi-Fi (lowest free from 1) or a firmware bank may already hold.
+	 */
+	uint64_t asid_used[4] = { 0, 0, 0, 0 };
+	for (unsigned b = 0; b < (id1 & 0xffu); b++) {
+		const uint64_t off = numpage * page + b * page;
+		if (b == sc.bank || off + 0x1000u > SC_SMMU_BYTES || !(sc_rd((uint32_t)off) & 1u)) {
+			continue;
+		}
+		const uint32_t used = sc_rd((uint32_t)off + 0x24u) >> 16;   /* TTBR0[63:48] */
+		if (used < 256u) {
+			asid_used[used / 64u] |= 1ull << (used % 64u);
+		}
+	}
+	unsigned asid = 1u;
+	while (asid < 256u && ((asid_used[asid / 64u] >> (asid % 64u)) & 1u)) {
+		asid++;
+	}
+	if (asid == 256u) {
+		WUJI_LOG("wuji dpu: scanout: no free ASID: GPU copy stays\n");
+		return EBUSY;
+	}
+
+	/* 5. 1 MiB contiguous table pool, panel memory one to one (pudding_dpu.c:593-617). */
+	if (!sc.tva && kmem_alloc_contig(kernel_map, &sc.tva, SC_TABLE_PAGES * 0x1000u, PAGE_MASK, 0, 0,
+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		sc.tva = 0;
+		WUJI_LOG("wuji dpu: scanout: table pool alloc failed: GPU copy stays\n");
+		return ENOMEM;
+	}
+	sc.tpa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)sc.tva));
+	static const uint8_t oas_bits[16] __attribute__((section("__DATA_CONST,__const"))) = { 32u, 36u, 40u, 42u, 44u, 48u };
+	const unsigned oas = MIN(((id2 >> 4) & 15u) < 6u ? oas_bits[(id2 >> 4) & 15u] : 32u, 40u);
+	sc.tcfg = (ArmSmmu4KConfig){ 32u, oas, sc.tpa, (size_t)((hi - lo) / 0x1000u) };
+	const ArmSmmu4KRange panel = { lo, lo, hi - lo, ArmSmmu4KRead, 0u, 2u };
+	ArmSmmu4KStatus st = ArmSmmu4KBuild(&sc.tcfg, &panel, 1u, (uint64_t *)sc.tva, SC_TABLE_PAGES, &sc.tables);
+	if (st != ArmSmmu4KSuccess) {
+		WUJI_LOG("wuji dpu: scanout: ArmSmmu4KBuild failed (%d): GPU copy stays\n", (int)st);
+		return EINVAL;
+	}
+	sc.tnext = (unsigned)sc.tables.table_pages;
+	clean_dcache64((addr64_t)sc.tpa, SC_TABLE_PAGES * 0x1000u, TRUE);
+	sc.mmio.mapping = (volatile unsigned char *)sc.smmu;
+	sc.mmio.bytes = SC_SMMU_BYTES;
+	if (ArmSmmu4KBindMmio(&sc.mmio, &sc.io) != ArmSmmu4KSuccess) {
+		return EIO;
+	}
+	WUJI_LOG("wuji dpu: scanout init: ctl%u intf%u %u rects flush %08x mode %u (0 autorefresh 1 kick 2 video) panel %#llx..%#llx bank %u asid %u tables %zu oas %u\n",
+	    sc.ctl, sc.intf, sc.npipes, sc.flush_mask, sc.kick ? 1u : (video ? 2u : 0u),
+	    (unsigned long long)lo, (unsigned long long)hi, sc.bank, asid, sc.tables.table_pages, oas);
+	for (unsigned p = 0; p < sc.npipes; p++) {
+		WUJI_LOG("wuji dpu: scanout rect %u: %s at %#x addr %08x (+%u) stride %08x\n", p, dpu_sspp[sc.pipes[p].sspp].name,
+		    sc.pipes[p].rec, sc.pipes[p].orig_addr, sc.pipes[p].addr_off, sc.pipes[p].orig_stride);
+	}
+
+	/* 6. Translation on, then 100 ms of zero faults and a live panel, or everything back (pudding_dpu.c:619-668). */
+	const uint32_t intf_base = DPU_INTF(sc.intf);
+	const uint32_t f0 = dpu_rd(intf_base + INTF_FRAME_COUNT), l0 = dpu_rd(intf_base + INTF_LINE_COUNT);
+	const uint32_t tear0 = dpu_rd(intf_base + INTF_TEAR_LINE);
+	const uint32_t cur0 = dpu_rd(sc.pipes[0].rec + SC_CURRENT0);
+	sc_wr(sc.cb_off + 4u, SC_ACTLR);
+	sc.ctx = (ArmSmmu4KContextConfig){ &sc.tcfg, NULL, &sc.tables, NULL, id0, id2, asid, 0u, 0u, 0u };
+	ArmSmmu4KProgramResult prog;
+	st = ArmSmmu4KProgramDisabledContext(&sc.io, sc.bank, &sc.ctx, 1000u, &prog);
+	if (sc.kick) {
+		/* Nothing refreshes by itself: one frame of the unchanged panel memory through the new tables proves the path. */
+		dpu_wr(DPU_CTL(sc.ctl) + CTL_START, 1u);
+	}
+	IOSleep(100);
+	const uint32_t fsr = sc_rd(sc.cb_off + 0x58u);
+	const uint32_t f1 = dpu_rd(intf_base + INTF_FRAME_COUNT), l1 = dpu_rd(intf_base + INTF_LINE_COUNT);
+	const uint32_t tear1 = dpu_rd(intf_base + INTF_TEAR_LINE);
+	const bool alive = (f1 != f0) || (l1 != l0) || (tear1 != tear0) || sc.kick;
+	WUJI_LOG("wuji dpu: bank %u 100ms: st %d sctlr %08x ttbr0 %#llx fsr %08x far %08x%08x f %u->%u l %u->%u t %u->%u cur %08x->%08x\n",
+	    sc.bank, (int)st, prog.readback.sctlr, (unsigned long long)prog.readback.ttbr0, fsr, sc_rd(sc.cb_off + 0x64u),
+	    sc_rd(sc.cb_off + 0x60u), f0, f1, l0, l1, tear0, tear1, cur0, dpu_rd(sc.pipes[0].rec + SC_CURRENT0));
+	if (st != ArmSmmu4KSuccess || (fsr & SC_FSR_FAULT) != 0u || !alive) {
+		sc_wr(sc.cb_off, was_sctlr);
+		sc_wr(sc.cb_off + 4u, was_actlr);
+		sc_wr((uint32_t)(page + 4u * sc.bank), was_cbar);
+		sc_wr((uint32_t)(page + 0x800u + 4u * sc.bank), was_cba2r);
+		if (fsr) {
+			sc_wr(sc.cb_off + 0x58u, fsr);
+		}
+		WUJI_LOG("wuji dpu: scanout rollback: bank %u restored (sctlr %08x): GPU copy stays\n", sc.bank, sc_rd(sc.cb_off));
+		return EIO;
+	}
+	sc.on_panel = true;
+	sc.ready = true;
+	WUJI_LOG("wuji dpu: scanout READY on bank %u (%u rects, flush %08x)\n", sc.bank, sc.npipes, sc.flush_mask);
+	return 0;
+}
+
+/* pudding_dpu.c:670-689 */
+uint32_t
+wuji_dpu_map(const uint64_t *pages, uint32_t npages)
+{
+	if (!sc.ready || !pages || npages == 0u || npages > SC_SLOT_BYTES / 0x1000u) {
+		return 0;
+	}
+	for (unsigned i = 0; i < SC_SLOTS; i++) {
+		if (!sc.slot_used[i]) {
+			const uint32_t iova = SC_SLOT_BASE + i * SC_SLOT_BYTES;
+			if (!sc_map(iova, pages, npages)) {
+				sc_unmap(iova, npages);
+				sc.map_failures++;
+				return 0;
+			}
+			sc.slot_used[i] = true;
+			sc.maps++;
+			return iova;
+		}
+	}
+	sc.map_failures++;
+	return 0;
+}
+
+/* pudding_dpu.c:691-702 */
+void
+wuji_dpu_unmap(uint32_t iova, uint32_t npages)
+{
+	if (!sc.smmu || !sc.tva || iova < SC_SLOT_BASE || iova >= SC_SLOT_BASE + SC_SLOTS * SC_SLOT_BYTES) {
+		return;
+	}
+	if (sc.ready) {
+		sc_unmap(iova, npages);
+	}
+	sc.slot_used[(iova - SC_SLOT_BASE) / SC_SLOT_BYTES] = false;
+}
+
+/* pudding_dpu.c:704-720 */
+bool
+wuji_dpu_show(uint32_t addr, uint32_t stride)
+{
+	if (!sc.ready || addr < SC_SLOT_BASE || stride < 4u || stride >= 0x10000u || !sc_flush_idle()) {
+		return false;
+	}
+	for (unsigned p = 0; p < sc.npipes; p++) {
+		dpu_wr(sc.pipes[p].rec + SC_SRC0_ADDR, addr + sc.pipes[p].addr_off);
+		dpu_wr(sc.pipes[p].rec + SC_YSTRIDE0, (sc.pipes[p].orig_stride & ~0xffffu) | (stride & 0xffffu));
+	}
+	sc_commit();
+	sc.on_panel = false;
+	sc.shows++;
+	return true;
+}
+
+/* pudding_dpu.c:722-735 */
+bool
+wuji_dpu_panel(void)
+{
+	if (!sc.ready || sc.on_panel) {
+		return true;
+	}
+	if (!sc_flush_idle()) {
+		return false;
+	}
+	sc_restore_panel_pipes();
+	return true;
+}
+
+/* pudding_dpu.c:737-750 */
+static bool
+sc_pipes_at(uint32_t addr)
+{
+	if ((dpu_rd(DPU_CTL(sc.ctl) + CTL_FLUSH) & sc.flush_mask) != 0u) {
+		return false;
+	}
+	for (unsigned p = 0; p < sc.npipes; p++) {
+		const uint32_t want = addr ? (addr + sc.pipes[p].addr_off) : sc.pipes[p].orig_addr;
+		if (dpu_rd(sc.pipes[p].rec + SC_CURRENT0) != want) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* pudding_dpu.c:752-799: wait for the latch; an SMMU fault puts the panel memory back and turns the scanout off for good. */
+bool
+wuji_dpu_wait(uint32_t addr, uint32_t limit_ms)
+{
+	if (!sc.ready) {
+		return addr == 0u;
+	}
+	const uint64_t t0 = mach_absolute_time();
+	for (unsigned step = 0; step < 40u + 4u * limit_ms; step++) {
+		const uint32_t fsr = sc_rd(sc.cb_off + 0x58u);
+		if (fsr & SC_FSR_FAULT) {
+			sc.faults++;
+			WUJI_LOG("wuji dpu: FAULT fsr %08x far %08x%08x fsynr0 %08x shows %llu: back to the GPU copy\n",
+			    fsr, sc_rd(sc.cb_off + 0x64u), sc_rd(sc.cb_off + 0x60u), sc_rd(sc.cb_off + 0x68u), (unsigned long long)sc.shows);
+			sc_wr(sc.cb_off + 0x58u, fsr);
+			sc_restore_panel_pipes();
+			sc.ready = false;
+			return false;
+		}
+		if (sc_pipes_at(addr)) {
+			uint64_t ns = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			const uint64_t us = ns / 1000u;
+			sc.latches++;
+			sc.latch_us += us;
+			if (us > sc.latch_max_us) {
+				sc.latch_max_us = us;
+			}
+			return true;
+		}
+		/* 40 x 50 us, then 250 us steps (pudding slept 1 ms: at 120 Hz that is an eighth of a frame late). */
+		delay(step < 40u ? 50 : 250);
+	}
+	sc.timeouts++;
+	if (sc.timeouts <= 4u) {
+		const uint32_t want0 = addr ? (addr + sc.pipes[0].addr_off) : sc.pipes[0].orig_addr;
+		WUJI_LOG("wuji dpu: wait timeout #%llu want %08x cur0 %08x fl %08x tear %u shows %llu\n", (unsigned long long)sc.timeouts,
+		    want0, dpu_rd(sc.pipes[0].rec + SC_CURRENT0), dpu_rd(DPU_CTL(sc.ctl) + CTL_FLUSH),
+		    dpu_rd(DPU_INTF(sc.intf) + INTF_TEAR_LINE), (unsigned long long)sc.shows);
+	}
+	/* The first flips never latching: the hardware does not take them; back to the panel memory for good (pudding_dpu.c:791-797). */
+	if (addr != 0u && sc.shows <= 2u) {
+		WUJI_LOG("wuji dpu: first flip did not latch: scanout off\n");
+		sc_restore_panel_pipes();
+		sc.ready = false;
+	}
+	return false;
+}
+
+bool
+wuji_dpu_ready(void)
+{
+	return sc.ready;
+}
+
+bool
+wuji_dpu_on_panel(void)
+{
+	return !sc.ready || sc.on_panel;
+}
+
+void
+wuji_dpu_counts(uint64_t out[8])
+{
+	out[0] = sc.shows;
+	out[1] = sc.latches;
+	out[2] = sc.latch_us;
+	out[3] = sc.latch_max_us;
+	out[4] = sc.timeouts;
+	out[5] = sc.faults;
+	out[6] = sc.maps;
+	out[7] = sc.map_failures;
+}
