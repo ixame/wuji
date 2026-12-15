@@ -102,8 +102,9 @@ publish_metal(void)
 	}
 	/* The two keys the original _MTLRegisterDevices helper reads, and the OpenGL bundle key, as UniXNU-sheng sets them. */
 	accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
-	accelerator->setProperty("NativeSandboxGrantProcess",
-	    "backboardd,SpringBoard,PosterBoard,iconservicesagent,WidgetRenderer_Default");
+	/* As UniXNU-sheng's GpuPowerProbe.cpp: "*", every process that opens the GPU (poster extensions, widgets, MapKit
+	 * snapshots, apps: each runs the Metal plugin; a name list left the wallpaper posters with no device). */
+	accelerator->setProperty("NativeSandboxGrantProcess", "*");
 	accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
 	accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
 	wuji_metal_stage = 4;

@@ -631,6 +631,53 @@ gpu_level2(void)
 	return a && s;
 }
 
+/*
+ * wuji: gpu_cc_pll0 as Linux gpucc-kaanapali.c configures it (Taycan EKO_T = clk_lucid_evo_pll_configure, 950 MHz:
+ * L 0x31, CAL_L 0x48, alpha 0x7aaa, config_ctl 25c400e7/0a8062e0/f51dea20, user_ctl 0x408 (post-div /2), user_ctl_u 2)
+ * and enables it (alpha_pll_lucid_evo_enable), so gpu_cc_gmu_clk_src can run the GMU at 475 MHz from PLL0_OUT_EVEN with
+ * hardware control (hw_clk_ctrl, CFG bit 20) as upstream does; qcom,gmu-freq-table 475/575/700/750 MHz all come from PLL0
+ * and the perf table's CX levels tell the GMU so. pudding's 200 MHz from GPLL0 left PLL0 unconfigured and HW control off;
+ * every boot that put GX at NOM or above later reset hard (apfs-71..83).
+ */
+static bool
+gpu_pll0_on(void)
+{
+	vm_offset_t cc = gpu_cc;
+	const uint32_t mode = gpu_rd(cc, 0x0), opmode = gpu_rd(cc, 0x4);
+	if ((mode & 1u) && (opmode & 1u)) {     /* trion_pll_is_enabled: OUTCTRL and RUN */
+		printf("[PUGPU]: PLL0 already running (mode %08x l %08x user %08x)\n", mode, gpu_rd(cc, 0x10), gpu_rd(cc, 0x18));
+		return true;
+	}
+	static const struct { uint32_t off, val; } cfg[] = {
+		{ 0x10, 0x31u | (0x48u << 16) }, { 0x14, 0x7aaa }, { 0x20, 0x25c400e7 }, { 0x24, 0x0a8062e0 },
+		{ 0x28, 0xf51dea20 }, { 0x18, 0x00000408 }, { 0x1c, 0x00000002 },
+	};
+	for (unsigned i = 0; i < sizeof(cfg) / sizeof(cfg[0]); i++) {
+		gpu_wr(cc, cfg[i].off, cfg[i].val);
+	}
+	gpu_wr(cc, 0x0, gpu_rd(cc, 0x0) & ~1u);         /* output off */
+	gpu_wr(cc, 0x4, 0);                             /* STANDBY */
+	gpu_wr(cc, 0x0, gpu_rd(cc, 0x0) | (1u << 2));   /* RESET_N */
+	/* alpha_pll_lucid_evo_enable */
+	gpu_wr(cc, 0x0, gpu_rd(cc, 0x0) | (1u << 2));
+	gpu_wr(cc, 0x4, 1);                             /* RUN */
+	unsigned us = 0;
+	while (!(gpu_rd(cc, 0x0) & (1u << 31)) && us < 1500) {
+		delay(1);
+		us++;
+	}
+	if (!(gpu_rd(cc, 0x0) & (1u << 31))) {
+		printf("[PUGPU]: PLL0 did not lock (mode %08x opmode %08x)\n", gpu_rd(cc, 0x0), gpu_rd(cc, 0x4));
+		return false;
+	}
+	gpu_wr(cc, 0x18, gpu_rd(cc, 0x18) | 7u);        /* PLL_OUT_MASK */
+	gpu_wr(cc, 0x0, gpu_rd(cc, 0x0) | 1u);          /* OUTCTRL */
+	__asm__ volatile ("dsb sy" ::: "memory");
+	printf("[PUGPU]: PLL0 950 MHz locked in %u us (mode %08x l %08x user %08x); GMU clock 475 MHz from PLL0 even\n", us,
+	    gpu_rd(cc, 0x0), gpu_rd(cc, 0x10), gpu_rd(cc, 0x18));
+	return true;
+}
+
 /* Level 3: GPLL0 votes for the GPU, then SCM GPU_INIT_REGS. */
 static bool
 gpu_set_rcg(uint32_t cmd_off, uint32_t cfg_val)
@@ -655,7 +702,9 @@ gpu_level3(void)
 	uint32_t v = gpu_rd(gcc52, 0);
 	gpu_wr(gcc52, 0, v | (1u << 15) | (1u << 16));
 	delay(50);
-	bool gmu_rcg_ok = gpu_set_rcg(GPUCC_GMU_RCG, 0x505u);
+	uint32_t gmu_pll = 1;
+	(void)PE_parse_boot_argn("wuji-gpu-gmu-pll", &gmu_pll, sizeof(gmu_pll));
+	bool gmu_rcg_ok = gmu_pll && gpu_pll0_on() ? gpu_set_rcg(GPUCC_GMU_RCG, 0x100201u) : gpu_set_rcg(GPUCC_GMU_RCG, 0x505u);
 	bool hub_rcg_ok = gpu_set_rcg(GPUCC_HUB_RCG, 0x603u);
 	printf("[PUGPU]: gpll0_vote %08x -> %08x gmu_rcg=%x(ok=%d) hub_rcg=%x(ok=%d)\n",
 	    v, gpu_rd(gcc52, 0), gpu_rd(gpu_cc, GPUCC_GMU_RCG + 4u), gmu_rcg_ok,
@@ -4388,7 +4437,13 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
 	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
 	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
-	const uint32_t initial = MIN(DCVS_INITIAL, top);
+	/* wuji: wuji-gpu-perf-min=N, DCVS never goes below level N. Switching across the NOM boundary (level 9 <-> 10+) reset
+	 * the tablet (apfs-71..84) while a fixed 578 MHz (apfs-85) and DCVS up to 500 MHz (apfs-75/76/81) ran; with N = 10
+	 * DCVS stays within 578..1200 MHz. */
+	uint32_t lmin = 1;
+	(void)PE_parse_boot_argn("wuji-gpu-perf-min", &lmin, sizeof(lmin));
+	lmin = MAX(1u, MIN(lmin, top));
+	const uint32_t initial = MAX(MIN(DCVS_INITIAL, top), lmin);
 	if (gpu_vote(initial)) {
 		cur = initial;
 	}
@@ -4397,7 +4452,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), idle_since = last_t;
 	uint64_t run_ns = 0, boost_until = 0, boost_hz = 0;
 	uint64_t win_busy = 0, win_ns = 0, at_level[NGPU] = {};
-	uint32_t down = 0, hold = 0, changes = 0, failed = 0, boosts = 0, dcvs_logs = 0, step = 0, nom_logs = 0;
+	uint32_t down = 0, hold = 0, changes = 0, failed = 0, boosts = 0, dcvs_logs = 0, step = 0, nom_logs = 0, gmu_ticks = 0;
 	(void)PE_parse_boot_argn("wuji-gpu-dcvs-step", &step, sizeof(step));
 	for (;;) {
 		uint64_t deadline;
@@ -4406,6 +4461,17 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		thread_block(THREAD_CONTINUE_NULL);
 		gpu_fault_check();   /* 0324 */
 		const uint64_t busy = gpu_busy_ticks(), t = mach_absolute_time();
+		/* wuji: every 2 s, the GMU's side: AO host interrupts, GMU2HOST info, the response and debug queues'
+		 * read/write indices (nobody drains the debug queue), the CM3 init result; to see what builds up after DCVS
+		 * has been at NOM (apfs-82: the reset came 26 s after the last NOM level). */
+		if (++gmu_ticks % 125u == 0) {
+			uint32_t *rq = hfi_q(1), *dq = hfi_q(2);
+			hfi_inval(rq, 48);
+			hfi_inval(dq, 48);
+			printf("[PUGPU] GMU: ao_irq %08x g2h %08x resp r/w %u/%u dbg r/w %u/%u init %08x lvl %u\n",
+			    gmu_rd(GMU_AO_HOST_INTR_STATUS), gmu_rd(GMU_GMU2HOST_INTR_INFO), rq[10], rq[11], dq[10], dq[11],
+			    gmu_rd(GMU_CM3_FW_INIT_RESULT), cur);
+		}
 		uint64_t ns, since;
 		absolutetime_to_nanoseconds(t - last_t, &ns);
 		const uint64_t busy_ns = MIN(ns, (busy - last_busy) * 625 / 12);   /* 52.083 ns per XO tick */
@@ -4420,7 +4486,9 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		const bool pending = (int32_t)(gpu_seqno - gpu_retired()) > 0;
 		const bool active = busy_ns > 0 || pending;
 		/* Work after a gap without submissions: pandora_gpu_submit set the kick and woke us. */
-		if (__atomic_exchange_n(&gpu_dcvs_kick, 0, __ATOMIC_RELAXED)) {
+		/* wuji: no idle boost once the floor is at or above the boost frequency (perf-min 10 = 578 MHz: doubling sent every
+		 * frame after a gap to 1200 MHz, 87 % of the time at 1 % busy in apfs-86). */
+		if (__atomic_exchange_n(&gpu_dcvs_kick, 0, __ATOMIC_RELAXED) && gpu_opps[lmin - 1].hz < DCVS_BOOST_MIN_HZ) {
 			boost_hz = MAX(2ull * gpu_opps[cur - 1].hz, (uint64_t)DCVS_BOOST_MIN_HZ);
 			absolutetime_to_nanoseconds(t, &since);
 			boost_until = since + DCVS_BOOST_NS;
@@ -4437,7 +4505,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		} else if (gpu_level_for(need * 11 / 10, top) > cur) {
 			want = gpu_level_for(need * 11 / 10, top);
 		} else if (active) {
-			if (cur > 1 && need * 10 <= (uint64_t)gpu_opps[cur - 2].hz * 8) {
+			if (cur > lmin && need * 10 <= (uint64_t)gpu_opps[cur - 2].hz * 8) {
 				if (++down >= 4 + hold) {
 					want = cur - 1;
 				}
@@ -4454,7 +4522,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		if (active) {
 			idle_since = t;
 		}
-		want = MAX(want, floor);
+		want = MAX(MAX(want, floor), lmin);
 		const uint32_t tcap = __atomic_load_n(&pandora_gpu_thermal_top, __ATOMIC_RELAXED);
 		if (tcap != 0 && want > tcap) {
 			want = tcap;    /* 0213: temperature cap, over every other reason */
