@@ -41,6 +41,7 @@ static struct {
     QUSB_BYPASS_LEASE bypass_lease;
     uint64_t deadline;
     unsigned int deadline_active, deadline_expired, core_initialized;
+    uint32_t opens, dtr;    /* wuji: port opens (DTR rising edges) and DTR as last set, from core_trace */
 } native;
 
 /* verbatim */
@@ -235,13 +236,24 @@ static void dma_sync(void *cookie, void *cpu, size_t bytes,
     (void)cookie;
     (void)cache_sync(cpu, bytes, direction, native.dma_cpu, DWC3_DMA_BYTES);
 }
-/* verbatim */
+/* from core_trace, plus wuji's port-open count. The core traces every SET_CONTROL_LINE_STATE as READY (b = the new DTR,
+ * WujiUsbDwc3.c setup_request), every device event as DEVICE_EVENT (a = the event: 0 disconnect, 1 bus reset, which clear DTR
+ * in device_event) and every request as SETUP (a = bmRequestType << 24 | bRequest << 16 | wValue: 00 09 is SET_CONFIGURATION,
+ * which clears DTR in set_configuration). Only the core calls it (dwc3_init, dwc3_poll), inside the guard. */
 static void core_trace(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t b)
 {
     (void)cookie;
     native.status.last_trace = (uint32_t)event;
     native.status.trace_a = a; native.status.trace_b = b;
     native.status.traces++;
+    if (event == DWC3_TRACE_READY) {
+        if (b && !native.dtr) __atomic_store_n(&native.opens, native.opens + 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&native.dtr, b ? 1u : 0u, __ATOMIC_RELAXED);
+    } else if ((event == DWC3_TRACE_DEVICE_EVENT && a <= 1u) ||
+               (event == DWC3_TRACE_SETUP && (a >> 16) == 0x0009u && (a & 0xffffu) <= 1u && b == 0u)) {
+        /* SET_CONFIGURATION exactly as setup_request accepts it (wValue <= 1, wIndex 0, wLength 0); a stalled one keeps DTR */
+        __atomic_store_n(&native.dtr, 0u, __ATOMIC_RELAXED);
+    }
 }
 static int halt_inherited(void)
 {
@@ -537,8 +549,11 @@ int wuji_usb_cdc_service(const char *ring, uint64_t ring_bytes, uint64_t *pos, u
 {
     uint64_t flags;
     int ret;
-    if (native.status.phase != QCOM_USB_DEBUG_ACTIVE || !acquire(&flags)) return -1;
-    if (ring && ring_bytes && pos && *pos < end) {
+    if (native.status.phase != QCOM_USB_DEBUG_ACTIVE) return -1;
+    if (!acquire(&flags)) return 0;    /* wuji: busy is not a failure; the caller passes again */
+    /* wuji: only into an open port. The host's CDC driver discards what arrives while no program holds the tty (macOS: stty -f
+     * opens and closes it), so bytes queued then were lost; they stay in the console ring until the open (WujiUsb.cpp serve). */
+    if (ring && ring_bytes && pos && *pos < end && dwc3_ready(native.core)) {
         size_t room = DWC3_TX_BYTES - dwc3_queued(native.core);
         while (room && *pos < end) {
             const uint64_t at = *pos % ring_bytes;
@@ -556,15 +571,24 @@ int wuji_usb_cdc_service(const char *ring, uint64_t ring_bytes, uint64_t *pos, u
     release(flags);
     return ret;
 }
-/* from qcom_usb_debug_write: straight into the transmit ring (no separate backlog) */
+/* from qcom_usb_debug_write: straight into the transmit ring (no separate backlog), only into an open port and only what fits
+ * (the caller keeps the rest: dwc3_queue would count it as dropped). */
 size_t wuji_usb_cdc_write(const void *bytes, size_t count)
 {
     uint64_t flags;
-    size_t accepted = 0;
+    size_t accepted = 0, room;
     if (!bytes || !count || native.status.phase != QCOM_USB_DEBUG_ACTIVE || !acquire(&flags)) return 0;
-    if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) accepted = dwc3_queue(native.core, bytes, count);
+    if (native.status.phase == QCOM_USB_DEBUG_ACTIVE && dwc3_ready(native.core)) {
+        room = DWC3_TX_BYTES - dwc3_queued(native.core);
+        accepted = dwc3_queue(native.core, bytes, count < room ? count : room);
+    }
     release(flags);
     return accepted;
+}
+uint32_t wuji_usb_cdc_opens(uint32_t *dtr)
+{
+    if (dtr) *dtr = __atomic_load_n(&native.dtr, __ATOMIC_RELAXED);
+    return __atomic_load_n(&native.opens, __ATOMIC_ACQUIRE);
 }
 /* from qcom_usb_debug_stop: the bypass lease only */
 int wuji_usb_cdc_stop(void)
@@ -612,6 +636,7 @@ void wuji_usb_cdc_get_link(struct wuji_usb_cdc_link *link)
         link->configured = s.configured; link->dtr = s.dtr; link->queued = s.queued;
         link->events = s.events; link->commands = s.commands; link->last_event = s.last_event;
         link->failed = s.failed;
+        link->opens = native.opens;
     }
     release(flags);
 }

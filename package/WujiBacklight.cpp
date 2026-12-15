@@ -50,26 +50,22 @@ bool gStalled;
 uint32_t rd(uint32_t reg) {return gDsi[reg / 4];}
 void wr(uint32_t reg, uint32_t value) {gDsi[reg / 4] = value; __asm__ volatile("dsb sy" ::: "memory");}
 
-// pudding_dsi_send_bl: DCS long write (0x39, word count 3) of 0x51, high byte, low byte through the command DMA FIFO, triggered by software,
-// done when the interrupt status shows CMD_DMA_DONE. Called only from the work loop. The command FIFO is shared with WujiPower.cpp's DCS
-// commands: wuji_power_backlight_begin/end hold its lock around the sequence while that feature runs (wuji-f 0x20; no-ops otherwise).
-bool sendLevel(uint32_t level, bool last) {
-    if (!gDsi || !gCmdMode) return false;
-    if (gStalled && !last) return false;
-    if (level > kMaxLevel) level = kMaxLevel;
-    const int held = wuji_power_backlight_begin(level);
-    if (held < 0) return true;   // the panel is off: WujiPower.cpp keeps the level and writes it when the panel comes back
+// pudding_dsi_send_bl's register sequence: the given words into the TPG command DMA FIFO (an even count: the FIFO takes whole pairs of
+// words, downstream dsi_ctrl_hw_cmn_kickoff_fifo_command), DMA_CMD_LENGTH bytes, LOW_POWER (COMMAND_MODE_DMA_CTRL bit 26) on request,
+// triggered by software, done when the interrupt status shows CMD_DMA_DONE (bounded at 50 ms). The waited microseconds in *waited.
+// The command FIFO is one engine shared with WujiPower.cpp's DCS commands: both callers hold WujiPower's FIFO lock around it while
+// that feature runs (wuji-f 0x20; wuji_power_backlight_begin/end, no-ops otherwise).
+bool fifoKick(const uint32_t *words, unsigned count, uint32_t bytes, bool lowPower, int *waited) {
     wr(0x110u, (rd(0x110u) & 0xeeffffffu) | 1u);
     wr(0x15cu, 0x30006u);
-    wr(0x17cu, 0xc0390003u);
-    wr(0x17cu, 0xff000000u | ((level & 0xffu) << 16) | (((level >> 8) & 0xffu) << 8) | 0x51u);
-    wr(0x3cu, (rd(0x3cu) & 0x2bffffffu) | 0x10000000u);
+    for (unsigned i = 0; i < count; i++) wr(0x17cu, words[i]);
+    wr(0x3cu, (rd(0x3cu) & 0x2bffffffu) | 0x10000000u | (lowPower ? 1u << 26 : 0u));
     wr(0x390u, rd(0x390u) & ~2u);
-    wr(0x4cu, 8u);
+    wr(0x4cu, bytes);
     wr(0x90u, 1u);
     bool done = false;
-    int waited = 0;
-    for (; waited < 50000; waited++) {
+    int i = 0;
+    for (; i < 50000; i++) {
         if (rd(0x110u) & 1u) {done = true; break;}
         IODelay(1);
     }
@@ -78,6 +74,20 @@ bool sendLevel(uint32_t level, bool last) {
     IODelay(1);
     wr(0x1ecu, 0u);
     if (done) wr(0x110u, (rd(0x110u) & 0xeeffffffu) | 1u);
+    *waited = i;
+    return done;
+}
+
+// pudding_dsi_send_bl: DCS long write (0x39, word count 3) of 0x51, high byte, low byte. Called only from the work loop.
+bool sendLevel(uint32_t level, bool last) {
+    if (!gDsi || !gCmdMode) return false;
+    if (gStalled && !last) return false;
+    if (level > kMaxLevel) level = kMaxLevel;
+    const int held = wuji_power_backlight_begin(level);
+    if (held < 0) return true;   // the panel is off: WujiPower.cpp keeps the level and writes it when the panel comes back
+    const uint32_t words[2] = {0xc0390003u, 0xff000000u | ((level & 0xffu) << 16) | (((level >> 8) & 0xffu) << 8) | 0x51u};
+    int waited = 0;
+    const bool done = fifoKick(words, 2, 8u, false, &waited);
     wuji_power_backlight_end(held);
     gStalled = !done;
     if (waited > wuji_backlight_stats[7]) wuji_backlight_stats[7] = waited;
@@ -323,4 +333,13 @@ extern "C" void wuji_backlight_start(void) {
         return;
     }
     backlight->release();
+}
+
+// WujiPower.cpp's panel commands go out through the same FIFO sequence (WujiPower.h; defined last, so the file's statics keep
+// their order in __bss and no padding is added). -1: DSI0 not mapped or not in command mode (the
+// backlight did not start), 1: CMD_DMA_DONE, 0: timed out. The caller holds WujiPower's FIFO lock; count must be even (at most 2).
+extern "C" int wuji_backlight_fifo_send(const uint32_t *words, unsigned count, uint32_t bytes, bool lowPower) {
+    if (!gDsi || !gCmdMode || !words || !count || count > 2 || (count & 1u)) return -1;
+    int waited = 0;
+    return fifoKick(words, count, bytes, lowPower, &waited) ? 1 : 0;
 }

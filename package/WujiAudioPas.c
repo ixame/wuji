@@ -48,6 +48,7 @@
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern volatile int native_gpu_addon_stage;                 /* kern_exec.c: the addon's files are on the Data volume */
 extern lck_mtx_t pg_scm_lock __attribute__((weak_import));  /* WujiGpu.c */
@@ -594,7 +595,9 @@ pas_load(const char *base, unsigned pas, uint64_t region_pa, uint64_t region_siz
 	vm_size_t region = (vm_size_t)((region_size + 0xfff) & ~0xfffull);
 	WUJI_LOG("audio: next: carveout %#llx + %#lx (Device mapping)\n", region_pa, (unsigned long)region);
 	IOSleep(AD_NEXT_PAUSE_MS);
-	vm_offset_t dev = ml_io_map((vm_offset_t)region_pa, region);
+	/* Unmapped below: an ml_io_map entry is permanent and ml_io_unmap of one panics with kernel_map locked (apfs-109, WujiAudioI2c.c
+	 * header). The cmd-db, RSC, QMP and IPCC windows above stay mapped for good, so ml_io_map is right for them. */
+	vm_offset_t dev = ml_io_map_unmappable((vm_offset_t)region_pa, region, VM_WIMG_IO);
 	if (!dev) {
 		IOFreeData(img, size);
 		return ENOMEM;

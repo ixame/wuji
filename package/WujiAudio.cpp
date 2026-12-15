@@ -720,7 +720,9 @@ void audioThread(void *, wait_result_t) {
     stage(StMapped);
     survey();
     stage(StSurveyed);
-    if (look) {   // reads only (no RPMh vote, no reset pulse): safe this early
+    // No RPMh vote, no reset pulse, reset pins not read (apfs-109); only the amplifiers' bus: its pins muxed if still GPIOs, the
+    // wrapper 1 clock vote (taken back after), SE4 and the GPI read only once their branches report on, then the id reads.
+    if (look) {
         const unsigned seen = wuji_audio_amp_probe();
         astage(AuLook);
         WUJI_LOG("audio: amplifiers answering %#x\n", seen);

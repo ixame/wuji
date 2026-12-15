@@ -25,11 +25,11 @@
  *   1. TLMM GPIO 36/37 (always clocked; not in the DT's qcom,gpios-reserved list).
  *   2. GCC 0x52008: wrapper 1 core 2x / core / m_ahb / s_ahb (18-21, = DT qupv3_1 clocks m-ahb/s-ahb) and SE4 (26) voted.
  *   3. GCC branch status (CLK_OFF, bit 31) awaited, 10 ms each: the four wrapper branches pandora_amp.c pg_vote checks and - new -
- *      SE4's own branch, as pg_vote checks SE5's (0x18508) before it reads SE5. SE4's branch address is NOT confirmed for this SoC:
- *      no reference names it. 0x183cc is derived as SE5's 0x18508 minus the 0x13c SE stride of SM8550/SM8650 (sheng TouchBoard.h:
- *      SM8550 wrap1_s4 halt 0x184e4, vote bit 26). Kaanapali's layout differs (SE5's RCG is +0x10 from its branch, SM8550's +0xc), so
- *      the stride may differ too (0x100 would give 0x18408). A wrong guess fails safe: GCC reads never stall, and a branch that reads
- *      off stops the open (EIO, the value logged) - nothing of SE4 or the GPI is read (an unclocked QUP read stalls the bus).
+ *      SE4's own branch, as pg_vote checks SE5's (0x18508) before it reads SE5. SE4's branch 0x183cc is now CONFIRMED: wuji's own
+ *      UEFI clock table (uefi-wuji ClockDxe.efi, GCC offsets minus 0x10000 as WujiBt.cpp notes) has gcc_qupv3_wrap1_s4_clk CBCR
+ *      0x83cc (its RCG 0x83dc) next to gcc_qupv3_wrap1_s5_clk 0x8508 (RCG 0x8518) and s3 0x8290: a 0x13c SE stride, as wrapper 3's
+ *      RCGs. A branch that reads off stops the open (EIO, the value logged) - nothing of SE4 or the GPI is read (an unclocked QUP
+ *      read stalls the bus).
  *   4. SE4 0xa90000 (firmware, mode, status), and GSI mode if needed.
  *   5. apps SMMU: stream 0xb6 (DT gpi_dma1 iommus) must have a valid stream match whose S2CR bypasses, or whose context bank does
  *      not translate (SCTLR.M 0, CBAR type 0 or 1: no nested stage 2); otherwise the GPI is not programmed (TouchProbe.cpp: apfs-37 hung once GPII 1 of the touch GPI was
@@ -37,6 +37,12 @@
  *   6. GPI 0xa00000 (GPII state reads, then a free GPII among gpii-mask 0x1f, pudding's order 1, 0, 2, 3, 4).
  *   7. The first transfer (the GPI fetches its TREs from our page and writes its events there).
  * Every wait is bounded: branches 10 ms each, GPI commands 250 ms, transfers 100 ms.
+ *
+ * apfs-109 freeze (audio look, right after "audio amp: next: TLMM reset pins GPIO 114, 69"): every window here came from ml_io_map
+ * and the short-lived ones went back through ml_io_unmap. ml_io_map's entries are KMA_PERMANENT (osfmk/arm/io_map.c), and
+ * ml_io_unmap's kmem_free of one panics in vm_map_delete ("Attempting to remove permanent VM map entry") with kernel_map locked:
+ * the system stops without a readable panic (BootReset.c int-105, WujiGpu.c pgpu3). wuji_audio_gpio_read's ml_io_unmap was the
+ * first one the look mode reached. All windows now come from ml_io_map_unmappable (VM_WIMG_IO), which ml_io_unmap can take back.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -50,9 +56,11 @@
 #include "WujiLog.h"
 #include "WujiAudio.h"
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+/* Device-nGnRnE windows that ml_io_unmap can free (ml_io_map's are permanent: unmapping one panics; header, apfs-109). */
+#define wa_map(pa, len) ml_io_map_unmappable((vm_offset_t)(pa), (vm_size_t)(len), VM_WIMG_IO)
 
 /* ---- pudding_gpi.h (TRE and event encoders, unchanged) ---------------------------------------------------------------- */
 
@@ -348,7 +356,7 @@ wa_gpi_open(WaGpi *g, uint64_t block_pa, uint32_t block_len, uint32_t ee_offset,
 	g->seid = seid;
 	g->proto = proto;
 	g->quiet = quiet;
-	g->regs = regs ? regs : ml_io_map((vm_offset_t)block_pa, block_len);
+	g->regs = regs ? regs : wa_map(block_pa, block_len);
 	if (!g->regs) {
 		return ENOMEM;
 	}
@@ -534,7 +542,7 @@ io_wr(vm_offset_t b, uint32_t o, uint32_t v)
 uint32_t
 wuji_audio_gpio_read(unsigned n, uint32_t *io)
 {
-	vm_offset_t t = ml_io_map((vm_offset_t)(WA_TLMM_PA + n * 0x1000u), 0x1000);
+	vm_offset_t t = wa_map(WA_TLMM_PA + n * 0x1000u, 0x1000);
 	if (!t) {
 		return 0xffffffffu;
 	}
@@ -547,7 +555,7 @@ wuji_audio_gpio_read(unsigned n, uint32_t *io)
 void
 wuji_audio_gpio(unsigned n, unsigned func, unsigned pull, unsigned ma, int out)
 {
-	vm_offset_t t = ml_io_map((vm_offset_t)(WA_TLMM_PA + n * 0x1000u), 0x1000);
+	vm_offset_t t = wa_map(WA_TLMM_PA + n * 0x1000u, 0x1000);
 	if (!t) {
 		return;
 	}
@@ -572,7 +580,7 @@ wuji_audio_gpio(unsigned n, unsigned func, unsigned pull, unsigned ma, int out)
 #define WA_VOTE_BITS     ((0xfu << 18) | (1u << 26))   /* wrapper 1 core 18-19, m_axi 20, s_ahb 21; SE4 26 (SE5 is 27) */
 #define WA_GCC_BR_PA     0x00123000u     /* the wrapper 1 branches at GCC 0x23140-0x2315c (pandora_amp.c pg_vote) */
 #define WA_GCC_SE_PA     0x00118000u     /* GCC 0x18000 page: the wrapper 1 SE branches */
-#define WA_GCC_SE4_CBCR  0x3ccu          /* SE4 branch 0x183cc: DERIVED (SE5 0x18508 - SM8550's 0x13c stride), unconfirmed; header */
+#define WA_GCC_SE4_CBCR  0x3ccu          /* SE4 branch 0x183cc: wuji ClockDxe.efi gcc_qupv3_wrap1_s4_clk 0x83cc (+0x10000); header */
 #define WA_SMMU_PA       0x15000000u     /* apps_smmu (TouchProbe.cpp kSmmu) */
 #define WA_GPI_SID       0xb6u           /* DT gpi_dma1 iommus <&apps_smmu 0xb6 0> */
 #define WA_SE_PA         0x00a90000u
@@ -610,7 +618,7 @@ static bool
 branches_on(void)
 {
 	static const uint32_t br[4] __attribute__((section("__DATA_CONST,__const"))) = {0x15c, 0x148, 0x140, 0x144};
-	vm_offset_t b = ml_io_map(WA_GCC_BR_PA, 0x1000);
+	vm_offset_t b = wa_map(WA_GCC_BR_PA, 0x1000);
 	if (!b) {
 		return false;
 	}
@@ -622,7 +630,7 @@ branches_on(void)
 	if (!on) {
 		return false;
 	}
-	b = ml_io_map(WA_GCC_SE_PA, 0x1000);
+	b = wa_map(WA_GCC_SE_PA, 0x1000);
 	if (!b) {
 		return false;
 	}
@@ -639,7 +647,7 @@ branches_on(void)
 static bool
 gpi_stream_ok(void)
 {
-	vm_offset_t s = ml_io_map(WA_SMMU_PA, 0x1000);
+	vm_offset_t s = wa_map(WA_SMMU_PA, 0x1000);
 	if (!s) {
 		return false;
 	}
@@ -669,8 +677,8 @@ gpi_stream_ok(void)
 		 * (TouchProbe.cpp smmuDump). One to one only for a stage-2 bank (CBAR type 0) or a stage-1 bank with stage 2 bypassed
 		 * (type 1, apfs-39's cbar 0x1f000) whose SCTLR.M is 0: type 2 faults, type 3 nests a translating stage 2. */
 		const uint32_t page = (idr1 & 0x80000000u) ? 0x10000u : 0x1000u, banks = page << (((idr1 >> 28) & 7u) + 1u);
-		vm_offset_t r = ml_io_map(WA_SMMU_PA + page, 0x1000);
-		vm_offset_t c = r ? ml_io_map(WA_SMMU_PA + banks + cb * page, 0x1000) : 0;
+		vm_offset_t r = wa_map(WA_SMMU_PA + page, 0x1000);
+		vm_offset_t c = r ? wa_map(WA_SMMU_PA + banks + cb * page, 0x1000) : 0;
 		if (c) {
 			cbar = io_rd(r, 4u * cb);
 			sctlr = io_rd(c, 0);
@@ -718,7 +726,7 @@ wuji_audio_i2c_open(void)
 	/* Clocks: our votes added to what is there (taken back by close). */
 	WUJI_LOG("audio i2c: next: GCC wrapper 1 vote %#x\n", WA_GCC_VOTE_PA + WA_GCC_VOTE);
 	wa_next_pause();
-	if (!wa_vote_page && !(wa_vote_page = ml_io_map(WA_GCC_VOTE_PA, 0x1000))) {
+	if (!wa_vote_page && !(wa_vote_page = wa_map(WA_GCC_VOTE_PA, 0x1000))) {
 		return ENOMEM;
 	}
 	wa_vote_before = io_rd(wa_vote_page, WA_GCC_VOTE);
@@ -733,7 +741,7 @@ wuji_audio_i2c_open(void)
 	/* The SE: I2C firmware, idle, and its FIFO state (pandora's SE5 had FIFO_IF_DISABLE set: GSI only). */
 	WUJI_LOG("audio i2c: next: SE4 %#x\n", WA_SE_PA);
 	wa_next_pause();
-	vm_offset_t se = ml_io_map(WA_SE_PA, 0x4000);
+	vm_offset_t se = wa_map(WA_SE_PA, 0x4000);
 	if (!se) {
 		wuji_audio_i2c_close();
 		return ENOMEM;

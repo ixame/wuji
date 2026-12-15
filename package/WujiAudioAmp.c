@@ -79,17 +79,22 @@ wuji_audio_amp_probe(void)
 	uint32_t flags = 0;
 	PE_parse_boot_argn(kBootArg, &flags, sizeof(flags));
 	const bool look = (flags & WUJI_F_AUDIO_LOOK) != 0;
-	/* TLMM (always clocked; GPIO 114 and 69 are not in the DT's qcom,gpios-reserved list). A 1.2 s pause after every "next:" line:
-	 * the disk log flushes about once a second (apfs-106). */
-	WUJI_LOG("audio amp: next: TLMM reset pins GPIO %u, %u (reads)\n", wa_reset[0], wa_reset[1]);
-	IOSleep(1200);
-	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
-		uint32_t io = 0;
-		const uint32_t ctl = wuji_audio_gpio_read(wa_reset[i], &io);
-		native_audio_amps[i][1] = ctl << 8 | (io & 0xffu);
-		WUJI_LOG("audio amp %#x: reset GPIO %u control %#x io %#x\n", wa_addr[i], wa_reset[i], ctl, io);
-	}
-	if (!look) {
+	if (look) {
+		/* apfs-109 froze right after this step's "next:" line: wuji_audio_gpio_read's ml_io_unmap freed a permanent ml_io_map entry
+		 * (WujiAudioI2c.c header; fixed there). The reset pins are diagnostics only - the DT names them (reset-gpio <&tlmm 0x72> and
+		 * <&tlmm 0x45>) - so the look mode leaves them alone and goes straight to the bus for the ids. */
+		WUJI_LOG("audio amp: look: reset pins GPIO %u, %u not read (DT reset-gpio)\n", wa_reset[0], wa_reset[1]);
+	} else {
+		/* TLMM (always clocked; GPIO 114 and 69 are not in the DT's qcom,gpios-reserved list): one pin per step, each with its own
+		 * "next:" line and 1.2 s pause (the console file flushes about once a second), so a hang names the pin. */
+		for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
+			WUJI_LOG("audio amp %#x: next: TLMM reset pin GPIO %u (read)\n", wa_addr[i], wa_reset[i]);
+			IOSleep(1200);
+			uint32_t io = 0;
+			const uint32_t ctl = wuji_audio_gpio_read(wa_reset[i], &io);
+			native_audio_amps[i][1] = ctl << 8 | (io & 0xffu);
+			WUJI_LOG("audio amp %#x: reset GPIO %u control %#x io %#x\n", wa_addr[i], wa_reset[i], ctl, io);
+		}
 		/* The rails (votes add to whatever holds them; L12B_E0 has a boot proxy consumer), then the reset as Awinic's driver. */
 		/* review: each rail at its own DT voltage. L1G_E0 is a fixed 1.2 V rail (regulator-min = max = 0x124f80): the draft's
 		 * 1800 mV would have over-volted it and every other consumer on it. */

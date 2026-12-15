@@ -95,7 +95,7 @@ struct wuji_usb_cdc_platform {
 /* For the log: whether the host configured the device and opened the port (DTR), and the core's own counters (dwc3_snapshot,
  * which also reads a few DWC3 registers, inside the guard). */
 struct wuji_usb_cdc_link {
-    uint32_t ready, configured, dtr, queued, events, commands, last_event;
+    uint32_t ready, configured, dtr, queued, events, commands, last_event, opens;
     int32_t failed;
 };
 
@@ -106,12 +106,19 @@ extern "C" {
  * released: a failed stop may leave the core able to write it). Returns 1 when the core runs in device mode with the run bit set;
  * enumeration completes in wuji_usb_cdc_service. */
 int wuji_usb_cdc_init(const struct wuji_usb_cdc_platform *platform);
-/* One pass: queue the console ring's bytes [*pos, end) the transmit ring has room for (ring_bytes is the ring's size, a power of
- * two; a byte n of the stream is at ring[n % ring_bytes]), then serve up to 64 controller events. Advances *pos by what was
- * queued. Returns the number of events served, or -1 once the core has failed or is not active. Interrupts are masked inside. */
+/* One pass: while the port is open (configured, DTR set: dwc3_ready), queue the console ring's bytes [*pos, end) the transmit
+ * ring has room for (ring_bytes is the ring's size, a power of two; a byte n of the stream is at ring[n % ring_bytes]); then
+ * serve up to 64 controller events. Advances *pos by what was queued: with the port closed nothing is queued and *pos stays, so
+ * bytes are never handed to a host that throws them away. Returns the number of events served, 0 when another caller holds the
+ * core this instant, or -1 once the core has failed or is not active. Interrupts are masked inside. */
 int wuji_usb_cdc_service(const char *ring, uint64_t ring_bytes, uint64_t *pos, uint64_t end);
-/* Queue bytes for the host (a marker line); returns how many were taken. */
+/* Queue bytes for the host (a marker line), only while the port is open and only what fits now; returns how many were taken
+ * (the caller sends the rest later: nothing is counted as dropped). */
 size_t wuji_usb_cdc_write(const void *bytes, size_t count);
+/* How many times the host has opened the port: rising edges of DTR in SET_CONTROL_LINE_STATE, counted inside the core's
+ * event handling (so a close and reopen within one pass still counts). A bus reset, a disconnect or SET_CONFIGURATION clears
+ * DTR without a request; the next DTR request then counts again. *dtr (if not null): DTR as the host last set it. Lock free. */
+uint32_t wuji_usb_cdc_opens(uint32_t *dtr);
 /* Halt the core and give back what was changed (QSCRATCH VBUS bits, GUSB2PHYCFG suspend bits, the SMMU lease if any). */
 int wuji_usb_cdc_stop(void);
 void wuji_usb_cdc_get_status(struct qcom_usb_debug_status *status);

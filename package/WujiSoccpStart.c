@@ -51,6 +51,7 @@
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern volatile int native_gpu_addon_stage;               /* kern_exec.c: the addon's files are on the Data volume */
 extern lck_mtx_t pg_scm_lock __attribute__((weak_import)); /* WujiGpu.c: absent when the build has no GPU firmware */
@@ -439,7 +440,9 @@ pas_load(const char *base, unsigned pas, uint64_t mem_pa, uint64_t mem_size)
 		}
 	}
 	vm_size_t region = (vm_size_t)((mem_size + 0xfff) & ~0xfffull);
-	vm_offset_t dev = ml_io_map((vm_offset_t)mem_pa, region);
+	/* ml_io_map windows are permanent (KMA_PERMANENT): the ml_io_unmap below would panic in vm_map_delete (BootReset.c:62;
+	 * the same bug froze apfs-109 in WujiAudioI2c.c). An unmappable window can be taken back. */
+	vm_offset_t dev = ml_io_map_unmappable((vm_offset_t)mem_pa, region, VM_WIMG_IO);
 	if (!dev) {
 		IOFreeData(img, size);
 		return ENOMEM;

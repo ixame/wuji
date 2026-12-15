@@ -1,0 +1,86 @@
+wuji: IOLog notes the display's power requests (request_power_change) for panel sleep.
+backboardd's display power requests (IOMobileFramebufferRequestPowerChange: 0 when the screen goes off, 1 when it comes back) end in
+IOMobileGraphicsFamily's request_power_change, which logs "request_power_change fId 17 second_external 0 powerstate 0/1 fdisplaytype 0"
+and passes the request on only when a family flag that Apple's platform subclass sets (fb+0x8c bit 0) is set; on wuji
+(NativeLegacyDisplay) nothing does, so no driver ever sees the request. IOLog notes that line: wuji_display_power_word gets the
+request, wuji_display_power_seq counts it and wakes the threads waiting on it (WujiPower.cpp, wuji-f 0x20: panel off / on). The
+format is matched by its bytes held as integers (the kernel's __TEXT is full: no new string); every other IOLog costs two byte compares.
+
+diff --git a/iokit/Kernel/IOLib.cpp b/iokit/Kernel/IOLib.cpp
+index ff22ba5..9687d40 100644
+--- a/iokit/Kernel/IOLib.cpp
++++ b/iokit/Kernel/IOLib.cpp
+@@ -62,6 +62,7 @@
+ #include <os/log_private.h>
+ #include <sys/msgbuf.h>
+ #include <console/serial_protos.h>
++#include <kern/sched_prim.h>   /* wuji: thread_wakeup for the display power requests */
+ 
+ #if IOKITSTATS
+ 
+@@ -1494,6 +1495,55 @@ IOPause(unsigned nanoseconds)
+ 
+ static void _IOLogv(const char *format, va_list ap, void *caller) __printflike(1, 0);
+ 
++/*
++ * wuji: the display's power requests. backboardd's IOMobileFramebufferRequestPowerChange (0 when the screen goes off, 1 when it comes
++ * back) ends in IOMobileGraphicsFamily's request_power_change, which IOLogs
++ * "%s fId %u second_external %d powerstate %d fdisplaytype %d\n" and then passes the request on only when a family flag that Apple's
++ * platform subclass sets (fb+0x8c bit 0) is set: on wuji no driver sees it. Its log line is noted here: wuji_display_power_word gets
++ * powerstate | second_external << 8 | fdisplaytype << 16 | fId << 24 (one byte each), wuji_display_power_seq counts the request and
++ * threads waiting on &wuji_display_power_seq (WujiPower.cpp, wuji-f 0x20) are woken. The format is recognised by its bytes, held as
++ * integers (no string constant: the kernel's __TEXT is full), compared in order up to the first difference, so no byte past the end of
++ * a shorter format is read.
++ */
++volatile uint32_t wuji_display_power_seq;
++volatile uint32_t wuji_display_power_word;
++
++__attribute__((noinline)) static bool
++wuji_format_word(const char *format, unsigned at, uint64_t bytes)
++{
++	for (unsigned i = 0; i < 8; i++) {
++		if ((uint8_t)format[at + i] != (uint8_t)(bytes >> (8 * i))) {
++			return false;
++		}
++	}
++	return true;
++}
++
++__attribute__((noinline)) static void
++wuji_note_display_power(const char *format, va_list ap)
++{
++	/* "%s fId %" "u second" "_externa" "l %d pow" "erstate " "%d fdisp" */
++	if (format[0] != '%' || format[1] != 's' ||
++	    !wuji_format_word(format, 0, 0x2520644966207325ULL) || !wuji_format_word(format, 8, 0x646e6f6365732075ULL) ||
++	    !wuji_format_word(format, 16, 0x616e72657478655fULL) || !wuji_format_word(format, 24, 0x776f70206425206cULL) ||
++	    !wuji_format_word(format, 32, 0x2065746174737265ULL) || !wuji_format_word(format, 40, 0x7073696466206425ULL)) {
++		return;
++	}
++	va_list args;
++	va_copy(args, ap);
++	(void)va_arg(args, const char *);
++	const unsigned fid = va_arg(args, unsigned);
++	const int external = va_arg(args, int);
++	const int powerstate = va_arg(args, int);
++	const int type = va_arg(args, int);
++	va_end(args);
++	const uint32_t word = ((uint32_t)powerstate & 0xffu) | ((uint32_t)external & 0xffu) << 8 | ((uint32_t)type & 0xffu) << 16 |
++	    (fid & 0xffu) << 24;
++	__atomic_store_n(&wuji_display_power_word, word, __ATOMIC_RELEASE);
++	__atomic_fetch_add(&wuji_display_power_seq, 1u, __ATOMIC_RELEASE);
++	thread_wakeup((event_t)(uintptr_t)&wuji_display_power_seq);
++}
++
+ __attribute__((noinline, not_tail_called))
+ void
+ IOLog(const char *format, ...)
+@@ -1502,6 +1552,9 @@ IOLog(const char *format, ...)
+ 	va_list ap;
+ 
+ 	va_start(ap, format);
++	if (format) {
++		wuji_note_display_power(format, ap);
++	}
+ 	_IOLogv(format, ap, caller);
+ 	va_end(ap);
+ }

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // wuji USB, milestone 1 (boot argument wuji-f bit 0x1, WujiUsb.h): the primary USB controller (DWC3 3.1 at 0x0a600000) in device
 // mode as a USB serial port (CDC ACM, VID 0x1209 PID 0x316d, "Lenovo TB324ZC XNU Debug") that carries the kernel console live: on the
-// Mac, /dev/cu.usbmodem* (cat or screen it). It replays the console ring from its start (the whole boot, up to 1 MiB) and then
-// follows it. This is how UniXNU-pudding (scripts/pudding_usb.c, Xiaomi 17, SM8850) and data-a-live (wsl/pandora_usb.c, Xiaomi 17
-// Pro, SM8850) get their live logs, with the same core (QcomXnuUsbDebug: WujiUsbCdc.c, WujiUsbDwc3.c, WujiUsbQualify.c,
+// Mac, /dev/cu.usbmodem* (cat or screen it). Each time a program there opens the port (DTR) it replays the console ring from its
+// oldest kept line (the whole boot, up to 896 KiB back) and then follows it; nothing is sent while the port is closed. This is
+// how UniXNU-pudding (scripts/pudding_usb.c, Xiaomi 17, SM8850) and data-a-live (wsl/pandora_usb.c, Xiaomi 17 Pro, SM8850) get
+// their live logs, with the same core (QcomXnuUsbDebug: WujiUsbCdc.c, WujiUsbDwc3.c, WujiUsbQualify.c,
 // WujiUsbBypass.c). The Apple device stack (AppleUSBXDCI, IOUSBDeviceFamily, usbmuxd, idevicesyslog) is milestone 2
 // (WujiUsbXdci.cpp, wuji-f 0x100, from UniXNU-sheng's drivers/QcomDwc3): it drives the same controller and refuses to start with 0x1.
 //
@@ -16,9 +17,10 @@
 //  2. Unless WUJI_F_USB_AUDIT: one physically contiguous, cacheable 52 KiB buffer (DMA arena + core context: no static arrays in the
 //     kernel's __DATA), below 4 GiB if possible, and wuji_usb_cdc_init: the module's inherited-state checks, halt, SMMU plan (no write
 //     on wuji: stream 0x40 already selects pass-through bank 4, WujiUsbSoc.h), PHY keep-awake and software VBUS, core reset, run.
-//  3. A loop that feeds the console ring (osfmk/console/serial_console.c wuji_log_ring) to the transmit ring and serves controller
-//     events: 1 ms passes while anything moves, 10 ms when idle, 50 ms after 5 s without a host (no interrupt: the DWC3 IRQ is not
-//     ours). Interrupts are masked only inside one pass (bounded by the core's own 10 ms command timeouts).
+//  3. A loop that feeds the console ring (osfmk/console/serial_console.c wuji_log_ring) to the transmit ring while the port is
+//     open, restarting from the oldest kept line at each open (serve), and serves controller events: 1 ms passes while anything
+//     moves, 10 ms when idle, 50 ms after 5 s without a host (no interrupt: the DWC3 IRQ is not ours). Interrupts are masked
+//     only inside one pass (bounded by the core's own 10 ms command timeouts).
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -62,6 +64,8 @@ WUJI_USB_TEXT(kConfigured, "configured the device");
 WUJI_USB_TEXT(kNotConfigured, "not configured");
 WUJI_USB_TEXT(kOpen, "open");
 WUJI_USB_TEXT(kClosed, "closed");
+WUJI_USB_TEXT(kOpenNote, "\n[wuji usb: port open %u: replaying console bytes %llu..%llu, then live]\n");
+WUJI_USB_TEXT(kSkipNote, "\n[wuji usb: %llu console bytes skipped]\n");
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gGcc, gDwc, gSmmu;
@@ -181,26 +185,43 @@ bool arena(wuji_usb_cdc_platform &p) {
 void linkReport(uint32_t &last) {
     wuji_usb_cdc_link l;
     wuji_usb_cdc_get_link(&l);
-    const uint32_t now = (l.configured ? 1u : 0u) | (l.dtr ? 2u : 0u);
+    const uint32_t now = (l.configured ? 1u : 0u) | (l.dtr ? 2u : 0u) | (l.opens << 2);
     wuji_usb_stats[5] = now;
     if (now == last) return;
     last = now;
-    WUJI_LOG("wuji usb: host %s, port %s (events %u commands %u last %#x queued %u failed %d)\n",
-             l.configured ? kConfigured : kNotConfigured, l.dtr ? kOpen : kClosed, l.events, l.commands,
+    WUJI_LOG("wuji usb: host %s, port %s, opened %u times (events %u commands %u last %#x queued %u failed %d)\n",
+             l.configured ? kConfigured : kNotConfigured, l.dtr ? kOpen : kClosed, l.opens, l.events, l.commands,
              l.last_event, l.queued, l.failed);
 }
 
+// Where a replay starts: as far back as the lap check in serve() leaves room for, moved up to the first line start found in the
+// next 4 KiB of what the writers have finished storing ([from, done)); byte 0 is a line start.
+uint64_t replayFrom(const char *ring, uint64_t total, uint64_t done) {
+    constexpr uint64_t window = kRingBytes - 2 * kRingSlack;
+    if (total <= window) return 0;
+    const uint64_t from = total - window;
+    for (uint64_t at = from; at < done && at - from < 4096; at++)
+        if (ring[at % kRingBytes] == '\n') return at + 1;
+    return from;
+}
+
 // Step 3. Never returns while the core runs.
+// The console ring is the bounded store of early output: nothing goes to the port until the host opens it (DTR, which is when a
+// program on the Mac holds the tty; what arrives before that is thrown away there), and each new open (a DTR rising edge,
+// counted by WujiUsbCdc.c core_trace) starts again from the oldest line the ring keeps (up to 896 KiB back), behind a marker
+// line. So `stty -f` followed by `cat` (two opens) gets the whole boot in cat. The writers are never waited for: they only add to
+// the ring (serial_console.c), and this thread reads it.
 void serve() {
     const char *ring = nullptr;
     uint64_t pos = 0, seen = 0, skipped = 0;
-    uint32_t link = ~0u, hot = 0, passes = 0, quiet = 0;
-    const bool fast = gFlags & WUJI_F_USB_FAST;
+    uint32_t link = ~0u, hot = 0, passes = 0, quiet = 0, opens = 0;
+    char note[96];                  // a marker line for the host, sent whole before any further console byte
+    size_t noteBytes = 0, noteSent = 0;
+    const bool fast = gFlags & WUJI_F_USB_FAST, live = gFlags & WUJI_F_USB_LIVE_ONLY;
     for (;;) {
         if (!ring && (ring = wuji_log_ring) != nullptr) {
             const uint64_t total = __atomic_load_n(&wuji_log_ring_total, __ATOMIC_ACQUIRE);
-            // Replay what the ring still holds, minus two slacks of headroom before the lap check below would skip ahead.
-            pos = (gFlags & WUJI_F_USB_LIVE_ONLY) ? total : (total > kRingBytes - 2 * kRingSlack ? total - (kRingBytes - 2 * kRingSlack) : 0);
+            pos = live ? total : replayFrom(ring, total, 0);
             seen = pos;   // the first pass only takes the total; bytes go out from the second
             WUJI_LOG("wuji usb: console ring at %p, %llu bytes so far, sending from %llu\n", ring, total, pos);
         }
@@ -208,18 +229,29 @@ void serve() {
         // seen one pass earlier, by when those stores are done. A reader the writers are about to lap skips ahead.
         const uint64_t end = seen;
         const uint64_t total = ring ? __atomic_load_n(&wuji_log_ring_total, __ATOMIC_ACQUIRE) : 0;
-        if (ring && total - pos > kRingBytes - kRingSlack) {
+        uint32_t dtr = 0;
+        const uint32_t opened = wuji_usb_cdc_opens(&dtr);
+        if (ring && opened != opens) {
+            // The marker's leading newline also ends a part line an earlier open left in the transmit ring.
+            pos = live ? (end > pos ? end : pos) : replayFrom(ring, total, end);
+            const int n = snprintf(note, sizeof note, kOpenNote, opened, pos, end);
+            noteBytes = n > 0 ? ((size_t)n < sizeof note ? (size_t)n : sizeof note - 1) : 0;
+            noteSent = 0;
+            if (noteBytes > 1) WUJI_LOG("%s", note + 1);
+        }
+        opens = opened;
+        if (ring && dtr && total - pos > kRingBytes - kRingSlack) {   // with the port closed the next open repositions anyway
             const uint64_t to = total - kRingBytes / 2;
             skipped += to - pos;
             wuji_usb_stats[7] = (uint32_t)skipped;
-            char line[80];
-            static const char fmt[] __attribute__((section("__DATA_CONST,__const"))) = "\n[wuji usb: %llu console bytes skipped]\n";
-            const int n = snprintf(line, sizeof line, fmt, to - pos);
+            const int n = snprintf(note, sizeof note, kSkipNote, to - pos);
+            noteBytes = n > 0 ? ((size_t)n < sizeof note ? (size_t)n : sizeof note - 1) : 0;
+            noteSent = 0;
             pos = to;
-            if (n > 0) (void)wuji_usb_cdc_write(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
         }
+        if (noteSent < noteBytes) noteSent += wuji_usb_cdc_write(note + noteSent, noteBytes - noteSent);
         const uint64_t before = pos;
-        const int events = wuji_usb_cdc_service(ring, kRingBytes, &pos, end < pos ? pos : end);
+        const int events = wuji_usb_cdc_service(ring, kRingBytes, &pos, noteSent < noteBytes || end < pos ? pos : end);
         seen = total;
         if (events < 0) {
             fail(10);
