@@ -592,6 +592,7 @@ void publish(uint32_t mask, const int *px, const int *py) {
 // well under the threshold follow slow drift (1/64 per frame). A frame with more than 5 peaks is noise and is not published.
 struct Thp {unsigned thr, swap, flip, logs, sign;} gThp = {150, 0, 0, 0, 0};
 constexpr unsigned kCells = 28 * 44, kBaseFrames = 32;
+unsigned gDupFrames;   // frames read again (same index) and skipped
 nvt_touch_core *gCore;   // WujiTouchCore.c's state (12 KB), allocated when the loop starts: kept out of the kernel's __DATA
 int32_t gBase[kCells];   // baseline x 64
 int16_t gDelta[kCells];
@@ -630,11 +631,14 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         if (v > 32767) v = 32767; if (v < -32768) v = -32768;
         gDelta[i] = (int16_t)v;
         // cells far from any touch follow slow drift (1/64 a frame), common mode included in the baseline's view
-        if (v < (int)gThp.thr / 4 && v > -(int)gThp.thr / 4) {
-            const int shift = common + lineLevel[i / 44];
-            const int raw = (int)(int16_t)(d[2 * i] | (d[2 * i + 1] << 8)) + (gThp.sign ? -shift : shift);
-            gBase[i] += (raw * 64 - gBase[i]) / 64;
-        }
+        // wuji (apfs-100: phantom contacts from 88 s to the end, deltas down to -380 and up to +496 with no finger): a cell far below
+        // its baseline (raw above it, which no finger makes) takes the new level within a few frames, and while nothing is down every
+        // cell follows slowly, whatever its delta: a cell left above thr/4 never followed before and grew into a contact.
+        const int shift = common + lineLevel[i / 44];
+        const int raw = (int)(int16_t)(d[2 * i] | (d[2 * i + 1] << 8)) + (gThp.sign ? -shift : shift);
+        if (v < (int)gThp.thr / 4 && v > -(int)gThp.thr / 4) gBase[i] += (raw * 64 - gBase[i]) / 64;
+        else if (v <= -(int)gThp.thr / 2) gBase[i] += (raw * 64 - gBase[i]) / 8;
+        else if (!gActive) gBase[i] += (raw * 64 - gBase[i]) / 256;
     }
     // wuji: fingers from UniXNU-sheng's touch core (WujiTouchCore.c: steepest-ascent blobs, a centroid over each blob above 30 % of its
     // peak, edge compensation, least-cost tracking, a two-frame onset, dropout grace and an adaptive low-pass filter), on the grid's
@@ -665,6 +669,22 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
             WUJI_LOG("wuji touch: down %d at %d,%d px (peak %d, %d nodes)\n", id, out[k].y / 10, out[k].x / 10, out[k].peak, out[k].area);
         }
     }
+    // wuji: contacts that have not moved 30 px for 8 s (about 1000 frames) are taken for a stale baseline, not fingers: they are
+    // lifted and the baseline is taken again (32 frames), as touch firmware recalibrates under a stuck touch.
+    static int anchorX[kMax], anchorY[kMax]; static uint32_t anchorMask; static unsigned still;
+    bool same = mask != 0 && mask == anchorMask;
+    for (unsigned id = 0; id < kMax && same; id++)
+        if (mask & (1u << id)) same = px[id] - anchorX[id] < 600 && anchorX[id] - px[id] < 600 && py[id] - anchorY[id] < 250 && anchorY[id] - py[id] < 250;
+    if (!same) {
+        anchorMask = mask; still = 0;
+        for (unsigned id = 0; id < kMax; id++) if (mask & (1u << id)) {anchorX[id] = px[id]; anchorY[id] = py[id];}
+    } else if (++still >= 1000) {
+        static unsigned rebases;
+        if (rebases++ < 20) WUJI_LOG("wuji touch: contacts %#x still for 8 s: lifted, baseline taken again\n", mask);
+        nvt_touch_reset(gCore);
+        for (unsigned i = 0; i < kCells; i++) gBase[i] = 0;
+        gBaseCount = 0; anchorMask = 0; still = 0; mask = 0;
+    }
     if (mask == 0 && gActive == 0) return;   // nothing down before or now: no report
     gActive = mask;
     publish(mask, px, py);
@@ -689,6 +709,15 @@ void touchLoop() {
         if (!irqAsserted()) {IOSleep(gActive || mach_absolute_time() - lastTouch < recent ? 1 : 4); continue;}
         unsigned n = 0;
         if (readFrame(frame, sizeof(frame), &n)) {wuji_touch_frames[1] = wuji_touch_frames[1] + 1; IOSleep(8); continue;}
+        // wuji: the IRQ is a falling edge on Android (one per frame); polling its level read the same frame again while the line
+        // stayed low (apfs-100: about 340 "frames" a second while touched), which also undid the two-frame onset. A frame whose index
+        // repeats the last one is skipped.
+        {
+            static unsigned lastIndex = 0x10000u;
+            const unsigned index = frame[1] | frame[2] << 8;
+            if (index == lastIndex) {gDupFrames++; IOSleep(1); continue;}
+            lastIndex = index;
+        }
         wuji_touch_frames[0] = wuji_touch_frames[0] + 1;
         for (unsigned o = 16, k = 0; o + 4 <= n && k < frame[10]; k++) {
             const unsigned plen = frame[o] | frame[o + 1] << 8, ptype = frame[o + 2] | frame[o + 3] << 8;
@@ -705,9 +734,10 @@ void touchLoop() {
             IOLog("wuji touch: %d frames, %d bad, raw %d..%d, delta %d..%d, %d contacts, %d publishes, sink %s\n", wuji_touch_frames[0],
                   wuji_touch_frames[1], wuji_touch_frames[6], wuji_touch_frames[7], wuji_touch_frames[2], wuji_touch_frames[3],
                   wuji_touch_frames[4], wuji_touch_frames[5], gSink ? "set" : "none");
+            WUJI_LOG("wuji touch: %u repeated frames skipped\n", gDupFrames);
         }
         if (gActive) lastTouch = now;
-        IOSleep(now - lastTouch < recent ? 1 : 16);
+        IOSleep(now - lastTouch < recent ? 1 : 8);   // wuji: idle 8 ms (pudding), not 16: a new touch waited up to 16 ms for its first frame
     }
 }
 
