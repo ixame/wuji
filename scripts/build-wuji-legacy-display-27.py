@@ -668,6 +668,12 @@ else:
 compile_c(ROOT / 'kits/wuji/WujiBootLogo.c', GPU_OUT / 'WujiBootLogo.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json', ('-I', str(GPU_OUT)))
 input_objects.append(GPU_OUT / 'WujiBootLogo.o')
 
+# wuji USB serial console (kits/wuji/WujiUsb.cpp, wuji-f bit 0x1): the QcomXnuUsbDebug core of UniXNU-pudding/data-a-live over the DWC3.
+for stem in ('WujiUsbDwc3', 'WujiUsbQualify', 'WujiUsbBypass', 'WujiUsbCdc'):
+    compile_c(ROOT / 'kits/wuji' / (stem + '.c'), OUT / (stem + '.o'))
+    input_objects.append(OUT / (stem + '.o'))
+compile_cpp(ROOT / 'kits/wuji/WujiUsb.cpp', OUT / 'WujiUsb.o')
+input_objects.append(OUT / 'WujiUsb.o')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
