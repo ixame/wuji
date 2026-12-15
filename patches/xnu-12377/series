@@ -38,3 +38,4 @@ arm64-sleep-hook.patch
 0040-wuji-clear-sigp.patch
 0041-sheng-sigp-reinit-assert.patch
 0042-wuji-early-watchdog.patch
+0043-sheng-bringup-remainder.patch
