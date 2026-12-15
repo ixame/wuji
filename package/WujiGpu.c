@@ -2154,6 +2154,22 @@ smmu_map(struct smmu_ctx *c, uint64_t iova, uint64_t pa, uint64_t bytes, unsigne
  * dma-coherent. Everything else keeps index 0 (non-cacheable) outer shareable. */
 #define GPU_MAP_COHERENT 0x100u
 static uint32_t gpu_coherent = 1;   /* boot-arg wuji-gpu-coherent=0 turns it off */
+/* wuji: writable imports in RAM coherent too (the official gpu-import-rw-coherent, which this kernel has on by default). The
+ * official driver otherwise cleans every non-coherent import's CPU lines at each submission (NativeAdrenoVm::publishMapped);
+ * this kernel does not, and the plugin no longer does it either, so the layers apps draw with the CPU reached the GPU as zeros
+ * (apfs-62: the whole composed frame black). Imports outside RAM (the display's scanout, a no-map carve-out) stay
+ * non-cacheable. Boot-arg wuji-gpu-import-rw-coherent=0 turns it off. */
+static uint32_t gpu_import_rw_coherent = 1;
+extern boolean_t pmap_valid_address(uint64_t addr);
+/* The display's scanout (set by the user client when it hands the scanout out): never coherent, whatever the pmap says. */
+static uint64_t gpu_nc_lo, gpu_nc_hi;
+void pandora_gpu_set_noncoherent(uint64_t pa, uint64_t bytes);
+void
+pandora_gpu_set_noncoherent(uint64_t pa, uint64_t bytes)
+{
+	gpu_nc_lo = pa;
+	gpu_nc_hi = pa + bytes;
+}
 uint32_t pandora_gpu_coherent(void);
 uint32_t
 pandora_gpu_coherent(void)
@@ -2658,6 +2674,8 @@ gpu_bo_release(struct gpu_bo *b)
 static struct {
 	bool used, reset;
 	uint64_t va_start, va_size;
+	int pid;                        /* the opening process: its connections share one window */
+	unsigned window;                /* gpu_window_of index */
 	char name[24];                  /* the opening process (patch 0189: the watch log) */
 	uint32_t allocs, imports, maps, submits, frees, fence;
 } gpu_clients[GPU_MAX_CLIENTS];
@@ -2893,11 +2911,35 @@ pandora_gpu_open(void)
 	lck_mtx_lock(&gpu_lock);
 	/* 0332: 15 windows of 4 GiB with a 36-bit GPU context; the 32-bit layout has 4 (gpu_window32). */
 	const unsigned clients = gpu_smmu.tcfg.input_bits >= 36 ? GPU_MAX_CLIENTS : 4;
-	for (unsigned i = 0; gpu_ready && i < clients && c < 0; i++) {
+	/* Windows are per process, not per connection: Turnip-darwin keeps one address heap per process for all its devices
+	 * (tu_knl_darwin.cc darwin_process_va, seeded from the first device's window), as the official driver gives every
+	 * client the same range in its own table. A second connection of the same process (backboardd's swaptest device,
+	 * wuji apfs-65) got the next window and every BoMap from the shared heap was refused (EINVAL -> 0xe00002c2). Its
+	 * addresses never collide with the first connection's, so the two share the window; another process gets a window
+	 * no open connection uses. */
+	const int pid = proc_selfpid();
+	int window = -1;
+	for (unsigned i = 0; i < clients && window < 0; i++) {
+		if (gpu_clients[i].used && gpu_clients[i].pid == pid) {
+			window = (int)gpu_clients[i].window;
+		}
+	}
+	for (unsigned w = 0; window < 0 && w < clients; w++) {
+		bool taken = false;
+		for (unsigned i = 0; i < clients; i++) {
+			taken |= gpu_clients[i].used && gpu_clients[i].window == w;
+		}
+		if (!taken) {
+			window = (int)w;
+		}
+	}
+	for (unsigned i = 0; gpu_ready && window >= 0 && i < clients && c < 0; i++) {
 		if (!gpu_clients[i].used) {
 			gpu_clients[i].used = true;
 			gpu_clients[i].reset = true;
-			gpu_window_of(i, &gpu_clients[i].va_start, &gpu_clients[i].va_size);
+			gpu_clients[i].pid = pid;
+			gpu_clients[i].window = (unsigned)window;
+			gpu_window_of((unsigned)window, &gpu_clients[i].va_start, &gpu_clients[i].va_size);
 			gpu_clients[i].allocs = gpu_clients[i].imports = gpu_clients[i].maps = 0;
 			gpu_clients[i].submits = gpu_clients[i].frees = gpu_clients[i].fence = 0;
 			proc_selfname(gpu_clients[i].name, sizeof(gpu_clients[i].name));
@@ -3008,6 +3050,22 @@ pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *
 
 /* PERM bit 0 read (required), bit 1 write; the address must lie inside the client's window. */
 int pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm);
+
+/* Whether a buffer's GPU mapping is IO coherent: own buffers, imports the GPU only reads, and (gpu_import_rw_coherent) writable
+ * imports in RAM other than the display's scanout. */
+static bool
+gpu_map_coherent(const struct gpu_bo *b, uint32_t perm)
+{
+	if (!gpu_coherent) {
+		return false;
+	}
+	if (b->pages == NULL || !(perm & 2)) {
+		return true;
+	}
+	const uint64_t pa = b->pages[0];
+	return gpu_import_rw_coherent && pmap_valid_address(pa) && (pa < gpu_nc_lo || pa >= gpu_nc_hi);
+}
+
 int
 pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
 {
@@ -3020,7 +3078,10 @@ pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
 	} else if (b->iova) {
 		err = EBUSY;
 	} else if (!smmu_map_pages(&gpu_smmu, iova, gpu_pool_pa + b->off, b->pages, b->bytes,
-	    ArmSmmu4KRead | ((perm & 2) && !b->readonly ? ArmSmmu4KWrite : 0) | (gpu_coherent ? GPU_MAP_COHERENT : 0u))) {
+	    ArmSmmu4KRead | ((perm & 2) && !b->readonly ? ArmSmmu4KWrite : 0) |
+	    /* As the official NativeAdrenoUserClient.cpp:371: own buffers coherent; an import only when the GPU never writes it (the
+	     * display's scanout, imported writable, stays non-cacheable: wuji apfs-58 showed every GPU frame missing from it). */
+	    (gpu_map_coherent(b, perm) ? GPU_MAP_COHERENT : 0u))) {
 		err = EEXIST;
 	} else {
 		b->iova = iova;
@@ -4387,6 +4448,7 @@ pandora_gpu_init(void)
 		return;
 	}
 	(void)PE_parse_boot_argn("wuji-gpu-coherent", &gpu_coherent, sizeof(gpu_coherent));
+	(void)PE_parse_boot_argn("wuji-gpu-import-rw-coherent", &gpu_import_rw_coherent, sizeof(gpu_import_rw_coherent));
 	printf("[PUGPU]: user buffers %s\n", gpu_coherent ? "IO coherent (write-back inner shareable)" : "non-cacheable");
 	/* wuji: the driver's large tables, kept out of __DATA (the 24A446 fileset layout has no room for them there). */
 	const vm_size_t t_bos = sizeof(struct gpu_bo) * GPU_MAX_BOS, t_ext = sizeof(uint64_t) * GPU_POOL_EXTENTS,

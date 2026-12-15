@@ -43,6 +43,7 @@ int pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns);
 uint64_t pandora_gpu_timestamp(void);
 uint32_t pandora_gpu_chip_id(void);
 uint32_t pandora_gpu_coherent(void);
+void pandora_gpu_set_noncoherent(uint64_t pa, uint64_t bytes);
 int pandora_gpu_bo_import(int client, const uint64_t *pages, uint32_t n, void *ref, bool readonly,
     uint64_t *handle);
 void pandora_gpu_release_ref(void *ref);
@@ -60,6 +61,94 @@ void native_adreno_note_property_read(const char *key);
 #define WUJI_HANDOFF_OPEN_TYPE  0x4148u
 extern "C" IOReturn native_gop_handoff_call(uint32_t op, task_t task, const void *in, size_t inSize, void *out, size_t outSize);
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
+extern "C" unsigned int ml_phys_read_word(vm_offset_t paddr);
+/* wuji apfs-61: what the GPU's frames leave in the scanout. After completed swaps 1, 30, 300, 3000: words of the scanout
+ * (rows 0..399, which the plugin's check compares) and of the newest large import's first page, read by physical address. */
+static volatile uint64_t wuji_scanout_pa, wuji_last_import_pa;
+static volatile bool wuji_last_import_contig;
+static void uc_log(const char *fmt, ...) __printflike(1, 2);
+/* The frame the display last offered (NGPSwap: sequence, address in the waiting task, bytes, stride, width, height, format). */
+static struct { uint64_t sequence, address, bytes, stride; uint32_t width, height, format, reserved; } wuji_last_swap;
+/* A brightness thumbnail (50 x 80, every 32nd pixel) of the offered frame, read by physical address through its pages in the
+ * calling task: what the compositor really left in it, whatever the plugin's cached view says. */
+static void
+wuji_thumb_source(uint32_t n)
+{
+	const uint64_t va = wuji_last_swap.address, bytes = wuji_last_swap.bytes, stride = wuji_last_swap.stride;
+	if (!va || !bytes || !stride) {
+		uc_log("[PUGPU-SRC] %u: no frame", n);
+		return;
+	}
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)va, (mach_vm_size_t)bytes, kIODirectionOut,
+	    current_task());
+	if (md == nullptr || md->prepare() != kIOReturnSuccess) {
+		uc_log("[PUGPU-SRC] %u: frame va %llx not readable", n, (unsigned long long)va);
+		OSSafeReleaseNULL(md);
+		return;
+	}
+	uint32_t lit = 0;
+	for (uint32_t y = 0; y < 2560 && (uint64_t)y * stride < bytes; y += 32) {
+		char line[51];
+		for (uint32_t x = 0; x < 50; x++) {
+			IOByteCount len = 0;
+			const addr64_t pa = md->getPhysicalSegment((IOByteCount)(y * stride + x * 32 * 4), &len, kIOMemoryMapperNone);
+			const uint32_t w = pa ? ml_phys_read_word((vm_offset_t)pa) : 0;
+			const uint32_t l = (((w >> 16) & 0xff) + ((w >> 8) & 0xff) + (w & 0xff)) / 3;
+			lit += l > 16;
+			line[x] = "0123456789abcdef"[l >> 4];
+		}
+		line[50] = 0;
+		if (n == 300 || n == 3000) {
+			uc_log("[PUGPU-SRC] %u %02u %s", n, y / 32, line);
+		}
+	}
+	uc_log("[PUGPU-SRC] %u: seq %llu va %llx bytes %llx stride %llu %ux%u format %u: %u/4000 samples lit", n,
+	    (unsigned long long)wuji_last_swap.sequence, (unsigned long long)va, (unsigned long long)bytes,
+	    (unsigned long long)stride, wuji_last_swap.width, wuji_last_swap.height, wuji_last_swap.format, lit);
+	md->complete();
+	md->release();
+}
+static void uc_log(const char *fmt, ...) __printflike(1, 2);
+static void
+wuji_sample_scanout(void)
+{
+	static uint32_t completes;
+	const uint32_t n = ++completes;
+	const uint64_t pa = wuji_scanout_pa;
+	if (!pa || (n != 1 && n != 30 && n != 300 && n != 3000)) {
+		return;
+	}
+	uint32_t nonzero = 0, first = 0, mid = 0, srcw[4] = {};
+	for (uint32_t x = 0; x < 1600; x++) {
+		const uint32_t w = ml_phys_read_word((vm_offset_t)(pa + 200 * 6400 + x * 4));
+		nonzero += w != 0;
+		if (x == 0) {
+			first = w;
+		} else if (x == 800) {
+			mid = w;
+		}
+	}
+	const uint64_t src = wuji_last_import_pa;
+	for (uint32_t i = 0; src && i < 4; i++) {
+		srcw[i] = ml_phys_read_word((vm_offset_t)(src + 0x800 + i * 4));
+	}
+	wuji_thumb_source(n);
+	/* A 50 x 80 thumbnail of the whole scanout (every 32nd pixel), one hex digit of brightness each, after swaps 300 and 3000. */
+	if (n == 300 || n == 3000) {
+		for (uint32_t y = 0; y < 2560; y += 32) {
+			char line[51];
+			for (uint32_t x = 0; x < 50; x++) {
+				const uint32_t w = ml_phys_read_word((vm_offset_t)(pa + (uint64_t)y * 6400 + x * 32 * 4));
+				const uint32_t l = (((w >> 16) & 0xff) + ((w >> 8) & 0xff) + (w & 0xff)) / 3;
+				line[x] = "0123456789abcdef"[l >> 4];
+			}
+			line[50] = 0;
+			uc_log("[PUGPU-THUMB] %u %02u %s", n, y / 32, line);
+		}
+	}
+	uc_log("[PUGPU-UC] scanout after swap %u: row 200 nonzero %u/1600 x0 %08x x800 %08x; last import pa %llx%s +0x800 %08x %08x %08x %08x",
+	    n, nonzero, first, mid, (unsigned long long)src, wuji_last_import_contig ? " (contiguous)" : "", srcw[0], srcw[1], srcw[2], srcw[3]);
+}
 #define PUDDING_GPU_PROBE       0xffffffffu
 #define PUDDING_GPU_SUBMIT16_BYTES (offsetof(NativeAdrenoAbiSubmit, buffers) + 16 * sizeof(NativeAdrenoAbiSubmitBuffer))
 #define PUDDING_GPU_TOKENS      4096u
@@ -153,6 +242,14 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
 		}
 		*memory = scanout;
 		*options = kIOMapAnywhere | kIOMapInhibitCache;
+		{
+			IOByteCount seg = 0;
+			const addr64_t pa = scanout->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+			wuji_scanout_pa = pa;
+		pandora_gpu_set_noncoherent(pa, scanout->getLength());
+		uc_log("[PUGPU-UC] scanout for the hand-off: pa %llx segment %llx length %llx", (unsigned long long)pa,
+			    (unsigned long long)seg, (unsigned long long)scanout->getLength());
+		}
 		return kIOReturnSuccess;
 	}
 	uint64_t pa = 0, bytes = 0;
@@ -242,7 +339,15 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		}
 		NativeAdrenoAbiBoMapReply r = { a.iova };
 		memcpy(out, &r, sizeof(r));
-		return pudding_gpu_ret(pandora_gpu_bo_map(client_, a.handle, a.iova, a.permissions));
+		const int err = pandora_gpu_bo_map(client_, a.handle, a.iova, a.permissions);
+		if (err) {
+			uint64_t ws = 0, wsz = 0;
+			pandora_gpu_window(client_, &ws, &wsz);
+			uc_log("[PUGPU-UC] client %d BoMap handle %llx iova %llx perm %x refused (%d); window %llx+%llx", client_,
+			    (unsigned long long)a.handle, (unsigned long long)a.iova, a.permissions, err, (unsigned long long)ws,
+			    (unsigned long long)wsz);
+		}
+		return pudding_gpu_ret(err);
 	}
 	case NativeAdrenoMethodBoFree: {
 		NativeAdrenoAbiBoFree a;
@@ -393,6 +498,25 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 			whole = pages[i] && !(pages[i] & 0xfff) && len >= 0x1000;
 		}
 		int err = whole ? pandora_gpu_bo_import(client_, pages, n, md, readonly, &r.handle) : EINVAL;
+		/* wuji apfs-59: the display's surfaces and scanout (16 MiB and up): where their pages really are. */
+		if (pages != nullptr && a.bytes >= (8ull << 20)) {
+			static uint32_t big_logs;
+			uint32_t runs = 1;
+			for (uint32_t i = 1; whole && i < n; i++) {
+				runs += pages[i] != pages[i - 1] + 0x1000;
+			}
+			if (task_ != TASK_NULL) {
+				wuji_last_import_pa = pages[0];
+				wuji_last_import_contig = runs == 1;
+			}
+			if (++big_logs <= 24u) {
+				char who[20];
+				proc_selfname(who, sizeof(who));
+				uc_log("[PUGPU-UC] import %s: va %llx bytes %llx pa %llx..%llx runs %u ro %d whole %d err %d", who,
+				    (unsigned long long)a.address, (unsigned long long)a.bytes, (unsigned long long)pages[0],
+				    whole ? (unsigned long long)pages[n - 1] : 0ull, runs, readonly, whole, err);
+			}
+		}
 		if (pages != nullptr) {
 			IOFreeData(pages, n * sizeof(uint64_t));
 		}
@@ -471,11 +595,36 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	/* The display hand-off, as the official runTimed: methods 0x7000 + the presenter's NGP_METHOD numbers go to
 	 * native_gop_handoff_call unchanged, without the GPU lock (a wait sleeps). */
 	if (m >= WUJI_HANDOFF_BASE && m <= WUJI_HANDOFF_LAST) {
-		return native_gop_handoff_call(m - WUJI_HANDOFF_BASE, current_task(), in, in_len, args->structureOutput,
-		           args->structureOutputSize);
+		const IOReturn hr = native_gop_handoff_call(m - WUJI_HANDOFF_BASE, current_task(), in, in_len, args->structureOutput,
+		    args->structureOutputSize);
+		if (m == WUJI_HANDOFF_BASE + 2u && hr == kIOReturnSuccess && args->structureOutputSize >= 48u) {
+			memcpy(&wuji_last_swap, args->structureOutput, 48);
+		}
+		if (m == WUJI_HANDOFF_BASE + 3u) {
+			wuji_sample_scanout();
+		}
+		return hr;
 	}
 	if (handoff_) {
 		return kIOReturnUnsupported;
+	}
+	/* The official GPU trace method (NativeGpuTrace.h, 0x7102, a 120-byte record): problem records (event 65) carry a line of text
+	 * from value[1] on, e.g. the plugin's swaptest=1 known-image results; they go to the log. Other events are accepted and dropped. */
+	if (m == 0x7102u) {
+		if (in_len != 120u) {
+			return kIOReturnBadArgument;
+		}
+		uint32_t event = 0;
+		memcpy(&event, in + 16, 4);
+		if (event == 65u) {
+			char text[89] = {};
+			memcpy(text, in + 32, 88);
+			char who[20];
+			proc_selfname(who, sizeof(who));
+			uc_log("[PUGPU-TRACE] %s: %s", who, text);
+		}
+		args->structureOutputSize = 0;
+		return kIOReturnSuccess;
 	}
 	uint8_t out[sizeof(NativeAdrenoAbiMetadata)];
 	uint32_t out_len = args->structureOutputSize;
