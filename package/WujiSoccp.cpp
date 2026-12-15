@@ -4,7 +4,8 @@
 // qcom,battery-charger, ucsi-glink and altmode-glink). The boot loaders start it and Android only attaches to it; so does this file: it
 // never loads or resets the SOCCP and needs no TrustZone, AOSS or RPMh step. Boot argument wuji-battery=1 surveys what the boot stages
 // left (SMEM partition and items, the SOCCP's SMP2P state, the GLINK indices) and writes nothing; wuji-battery=2 attaches and brings up
-// GLINK so the battery service (WujiBattery.cpp) can talk to the battery manager.
+// GLINK so the battery service (WujiBattery.cpp) can talk to the battery manager. wuji-battery=3 is 2, but when the SOCCP does not show
+// slave-kernel ready once our SMP2P item exists, it loads and starts it first (WujiSoccpStart.c, Linux's Kaanapali SoCCP PAS start).
 //
 // Taken over:
 //   - UniXNU-sheng's package/AdspProbe.cpp (sheng's audio DSP, SM8550): the windows, SMEM allocation under the TCSR mutex, the survey,
@@ -53,9 +54,11 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 // we opened because the SOCCP did not, [14] doorbells: 1 interrupt, 0 polled, negative: the attach error, [15] doorbells seen: SMP2P |
 // GLINK << 16
 extern "C" {volatile int32_t wuji_soccp_stats[16]; char wuji_soccp_text[96];}
+extern "C" int wuji_soccp_pas_start(void);  // WujiSoccpStart.c
+extern "C" void wuji_soccp_pas_stop(void);
 
 namespace {
-enum Stage {StMapped = 1, StSurveyed = 2, StDoorbells = 3, StSmp2p = 4, StPing = 5, StGlink = 6, StChannel = 7};
+enum Stage {StMapped = 1, StSurveyed = 2, StDoorbells = 3, StSmp2p = 4, StPing = 5, StGlink = 6, StChannel = 7, StStart = 8};
 // pandora_adsp.c AD_SMEM_PA, AD_SMEM_SIZE, AD_MUTEX_PA, AD_IPCC_PA; wuji's DT agrees (header).
 constexpr uint64_t kSmem = 0x81d00000, kSmemSize = 0x200000, kMutex = 0x1f40000 + 3 * 0x1000, kIpcc = 0x1106000;
 // pandora_adsp.c SO_PID, SO_ITEM_P2P_IN/OUT, SO_ITEM_CRASH (kaanapali_soccp_resource crash_reason_smem), the edge's IPCC client.
@@ -213,8 +216,13 @@ void survey() {
         QcomSmp2p view = {};
         view.in = reinterpret_cast<volatile uint32_t *>(in);
         view.local_pid = 0; view.remote_pid = kRemotePid;
-        const int index = qcom_smp2p_check_in(view.in, 0, kRemotePid) ? -1 : qcom_smp2p_find_in(&view, "slave-kernel");
+        const int check = qcom_smp2p_check_in(view.in, 0, kRemotePid);
+        const int index = check ? -1 : qcom_smp2p_find_in(&view, "slave-kernel");
         if (index >= 0) wuji_soccp_stats[3] = (int32_t)qcom_smp2p_in_value(&view, index);
+        // apfs-90 logged sk -1 with item 617 present: the header words tell a SOCCP that never wrote its item (magic 0) from one with
+        // other pids or no "slave-kernel" entry yet (its first entry name follows the 4 header words).
+        WUJI_LOG("soccp: smp2p in %08x %08x %08x %08x check %d entry %d %.16s\n", view.in[0], view.in[1], view.in[2], view.in[3],
+              check, index, check ? "" : (const char *)(view.in + 4));
     }
     uint32_t dsize = 0;
     volatile uint8_t *desc = item(kItemGlinkDesc, &dsize);
@@ -230,6 +238,7 @@ void survey() {
 
 // ---- events ----
 uint32_t gSlave;
+bool gStartedByUs;  // WujiSoccpStart.c reset the SOCCP: GLINK starts as for any remote we start (qcom_glink_init's zero indices)
 void serviceSmp2p() {
     if (!gP2p.out) return;  // survey only: our item was never made
     if (!gP2p.in) {
@@ -430,7 +439,7 @@ bool startGlink() {
     // Descriptor words: our FIFO's tail and head, then the SOCCP's FIFO's tail and head.
     const QcomGlinkFifo tx = {&d[1], &d[0], txf, size}, rx = {&d[3], &d[2], nullptr, 0};
     qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
-    if (old) {
+    if (old && !gStartedByUs) {
         const bool keep = was[2] < kGlinkFifo && !(was[2] & 7u);
         d[1] = d[0];
         d[2] = keep ? was[2] : d[3];
@@ -443,6 +452,35 @@ bool startGlink() {
     stage(StGlink);
     applyClients();
     serviceGlink();
+    return true;
+}
+
+// wuji-battery=3: qcom_pas_start (WujiSoccpStart.c) with our item 616 already made, then qcom_q6v5_wait_for_start: up to 5 s for
+// slave-kernel ready, a fatal bit failing at once; without either, PAS shutdown of both images (qcom_pas_start's unwind). The SOCCP
+// is left alone when it shows ready, and when it has written its SMP2P item and GLINK VERSION (a running SOCCP whose ready bit we
+// cannot see): a PAS start over a running charger controller is not something to try blind (wuji-soccp-force-start=1 does).
+bool start() {
+    uint32_t dsize = 0, force = 0;
+    PE_parse_boot_argn("wuji-soccp-force-start", &force, sizeof force);
+    volatile uint8_t *desc = item(kItemGlinkDesc, &dsize);
+    const bool talking = desc && dsize >= 16 && reinterpret_cast<const volatile uint32_t *>(desc)[3] != 0;
+    if (talking && !force) {
+        WUJI_LOG("soccp: not ready but GLINK has their VERSION: not started (wuji-soccp-force-start=1 starts it)\n");
+        return true;
+    }
+    const int rc = wuji_soccp_pas_start();
+    if (rc) {fail(StStart, rc); return false;}
+    gStartedByUs = true;
+    const uint64_t t = mach_absolute_time();
+    const bool came = waitUntil(5000, [] {return (gSlave & (kReady | kFatal)) != 0;});
+    WUJI_LOG("soccp: started, slave-kernel %#x after %llu ms\n", gSlave, msSince(t));
+    if (!came || (gSlave & kFatal)) {
+        readCrashReason();
+        wuji_soccp_pas_stop();
+        fail(StStart, came ? -14 : -60);
+        return false;
+    }
+    stage(StStart);
     return true;
 }
 
@@ -462,6 +500,7 @@ void soccpThread(void *, wait_result_t) {
     attachIrqs();
     stage(StDoorbells);
     if (!startSmp2p()) return;
+    if (gMode >= 3 && !(gSlave & kReady) && !start()) return;
     ping();
     if (!startGlink()) return;
     // From here on the thread answers doorbells and client sends. With the interrupt it sleeps until one comes, but at most a second
@@ -524,7 +563,7 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
     return 0;
 }
 
-// WujiBattery.cpp's wuji_battery_start, with its boot argument wuji-battery (1 survey, 2 attach), before it registers its channel.
+// WujiBattery.cpp's wuji_battery_start, with its boot argument wuji-battery (1 survey, 2 attach, 3 start if needed and attach), before it registers its channel.
 extern "C" void wuji_soccp_probe(unsigned mode) {
     if (!mode || wuji_soccp_stats[0]) return;
     gMode = mode;

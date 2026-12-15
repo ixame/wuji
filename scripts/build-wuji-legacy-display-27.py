@@ -642,6 +642,9 @@ for stem in ('QcomSmem', 'QcomSmp2p', 'QcomGlink', 'ShengBattmgr'):
 for stem in ('WujiSoccp', 'WujiBattery'):
     compile_cpp(ROOT / 'kits/wuji' / (stem + '.cpp'), OUT / (stem + '.o'))
     input_objects.append(OUT / (stem + '.o'))
+# Loading and starting the SOCCP (wuji-battery=3), with the bsd recipe for its firmware file reads.
+compile_c(ROOT / 'kits/wuji/WujiSoccpStart.c', OUT / 'WujiSoccpStart.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
+input_objects.append(OUT / 'WujiSoccpStart.o')
 
 # The boot logo (kits/wuji/WujiBootLogo.c, drawn by patch 0057 with wuji-console-text=0): the IPSW's applelogo as UniXNU-data-a-live's
 # tools/bootlogo.py writes it (PLOGO: width, height, ARGB over black), kept as one grey byte a pixel in a header in the build

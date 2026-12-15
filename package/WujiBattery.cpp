@@ -217,10 +217,14 @@ class WujiBattery : public IOPMPowerSource {
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
         recordRaw();
         logCycle();
-        if (!published && !s.charge_known) return;  // no charge reading yet: 0 % would read as an empty battery
+        if (!published && !s.charge_known) {
+            WUJI_LOG("wuji battery: not published yet (no charge reading, cycle %u)\n", bm.cycles_done);
+            return;  // no charge reading yet: 0 % would read as an empty battery
+        }
         if (!published) {
             // The properties are in place before anyone finds the service.
             published = true;
+            WUJI_LOG("wuji battery: registering (%d%%)\n", s.percent);
             registerService();
             native_battery_stats[0] = 4;
             WUJI_LOG("wuji battery: published: %d%%, %d mV, %d mA, %s\n", s.percent, s.voltage_mv, s.current_ma,
@@ -331,7 +335,8 @@ public:
 OSDefineMetaClassAndStructors(WujiBattery, IOPMPowerSource)
 
 // LegacyDisplayProbe.cpp's late probe. wuji-battery: 0 (default) nothing, 1 the SOCCP survey only (reads), 2 the SOCCP attach and this
-// service. The class registers through the kernel's own initializers, as WujiBacklight's does.
+// service, 3 as 2 with the SOCCP loaded and started first when it is not ready (WujiSoccpStart.c).
+// The class registers through the kernel's own initializers, as WujiBacklight's does.
 extern "C" void wuji_battery_start(void) {
     unsigned mode = 0;
     PE_parse_boot_argn("wuji-battery", &mode, sizeof mode);
