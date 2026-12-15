@@ -173,6 +173,8 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
 
 extern kern_return_t thread_terminate(thread_t);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+extern boolean_t pmap_is_modified(ppnum_t pn);
+extern void pmap_clear_modify(ppnum_t pn);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void pudding_fbcon_mark(const char *);
 void pandora_gpu_init(void);
@@ -3445,9 +3447,28 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 					if ((pa >= gpu_nc_lo && pa < gpu_nc_hi) || !pmap_valid_address(pa)) {
 						continue;
 					}
+					/* wuji: only pages a CPU wrote since the last flush (the pmap's modified bit, cleared once the
+					 * page's last 4 KiB is done). apfs-71/72 flushed 111 MiB at every submission, nearly all of it
+					 * backboardd's GPU-drawn 15.6 MiB frames, with the little cores at 105 C, and both boots
+					 * reset at 143 s. Off with wuji-gpu-flush-dirty=0. */
+					static int dirty_only = -1;
+					if (dirty_only < 0) {
+						dirty_only = 1;
+						(void)PE_parse_boot_argn("wuji-gpu-flush-dirty", &dirty_only, sizeof(dirty_only));
+					}
+					if (dirty_only) {
+						const ppnum_t pn = (ppnum_t)(pa >> PAGE_SHIFT);
+						const bool last = ((pa + 0x1000) & PAGE_MASK) == 0;
+						if (!pmap_is_modified(pn)) {
+							continue;
+						}
+						if (last) {
+							pmap_clear_modify(pn);
+						}
+					}
 					flush_dcache64((addr64_t)pa, 0x1000, TRUE);
+					gpu_stat_flushed += 0x1000;
 				}
-				gpu_stat_flushed += b->bytes;
 			}
 		}
 	}
