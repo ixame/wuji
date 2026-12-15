@@ -1,2 +1,5 @@
-ArmSmmu4K 4d0d6598b1a36aeec3de01091893fa6660e49388 (2026-10-20)
+ArmSmmu4K: retired here. The kit comes from the catalog, UniXNU components.toml ArmSmmu4K 83969cd874503e65997ff7639f7dcf3d0a92cd17
+(kits/ArmSmmu4K in the build tree, compiled by build-wuji-legacy-display-27.py with -I kits/ArmSmmu4K as myron's
+build-native-legacy-display.py does). The old vendored copy (4d0d659, 2026-10-20: ArmSmmu4K*.c/.h and LICENSE.ArmSmmu4K) is deleted;
+WujiGpu.c, WujiDpu.c and WujiWifi.c include the kit's headers.
 NativeAdreno a7bcaaaeb4b3b303305f04f02392b447d12acd0e (2026-12-07): NativeAdrenoABI.h only (the user-client wire ABI v2, UniXNU drivers/Adreno740), unchanged

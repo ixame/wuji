@@ -6,15 +6,19 @@
 // Two parts taken over:
 //   - the DCS write: UniXNU-pudding's pudding_power_services.cpp pudding_dsi_send_bl (Xiaomi 17, the same SoC and DSI0 address),
 //     its register sequence unchanged;
-//   - the service CoreBrightness drives: UniXNU-sheng's AppleARMBacklight.cpp (ShengBacklight): IODisplayParameters with
-//     BrightnessMilliNits, the marketing table and calibration, the AppleARMBacklight impersonation, brightness-nits (iPadOS 27) or
-//     brightness + FadePeriod, requests handed to the work loop by a timer, fades stepped every 16 ms. Without its KTZ8866 I2C engines,
-//     the lid and the wake handling.
-// Boot argument wuji-backlight=0 leaves the service out; backlight-control=0 publishes it without backlight-control (as sheng).
+//   - the service CoreBrightness drives: UniXNU-sheng's AppleARMBacklight.cpp (ShengBacklight) and BacklightProbe.cpp: boot argument
+//     backlight=1 starts it (wuji's board default, taken when absent), backlight-control=0 publishes it without backlight-control and
+//     the AppleARMBacklight metaclass answer; IODisplayParameters with BrightnessMilliNits, the marketing table and calibration,
+//     brightness-nits (iPadOS 27) or brightness + FadePeriod, requests handed to the work loop by a timer, fades stepped every 16 ms;
+//     native_backlight_stats in sheng's layout, so BootLog.c's L rows show this service. Without its KTZ8866
+//     I2C engines, the lid and the system sleep/wake handling (wuji has no platform sleep yet).
+// The DSI0 command FIFO is one engine: this file owns it and its lock. WujiDisplayStandby.cpp (disp-standby=2, panel sleep-in on the
+// display's standby hooks) sends its DCS commands through wuji_backlight_fifo_send and closes the panel gate around the sleep: a
+// brightness asked for while the panel sleeps is kept and written by the wake.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include "WujiLog.h"
-#include "WujiPower.h"
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
@@ -27,10 +31,14 @@
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
 
-// [0] stage (1 mapped, 2 work loop up, 3 published, 4 published as AppleARMBacklight, negative: the step that failed), [1] brightness
-// requests, [2] last level written, [3] DSI0 CTRL at start, [4] DCS writes done, [5] DCS write timeouts, [6] last fade milliseconds,
-// [7] longest wait for CMD_DMA_DONE so far, microseconds (the bound is 50 ms).
-extern "C" {volatile int32_t wuji_backlight_stats[8];}
+// sheng's layout (AppleARMBacklight.cpp), read by BootLog.c's L rows. [0] stage (1 mapped, 2 work loop up, 3 published, 4 published as
+// AppleARMBacklight, negative: the step that failed), [1] brightness requests, [2] last level written, [3] "a": DSI0 CTRL at start,
+// [4] "b": longest wait for CMD_DMA_DONE so far (microseconds, bound 50 ms), [5] transfer errors (timeouts),
+// [6] "irq": DSI0 INT_CTRL after the last failed transfer, [7] "ea": DSI0 COMMAND_MODE_DMA_CTRL at start, [8] "eb": brightness writes
+// kept while the panel slept, [9] last error (setup step), [10]/[11] interrupts (none: polled), [12] interrupt mode (0 polling),
+// [13] transfer timeouts, [14] packets sent for the panel standby (WujiDisplayStandby.cpp), [15] transfers done.
+// sheng's native_backlight_request[6] (goal, fade, timer runs) is left out: the kernel's __DATA is full; the L row prints -1 for it.
+extern "C" {volatile int32_t native_backlight_stats[16];}
 
 namespace {
 constexpr uint64_t kDsi0 = 0x9ac0000;
@@ -39,23 +47,32 @@ constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
 // DT: bl-max-level 0xfff, brightness-default-level 0x393.
 constexpr uint32_t kMaxLevel = 0xfff, kDefaultLevel = 0x393, kStepMs = 16;
 
-IOMemoryMap *gMap;
+// Every string kept out of the kernel's full __TEXT (WujiLog.h): DC("text") is a constant in __DATA_CONST.
+#define DC(literal) ([]() -> const char * { \
+    static const char wuji_backlight_text[] __attribute__((section("__DATA_CONST,__const"))) = literal; \
+    return wuji_backlight_text; \
+}())
+
+// DSI0, mapped once and never unmapped (its IOMemoryMap is kept by not releasing it: no global for it, the kernel's __DATA is full).
 volatile uint32_t *gDsi;
 bool gCmdMode;
 volatile uint64_t gRequest;
 // Set by a timed-out DCS write: the steps of the fade that follow are skipped (each would busy-wait the 50 ms bound again on the work
 // loop) until the next brightness request; the last step of a fade is still tried, so a fade's goal is never silently dropped.
 bool gStalled;
+// The DSI0 command FIFO lock (allocated at start, never freed) and the panel gate under it: while the panel sleeps (WujiDisplayStandby.cpp,
+// bit 30) a brightness write is kept (bit 31, the level in bits 11:0) instead of sent.
+IOLock *gFifo;
+uint32_t gGate;
+constexpr uint32_t kGateAsleep = 1u << 30, kGateKept = 1u << 31;
 
 uint32_t rd(uint32_t reg) {return gDsi[reg / 4];}
 void wr(uint32_t reg, uint32_t value) {gDsi[reg / 4] = value; __asm__ volatile("dsb sy" ::: "memory");}
 
 // pudding_dsi_send_bl's register sequence: the given words into the TPG command DMA FIFO (an even count: the FIFO takes whole pairs of
 // words, downstream dsi_ctrl_hw_cmn_kickoff_fifo_command), DMA_CMD_LENGTH bytes, LOW_POWER (COMMAND_MODE_DMA_CTRL bit 26) on request,
-// triggered by software, done when the interrupt status shows CMD_DMA_DONE (bounded at 50 ms). The waited microseconds in *waited.
-// The command FIFO is one engine shared with WujiPower.cpp's DCS commands: both callers hold WujiPower's FIFO lock around it while
-// that feature runs (wuji-f 0x20; wuji_power_backlight_begin/end, no-ops otherwise).
-bool fifoKick(const uint32_t *words, unsigned count, uint32_t bytes, bool lowPower, int *waited) {
+// triggered by software, done when the interrupt status shows CMD_DMA_DONE (bounded at 50 ms). Caller holds gFifo.
+bool fifoKick(const uint32_t *words, unsigned count, uint32_t bytes, bool lowPower) {
     wr(0x110u, (rd(0x110u) & 0xeeffffffu) | 1u);
     wr(0x15cu, 0x30006u);
     for (unsigned i = 0; i < count; i++) wr(0x17cu, words[i]);
@@ -74,30 +91,36 @@ bool fifoKick(const uint32_t *words, unsigned count, uint32_t bytes, bool lowPow
     IODelay(1);
     wr(0x1ecu, 0u);
     if (done) wr(0x110u, (rd(0x110u) & 0xeeffffffu) | 1u);
-    *waited = i;
+    if (i > native_backlight_stats[4]) native_backlight_stats[4] = i;
+    if (done) {
+        native_backlight_stats[15] = native_backlight_stats[15] + 1;
+    } else {
+        native_backlight_stats[5] = native_backlight_stats[5] + 1;
+        native_backlight_stats[6] = (int32_t)rd(0x110u);
+        native_backlight_stats[13] = native_backlight_stats[13] + 1;
+    }
     return done;
 }
 
 // pudding_dsi_send_bl: DCS long write (0x39, word count 3) of 0x51, high byte, low byte. Called only from the work loop.
 bool sendLevel(uint32_t level, bool last) {
-    if (!gDsi || !gCmdMode) return false;
+    if (!gDsi || !gCmdMode || !gFifo) return false;
     if (gStalled && !last) return false;
     if (level > kMaxLevel) level = kMaxLevel;
-    const int held = wuji_power_backlight_begin(level);
-    if (held < 0) return true;   // the panel is off: WujiPower.cpp keeps the level and writes it when the panel comes back
-    const uint32_t words[2] = {0xc0390003u, 0xff000000u | ((level & 0xffu) << 16) | (((level >> 8) & 0xffu) << 8) | 0x51u};
-    int waited = 0;
-    const bool done = fifoKick(words, 2, 8u, false, &waited);
-    wuji_power_backlight_end(held);
-    gStalled = !done;
-    if (waited > wuji_backlight_stats[7]) wuji_backlight_stats[7] = waited;
-    if (done) {
-        wuji_backlight_stats[2] = (int32_t)level;
-        wuji_backlight_stats[4] = wuji_backlight_stats[4] + 1;
-    } else {
-        wuji_backlight_stats[5] = wuji_backlight_stats[5] + 1;
+    IOLockLock(gFifo);
+    if (gGate & kGateAsleep) {   // the panel sleeps: the wake writes the newest level kept here
+        gGate = kGateAsleep | kGateKept | level;
+        native_backlight_stats[8] = native_backlight_stats[8] + 1;
+        IOLockUnlock(gFifo);
+        return true;
     }
-    if (wuji_backlight_stats[4] <= 8 || !done) WUJI_LOG("wuji backlight: dcs 51 level 0x%x %s\n", level, done ? "ok" : "timed out");
+    const uint32_t words[2] = {0xc0390003u, 0xff000000u | ((level & 0xffu) << 16) | (((level >> 8) & 0xffu) << 8) | 0x51u};
+    const bool done = fifoKick(words, 2, 8u, false);
+    IOLockUnlock(gFifo);
+    gStalled = !done;
+    if (done) native_backlight_stats[2] = (int32_t)level;
+    if (native_backlight_stats[15] <= 8 || !done)
+        WUJI_LOG("wuji backlight: dcs 51 level 0x%x %s\n", level, done ? DC("ok") : DC("timed out"));
     return done;
 }
 }  // namespace
@@ -106,8 +129,9 @@ class WujiBacklight : public IOService {
     OSDeclareDefaultStructors(WujiBacklight)
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *fade = nullptr, *request = nullptr;
-    uint32_t level = kDefaultLevel, from = 0, to = kDefaultLevel;
-    uint64_t start = 0, period = 0;
+    // Set in startBacklight (the allocation is zeroed): default member initializers would put their 8-byte pairs in __TEXT,__literal8.
+    uint32_t level, from, to;
+    uint64_t start, period;
 
     static uint64_t now() {return mach_absolute_time();}
     void setLevel(uint32_t value, bool last) {(void)sendLevel(value, last);}
@@ -137,50 +161,60 @@ class WujiBacklight : public IOService {
         nanoseconds_to_absolutetime((uint64_t)milliseconds * NSEC_PER_MSEC, &period);
         fadeStep(this, fade);
     }
-    void publish(uint32_t value) {
-        OSDictionary *brightness = OSDictionary::withCapacity(3), *milliNits = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(2);
-        OSNumber *min = OSNumber::withNumber(0ULL, 32), *max = OSNumber::withNumber(kMaxLevel, 32), *current = OSNumber::withNumber(value, 32);
-        OSNumber *minMilli = OSNumber::withNumber(kMinNits * 1000ULL, 32), *maxMilli = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
-        OSNumber *currentMilli = OSNumber::withNumber((uint64_t)value * kMaxNits * 1000 / kMaxLevel, 32);
-        if (brightness && milliNits && parameters && min && max && current && minMilli && maxMilli && currentMilli) {
-            brightness->setObject("min", min); brightness->setObject("max", max); brightness->setObject("value", current);
-            milliNits->setObject("min", minMilli); milliNits->setObject("max", maxMilli); milliNits->setObject("value", currentMilli);
-            parameters->setObject("brightness", brightness);
-            parameters->setObject("BrightnessMilliNits", milliNits);
-            setProperty("IODisplayParameters", parameters);
+    static OSDictionary *range(uint32_t min, uint32_t max, uint32_t value) {
+        OSDictionary *dictionary = OSDictionary::withCapacity(3);
+        OSNumber *numbers[3] = {OSNumber::withNumber(min, 32), OSNumber::withNumber(max, 32), OSNumber::withNumber(value, 32)};
+        if (dictionary && numbers[0] && numbers[1] && numbers[2]) {
+            dictionary->setObject(DC("min"), numbers[0]);
+            dictionary->setObject(DC("max"), numbers[1]);
+            dictionary->setObject(DC("value"), numbers[2]);
+        } else {
+            OSSafeReleaseNULL(dictionary);
         }
-        OSSafeReleaseNULL(min); OSSafeReleaseNULL(max); OSSafeReleaseNULL(current); OSSafeReleaseNULL(minMilli); OSSafeReleaseNULL(maxMilli);
-        OSSafeReleaseNULL(currentMilli); OSSafeReleaseNULL(brightness); OSSafeReleaseNULL(milliNits); OSSafeReleaseNULL(parameters);
+        for (OSNumber *number : numbers) OSSafeReleaseNULL(number);
+        return dictionary;
+    }
+    void publish(uint32_t value) {
+        OSDictionary *brightness = range(0, kMaxLevel, value);
+        OSDictionary *milliNits = range(kMinNits * 1000u, kMaxNits * 1000u, (uint32_t)((uint64_t)value * kMaxNits * 1000u / kMaxLevel));
+        OSDictionary *parameters = OSDictionary::withCapacity(2);
+        if (brightness && milliNits && parameters) {
+            parameters->setObject(DC("brightness"), brightness);
+            parameters->setObject(DC("BrightnessMilliNits"), milliNits);
+            setProperty(DC("IODisplayParameters"), parameters);
+        }
+        OSSafeReleaseNULL(brightness); OSSafeReleaseNULL(milliNits); OSSafeReleaseNULL(parameters);
+    }
+    void setNumber(const char *key, uint32_t value) {
+        if (OSNumber *number = OSNumber::withNumber(value, 32)) {
+            setProperty(key, number);
+            number->release();
+        }
     }
     // As ShengBacklight::publishCalibration.
     void publishCalibration() {
-        const int32_t table[] = {(int32_t)(kMinNits << 16), (int32_t)(kMidNits << 16), (int32_t)(kMaxNits << 16)};
+        static const int32_t table[3] __attribute__((section("__DATA_CONST,__const"))) =
+            {(int32_t)(kMinNits << 16), (int32_t)(kMidNits << 16), (int32_t)(kMaxNits << 16)};
         if (OSData *marketing = OSData::withBytes(table, sizeof table)) {
-            setProperty("backlight-marketing-table", marketing);
+            setProperty(DC("backlight-marketing-table"), marketing);
             marketing->release();
         }
         if (OSData *value = OSData::withBytes(&table[2], sizeof table[2])) {
-            setProperty("LmaxProduct", value);
+            setProperty(DC("LmaxProduct"), value);
             value->release();
         }
-        const struct {const char *key; uint32_t nits;} products[] = {{"LminProduct", kMinNits}, {"LmidProduct", kMidNits}};
-        for (const auto &product : products) {
-            if (OSNumber *value = OSNumber::withNumber(product.nits, 32)) {
-                setProperty(product.key, value);
-                value->release();
-            }
-        }
+        setNumber(DC("LminProduct"), kMinNits);
+        setNumber(DC("LmidProduct"), kMidNits);
         OSDictionary *calibration = OSDictionary::withCapacity(6);
         if (!calibration) return;
-        const struct {const char *key; uint32_t nits;} fields[] = {{"lMinProduct", kMinNits}, {"lMidProduct", kMidNits}, {"lMaxProduct", kMaxNits},
-                                                                   {"lMinPanel", kMinNits}, {"lMidPanel", kMidNits}, {"lMaxPanel", kMaxNits}};
-        for (const auto &field : fields) {
-            if (OSNumber *number = OSNumber::withNumber((uint64_t)field.nits << 16, 32)) {
-                calibration->setObject(field.key, number);
+        const char *const keys[6] = {DC("lMinProduct"), DC("lMidProduct"), DC("lMaxProduct"), DC("lMinPanel"), DC("lMidPanel"), DC("lMaxPanel")};
+        for (unsigned i = 0; i < 6; i++) {
+            if (OSNumber *number = OSNumber::withNumber((uint64_t)(uint32_t)table[i % 3], 32)) {
+                calibration->setObject(keys[i], number);
                 number->release();
             }
         }
-        setProperty("backlight-calibration-parameters", calibration);
+        setProperty(DC("backlight-calibration-parameters"), calibration);
         calibration->release();
     }
     // As ShengBacklight::impersonate: getMetaClass answers AppleARMBacklight's metaclass, so CoreBrightness's conformance check and
@@ -190,7 +224,7 @@ class WujiBacklight : public IOService {
     static const OSMetaClass *appleMetaClass(const OSMetaClassBase *) {return gAppleClass;}
     bool impersonate() {
         enum {kSlots = 320, kGetMetaClass = 7};
-        const OSSymbol *name = OSSymbol::withCString("AppleARMBacklight");
+        const OSSymbol *name = OSSymbol::withCString(DC("AppleARMBacklight"));
         gAppleClass = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
         OSSafeReleaseNULL(name);
         if (!gAppleClass) return false;
@@ -208,13 +242,13 @@ class WujiBacklight : public IOService {
     }
     void publishFirst() {
         uint32_t control = 1;
-        PE_parse_boot_argn("backlight-control", &control, sizeof control);
+        PE_parse_boot_argn(DC("backlight-control"), &control, sizeof control);
         if (control == 1 && impersonate()) {
-            setProperty("NativeSandboxGrantProcess", "backboardd,WindowServer,corebrightnessd");
-            setProperty("backlight-control", true);
+            setProperty(DC("NativeSandboxGrantProcess"), DC("backboardd,WindowServer,corebrightnessd"));
+            setProperty(DC("backlight-control"), true);
             const uint8_t force = 1;
             if (OSData *data = OSData::withBytes(&force, sizeof force)) {
-                setProperty("force-brightness-control", data);
+                setProperty(DC("force-brightness-control"), data);
                 data->release();
             }
         }
@@ -222,9 +256,9 @@ class WujiBacklight : public IOService {
         publishCalibration();
         publish(level);
         registerService();
-        wuji_backlight_stats[0] = impersonated ? 4 : 3;
-        WUJI_LOG("wuji backlight: published%s, dsi0 %x %s, level %x/%x\n", impersonated ? " as AppleARMBacklight" : "",
-              (uint32_t)wuji_backlight_stats[3], gCmdMode ? "cmd" : "no cmd mode", level, kMaxLevel);
+        native_backlight_stats[0] = impersonated ? 4 : 3;
+        WUJI_LOG("wuji backlight: published%s, dsi0 %x %s, level %x/%x\n", impersonated ? DC(" as AppleARMBacklight") : DC(""),
+                 (uint32_t)native_backlight_stats[3], gCmdMode ? DC("cmd") : DC("no cmd mode"), level, kMaxLevel);
     }
     static IOReturn begin(OSObject *owner, void *, void *, void *, void *) {
         WujiBacklight *self = static_cast<WujiBacklight *>(owner);
@@ -234,21 +268,21 @@ class WujiBacklight : public IOService {
     }
     // Which processes look at the service (CoreBrightness in backboardd should read backlight-control and IODisplayParameters, then set
     // brightness-nits): the first reads by key and process, in the kernel log, since no user-space log reaches the console.
-    static void noteRead(const char *what, const char *key) {
+    static void noteRead(bool all, const char *key) {
         static uint32_t reads;
         if (__atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED) > 48u) return;
         char who[24];
         proc_selfname(who, sizeof(who));
-        WUJI_LOG("wuji backlight: %s %s by %s\n", what, key ? key : "-", who);
+        WUJI_LOG("wuji backlight: %s %s by %s\n", all ? DC("read all") : DC("read"), key ? key : DC("-"), who);
     }
 public:
     using IOService::copyProperty;
     OSObject *copyProperty(const char *key) const override {
-        noteRead("read", key);
+        noteRead(false, key);
         return IOService::copyProperty(key);
     }
     OSDictionary *dictionaryWithProperties(void) const override {
-        noteRead("read all", nullptr);
+        noteRead(true, nullptr);
         return IOService::dictionaryWithProperties();
     }
     bool startBacklight() {
@@ -257,7 +291,9 @@ public:
         request = IOTimerEventSource::timerEventSource(this, &WujiBacklight::requestFired);
         if (!loop || !fade || !request) return false;
         if (loop->addEventSource(fade) || loop->addEventSource(request)) return false;
-        wuji_backlight_stats[0] = 2;
+        level = kDefaultLevel;
+        to = kDefaultLevel;
+        native_backlight_stats[0] = 2;
         loop->runAction(&WujiBacklight::begin, this);
         return true;
     }
@@ -273,10 +309,10 @@ public:
         if (!dictionary) return kIOReturnBadArgument;
         uint32_t goal;
         uint64_t milliseconds = 0;
-        if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
+        if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject(DC("brightness-nits")))) {
             goal = levelForNits((int32_t)nits->unsigned32BitValue());
-        } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
-            OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
+        } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject(DC("brightness")))) {
+            OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject(DC("FadePeriod")));
             const int32_t requested = (int32_t)brightness->unsigned32BitValue();
             goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
             milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
@@ -284,10 +320,9 @@ public:
         } else {
             return kIOReturnSuccess;
         }
-        wuji_backlight_stats[1] = wuji_backlight_stats[1] + 1;
-        wuji_backlight_stats[6] = (int32_t)milliseconds;
-        if (wuji_backlight_stats[1] <= 8 || (wuji_backlight_stats[1] % 100) == 0)
-            WUJI_LOG("wuji backlight: request %d: level 0x%x over %llu ms\n", wuji_backlight_stats[1], goal, (unsigned long long)milliseconds);
+        native_backlight_stats[1] = native_backlight_stats[1] + 1;
+        if (native_backlight_stats[1] <= 8 || (native_backlight_stats[1] % 100) == 0)
+            WUJI_LOG("wuji backlight: request %d: level 0x%x over %llu ms\n", native_backlight_stats[1], goal, (unsigned long long)milliseconds);
         __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)goal << 16 | milliseconds, __ATOMIC_RELEASE);
         request->setTimeoutUS(1);
         publish(goal);
@@ -305,41 +340,86 @@ const OSMetaClass *WujiBacklight::getMetaClass() const
 {
     return __atomic_load_n(&gImpersonating, __ATOMIC_ACQUIRE) && gAppleClass ? gAppleClass : &gMetaClass;
 }
-OSMetaClassConstructorInit(WujiBacklight, IOService, )
+// OSMetaClassConstructorInit(WujiBacklight, IOService, ) with the class name in __DATA_CONST instead of __TEXT,__cstring.
+WujiBacklight::MetaClass::MetaClass() : OSMetaClass(DC("WujiBacklight"), WujiBacklight::superClass, sizeof(WujiBacklight)) {}
 OSDefineDefaultStructors(WujiBacklight, IOService)
 #else
 OSDefineMetaClassAndStructors(WujiBacklight, IOService)
 #endif
 
-// LegacyDisplayProbe.cpp's late probe: map DSI0, check it is in command mode (CTRL: DSI_EN and CMD_MODE_EN, as pudding), publish.
+// LegacyDisplayProbe.cpp's late probe, with backlight=1 (as sheng's BacklightProbe.cpp): map DSI0, check it is in command mode (CTRL:
+// DSI_EN and CMD_MODE_EN, as pudding), publish. backlight=1 is wuji's board default and is taken here when the argument is absent:
+// this kernel's PE_parse_boot_argn does not read PE_builtin_boot_args (sheng carries that bootargs.c hunk in its own
+// zzzz-sheng-ipados27-bringup.patch; neither UniXNU's iPadOS 27 series nor wuji's has it) and the command line is full. backlight=0
+// on the command line leaves the service out.
 extern "C" void wuji_backlight_start(void) {
-    uint32_t on = 1;
-    PE_parse_boot_argn("wuji-backlight", &on, sizeof on);
-    if (!on || wuji_backlight_stats[0]) return;
+    unsigned enabled = 1;
+    (void)PE_parse_boot_argn(DC("backlight"), &enabled, sizeof enabled);
+    if (enabled != 1 || native_backlight_stats[0]) return;
+    IOLock *fifo = IOLockAlloc();
+    if (!fifo) {native_backlight_stats[9] = 1; native_backlight_stats[0] = -1; return;}
+    gFifo = fifo;
     IODeviceMemory *memory = IODeviceMemory::withRange(kDsi0, 0x1000);
-    gMap = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (memory) memory->release();
-    gDsi = gMap ? reinterpret_cast<volatile uint32_t *>(gMap->getVirtualAddress()) : nullptr;
-    if (!gDsi) {wuji_backlight_stats[0] = -1; WUJI_LOG("wuji backlight: DSI0 not mapped\n"); return;}
+    gDsi = map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
+    if (!gDsi) {native_backlight_stats[9] = 2; native_backlight_stats[0] = -1; WUJI_LOG("wuji backlight: DSI0 not mapped\n"); return;}
     const uint32_t ctrl = rd(0x04u);
-    wuji_backlight_stats[3] = (int32_t)ctrl;
+    native_backlight_stats[3] = (int32_t)ctrl;
+    native_backlight_stats[7] = (int32_t)rd(0x3cu);
     gCmdMode = (ctrl & 5u) == 5u;
-    wuji_backlight_stats[0] = 1;
+    native_backlight_stats[0] = 1;
     WujiBacklight *backlight = OSTypeAlloc(WujiBacklight);
     if (!backlight || !backlight->init() || !backlight->attach(IOService::getPlatform()) || !backlight->startBacklight()) {
         if (backlight) backlight->release();
-        wuji_backlight_stats[0] = -3;
+        native_backlight_stats[9] = 3;
+        native_backlight_stats[0] = -3;
         WUJI_LOG("wuji backlight: service not started\n");
         return;
     }
     backlight->release();
 }
 
-// WujiPower.cpp's panel commands go out through the same FIFO sequence (WujiPower.h; defined last, so the file's statics keep
-// their order in __bss and no padding is added). -1: DSI0 not mapped or not in command mode (the
-// backlight did not start), 1: CMD_DMA_DONE, 0: timed out. The caller holds WujiPower's FIFO lock; count must be even (at most 2).
+// For WujiDisplayStandby.cpp (same archive). The panel's DCS commands go out through this file's FIFO sequence under its lock: count
+// words (even, at most 2), DMA_CMD_LENGTH bytes, lowPower = LP mode. -1: DSI0 not mapped or not in command mode (the backlight did not
+// start), 1: CMD_DMA_DONE, 0: timed out. Not from interrupt context (IOLock; the wait is bounded at 50 ms).
 extern "C" int wuji_backlight_fifo_send(const uint32_t *words, unsigned count, uint32_t bytes, bool lowPower) {
-    if (!gDsi || !gCmdMode || !words || !count || count > 2 || (count & 1u)) return -1;
-    int waited = 0;
-    return fifoKick(words, count, bytes, lowPower, &waited) ? 1 : 0;
+    if (!gDsi || !gCmdMode || !gFifo || !words || !count || count > 2 || (count & 1u)) return -1;
+    IOLockLock(gFifo);
+    const bool done = fifoKick(words, count, bytes, lowPower);
+    native_backlight_stats[14] = native_backlight_stats[14] + 1;
+    IOLockUnlock(gFifo);
+    return done ? 1 : 0;
+}
+// The panel goes to sleep: from here brightness writes are kept (under the FIFO lock, so none slips between the standby's display off
+// and the gate). Returns false when the backlight did not start (no FIFO).
+extern "C" bool wuji_backlight_panel_sleep(void) {
+    if (!gDsi || !gCmdMode || !gFifo) return false;
+    IOLockLock(gFifo);
+    gGate = kGateAsleep;
+    IOLockUnlock(gFifo);
+    return true;
+}
+// The panel is awake again: brightness writes go out directly. Returns, and clears, the level kept while it slept (bit 31 set if any).
+extern "C" uint32_t wuji_backlight_panel_wake(void) {
+    if (!gFifo) return 0;
+    IOLockLock(gFifo);
+    const uint32_t kept = gGate & (kGateKept | kMaxLevel);
+    gGate = 0;
+    IOLockUnlock(gFifo);
+    return kept;
+}
+// The level to light a woken panel with: the one kept while it slept, else the last one written, never 0 (the standby wrote 51 00 00
+// before display off; a 0 from a fade-out would leave a woken panel dark until the next brightness request), else the DT default.
+extern "C" uint32_t wuji_backlight_wake_level(void) {
+    const uint32_t kept = __atomic_load_n(&gGate, __ATOMIC_ACQUIRE);
+    if ((kept & kGateKept) && (kept & kMaxLevel)) return kept & kMaxLevel;
+    const uint32_t last = (uint32_t)native_backlight_stats[2] & kMaxLevel;
+    return last ? last : kDefaultLevel;
+}
+// Read-only DSI0 register for the standby's audit rows: only the registers this file already uses (CTRL 0x4, COMMAND_MODE_DMA_CTRL 0x3c,
+// INT_CTRL 0x110, 0x390). ~0 when DSI0 is not mapped or the register is not one of them.
+extern "C" uint32_t wuji_backlight_dsi0_read(uint32_t reg) {
+    if (!gDsi || (reg != 0x4u && reg != 0x3cu && reg != 0x110u && reg != 0x390u)) return ~0u;
+    return rd(reg);
 }

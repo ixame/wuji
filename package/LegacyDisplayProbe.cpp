@@ -534,7 +534,7 @@ extern "C" void wuji_backlight_start(void);       // WujiBacklight.cpp
 extern "C" void wuji_battery_start(void);         // WujiBattery.cpp
 extern "C" void wuji_usb_start(void);             // WujiUsb.cpp (wuji-f bit 0x1)
 extern "C" void wuji_usb_xdci_start(void);        // WujiUsbXdci.cpp (wuji-f bit 0x100)
-extern "C" void wuji_power_start(void);           // WujiPower.cpp (wuji-f bit 0x20)
+extern "C" void sheng_display_standby_probe(void);   // WujiDisplayStandby.cpp (disp-standby=1/2), as UniXNU-sheng PR #183
 extern "C" void wuji_wifi_start(void);            // WujiWifi.c (wuji-f 0x2)
 extern "C" void wuji_audio_start(void);           // WujiAudio.cpp (wuji-f 0x4)
 extern "C" void wuji_sensors_start(void);         // WujiSensors.c (wuji-f 0x40)
@@ -552,7 +552,6 @@ static void wujiFeatureStep(const char *name, void (*start)(void)) {
 static void wujiFeatureThread(void *, wait_result_t) {
     static const char kUi[] __attribute__((section("__DATA_CONST,__const"))) = "ui census";
     static const char kSensors[] __attribute__((section("__DATA_CONST,__const"))) = "sensors";
-    static const char kPower[] __attribute__((section("__DATA_CONST,__const"))) = "panel sleep";
     static const char kDpu[] __attribute__((section("__DATA_CONST,__const"))) = "display survey";
     static const char kWifi[] __attribute__((section("__DATA_CONST,__const"))) = "wifi";
     static const char kAudio[] __attribute__((section("__DATA_CONST,__const"))) = "audio";
@@ -560,7 +559,6 @@ static void wujiFeatureThread(void *, wait_result_t) {
     IOSleep(40000);
     wujiFeatureStep(kUi, wuji_ui_probe_start);
     wujiFeatureStep(kSensors, wuji_sensors_start);
-    wujiFeatureStep(kPower, wuji_power_start);
     if (&wuji_dpu_start) wujiFeatureStep(kDpu, wuji_dpu_start);
     wujiFeatureStep(kWifi, wuji_wifi_start);
     wujiFeatureStep(kBt, wuji_bt_start);
@@ -659,6 +657,7 @@ void native_legacy_display_late_probe(void) {
     {thread_t t = nullptr; if (kernel_thread_start(wujiFeatureThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);}
     if (&pudding_gpu_init) pudding_gpu_init();
     wuji_adreno_publish();
+    sheng_display_standby_probe();   // after the backlight (its DSI0 FIFO); sheng PR #183 order: after the DPU, before HID input
     native_hid_input_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");

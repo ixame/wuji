@@ -55,7 +55,7 @@
 #include "WujiLog.h"
 #include "WujiWifiPcieData.h"
 #include "WujiWifiMhiFirmware.h"
-#include "adreno/ArmSmmu4KStreams.h"
+#include "ArmSmmu4KStreams.h"
 
 #define WUJI_F_WIFI          0x2u
 #define WUJI_F_WIFI_SURVEY   0x10000u    /* USB moved to 0x1000-0x4000 (WujiUsb.h) */
@@ -904,7 +904,7 @@ wifi_dma_setup(struct wifi_dma_state *d)
 	if (ArmSmmu4KBuild(&d->tcfg, &range, 1, (uint64_t *)d->tables, WIFI_TABLE_BYTES / 0x1000, &d->tres) != ArmSmmu4KSuccess)
 		return ENOTSUP;
 	clean_dcache64(d->tables_pa, WIFI_TABLE_BYTES, TRUE);
-	d->ctx = (ArmSmmu4KContextConfig){&d->tcfg, NULL, &d->tres, NULL, id0, id2, asid, 0, 0, 0};
+	d->ctx = (ArmSmmu4KContextConfig){&d->tcfg, NULL, &d->tres, NULL, id0, id2, asid, 0, 0, 0, 0};
 	/* No qcom,actlr entry of wuji's apps_smmu matches SID 0x1401 (as pudding's). */
 	WIFI_TRY(wifi_wr(W_SMMU, cbbase + d->bank * page + 4, 0));
 	uint32_t actlr;

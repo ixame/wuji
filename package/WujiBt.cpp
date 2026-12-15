@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// wuji Bluetooth, milestone 1 (wuji-f bit 0x80): the controller's UART up, the QCA version request and HCI_Reset answered. Nothing
-// here runs while the bit is clear. One kernel thread, polled FIFO mode, no interrupts, no DMA, no SMMU.
+// wuji Bluetooth, milestone 2 (wuji-f bit 0x80): the official QcaBluetooth core brings the controller up (qbt_create and
+// qbt_boot_variant: Linux btqca.c qca_read_soc_version, rampatch and NVM download, HCI_Reset, BD address) over this board's UART.
+// Nothing here runs while the bit is clear, nor while Wi-Fi (wuji-f 0x2) is on: both radios vote the same WCN rails
+// and RF clock on apps RSC DRV 2 under separate locks until one WCN power owner exists (sheng WcnPower.h shape). One kernel
+// thread, polled FIFO mode, no interrupts, no DMA, no SMMU: QcaBluetooth's qbt_geni (DMA, IRQ 619, wake TLMM 27, the QUP 3
+// stream 0x4c3) is the next step.
 //
-// Hardware, from wuji's Android devicetree (captures/wuji-gpu/wuji.dts):
+// Hardware, from wuji's Android devicetree (captures/wuji-gpu/wuji.dts) and the SM8850 Linux pin (Xlie-Electronic-Customs/linux
+// 0eca928, kaanapali.dtsi / gcc-kaanapali.c / pinctrl-kaanapali.c):
 // - Controller: the WCN7860 "peach" combo chip (bt_peach, compatible qcom,peach-bt; Wi-Fi is the same chip on PCIe, cnss-peach,
 //   supported-ids 0x110e). Its BT side is on the HS-UART alias hsuart0 = qupv3_se18_4uart, qcom,msm-geni-serial-hs at 0x01994000
-//   (QUPv3 wrapper 3 at 0x019c0000, SE5; GCC clock 0x7c = GCC_QUPV3_WRAP3_S5_CLK by the 0x72 + 2n pattern from SE13's 0x72),
-//   GIC SPI 0x24b, wake byte 0xfd on TLMM 27 (IBS). Pins: CTS 24, RTS 25, TX 26, RX 27, function qup3_se5_l0..l3 when active,
+//   (Linux uart18: QUPv3 wrapper 3 at 0x019c0000, SE5), GIC SPI 0x24b (= 587), wake byte 0xfd on TLMM 27 (IBS). Pins: CTS 24,
+//   RTS 25, TX 26, RX 27, function qup3_se5 when active (pinctrl-kaanapali.c PINGROUP(24..27, qup3_se5, ...): function 1),
 //   "gpio" in the default state (pulls: CTS none, RTS down, TX up, RX down; active RX none).
 // - Enable: qcom,bt-reset-gpio = PMH0104 (SPMI SID 9) GPIO 5 (pinctrl@8800, bt_uwb_en: function normal, power-source 1,
 //   bias-disable, output). Not a TLMM pin, unlike sheng's GPIO 81. PMH0104 sits on SPMI BUS 1 (wuji.dts spmi1_bus spmi@c437000,
@@ -16,58 +21,58 @@
 //   qcom,bt-sw-ctrl-gpio = TLMM 18 (read only).
 // - Supplies (bt_peach *-supply, voted on through the apps RSC as TouchProbe.cpp's rpmhVote votes L4B_E0): S2J_E1 (aon, dig,
 //   rfa0p75), S1J_E1 (bt-vdd-wlan-aon), S7F_E0 (rfa1p25), S8F_E0 (rfa1p8), L6K_E1 (ant-ldo), L3G_E0 (vdd12-io), L2G_E0
-//   (vdd18-aon); minimum voltages from the *-config properties. Clock: rpmhcc 6 = RPMH_RF_CLK1 ("bt_rf_clk1"), cmd-db rfclka1.
+//   (vdd18-aon); minimum voltages from the *-config properties. Clock: rpmhcc 6 = RPMH_RF_CLK1 ("bt_rf_clk1"), cmd-db C1A_E0.
+// - UART clock: gcc_qupv3_wrap3_s5_clk (vote 0x52018 bit 17, branch 0xa8630) from gcc_qupv3_wrap3_s5_clk_src (RCG 0xa8640,
+//   GPLL0 even = source 6). apfs-107/110 found the RCG in manual mode at XO (DFS off), so the old DFS-level picker had no 115200
+//   rate: the root is now programmed the official way (Sm8850Platform/Sm8850GeniUart.c, from Sm8550GeniUart.c).
 //
-// Reused code and where it comes from (the user's rule: reuse, don't rewrite):
-// - Sequence and staging: UniXNU-sheng package/BluetoothProbe.cpp powerOn() (:353-399): UART pins as GPIOs with their pulls,
-//   enable low, enable high, then the UART function; RTS forced ready (:220 uwr(0x2ac, 0x80000001)); the internal loopback check
-//   before the controller is used (:331-350 loopbackCheck, SE_UART_LOOPBACK_CFG 0x22c = 3); version range check of the wrapper
-//   (:375 wrapper.va[1] >= 0x20050000) and protocol check (:376 ((fw >> 8) & 255) == 2).
-// - Register windows, first-access logging, TLMM pin writes: wuji package/TouchProbe.cpp mapWindow/rd/wr/next/gpio (:52-79, :182).
-// - RPMh votes: TouchProbe.cpp :388-463 (rhLookup, rhSync, rpmhVote), parameterised by resource and commands.
-// - PMIC GPIO writes: TouchProbe.cpp :748-760 (avdd). SPMI v8 on bus 1: data-a-live xnu/patches/0255-therm-gpio.patch ps_apid
+// Reused code and where it comes from (the user's rule: official first, reuse, don't rewrite):
+// - Protocol: UniXNU/QcaBluetooth (catalog a474093, + patches/QcaBluetooth/0001: qbt_boot_variant, the Peach names and the
+//   BRAHMA peripheral baud from the SM8850 Linux pin): qbt_create/qbt_boot_variant/qbt_get_info through the qbt_platform
+//   callbacks below; Linux btqca.c stays byte-identical. The callbacks follow sheng package/BluetoothProbe.cpp (639d6a0) worker().
+// - Sequence and staging: sheng BluetoothProbe.cpp powerOn(): UART pins as GPIOs with their pulls, enable low, enable high, then
+//   the UART function; the internal loopback check before the controller is used (loopbackCheck, SE_UART_LOOPBACK_CFG 0x22c = 3);
+//   version range check of the wrapper (wrapper.va[1] >= 0x20050000) and protocol check (((fw >> 8) & 255) == 2); the BD address
+//   (address(), WujiBtCore.c wuji_bt_address).
+// - UART clock and votes: UniXNU-sm8550-common kits/Sm8550Platform Sm8550GeniUart.c / Sm8550Gcc.c (2dc650c) as
+//   Sm8850Platform/Sm8850GeniUart.c / Sm8850Gcc.c (root 0xa8640, vote 0x52018 bit 17 and wrapper 3 bus bits 8-11).
+// - GENI FIFO programming: Linux drivers/tty/serial/qcom_geni_serial.c (port_setup, set_termios, start_rx, stop_rx, handle_rx,
+//   the FIFO TX) and drivers/soc/qcom/qcom-geni-se.c; flow control and the RFR states as QcaBluetooth src/qbt_geni.c
+//   (rfr(), qbt_geni_set_flow, qbt_geni_set_rate's divider and 1% check: WujiBtCore.c wuji_bt_clk_div).
+// - Register windows, first-access logging, TLMM pin writes: wuji package/TouchProbe.cpp mapWindow/rd/wr/next/gpio.
+// - RPMh votes: TouchProbe.cpp (rhLookup, rhSync, rpmhVote), parameterised by resource and commands.
+// - PMIC GPIO writes: TouchProbe.cpp (avdd). SPMI v8 on bus 1: data-a-live xnu/patches/0255-therm-gpio.patch ps_apid
 //   (:42-89: bus 1's APIDs numbered after bus 0's, FEATURES +4/+8, one APID->PPID map, an owner table per bus indexed from the
 //   bus's first APID), 0247-therm-read.patch pandora_spmi_read (:69-87, observer 0x0c4c0000 + 0x20 * APID) and
 //   0252-therm-tm-setup.patch pandora_spmi_write (:117-175, chnls 0x0c900000 + 0x200 * APID).
-// - QUP wrapper 3 clocks: UniXNU-data-a-live wsl/pandora_amp.c :21, :57-58, :158-188 (vote 0x52018 bits 8-12, branches 0x233f0,
-//   0x233f4, 0x233f8, 0x2340c, SE0 RCG 0xa8014). SE5's vote bit, branch and RCG: wuji's UEFI ClockDxe.efi (see kSe5Rcg).
-// - GENI UART programming: Linux drivers/tty/serial/qcom_geni_serial.c (qcom_geni_serial_port_setup, set_termios, start_rx,
-//   stop_rx, handle_rx) and drivers/soc/qcom/qcom-geni-se.c (geni_se_init, geni_se_io_init, geni_se_irq_clear,
-//   geni_se_select_fifo_mode), as UniXNU-data-a-live wsl/pandora_amp.c does the I2C protocol on the same wrapper in FIFO mode.
-// - HCI: Linux drivers/bluetooth/btqca.c qca_read_soc_version (EDL 0xfc00 / 0x19) and hci_qca.c (115200 at start-up).
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include "WujiLog.h"
 #include "WujiBt.h"
+#include "Sm8850Platform/Sm8850GeniUart.h"
+#include "qbt.h"
 
 extern "C" {
 volatile int32_t wuji_bt_stats[8];
 }
 
 namespace {
-constexpr uint64_t kGcc = 0x00100000, kGccSize = 0xb0000, kSe = 0x01994000, kQup = 0x019c0000, kTlmm = 0x0f100000;
+constexpr uint64_t kGcc = 0x00100000, kGccSize = 0xb0000, kSe = SM8850_UART18_BASE, kQup = SM8850_QUP3_BASE, kTlmm = 0x0f100000;
 constexpr uint64_t kRsc = 0x18920000, kCmdDb = 0x81c60000;
 constexpr uint32_t kCmdDbSize = 0x20000;
-// GCC (gcc-kaanapali.c through pandora_amp.c): wrapper 3 core2x/core/m_ahb/s_ahb then SE0 are bits 8-12 of 0x52018. Wrapper 1
-// in 0x52008 has its four wrapper clocks at 18-21 and SE5 at 27 (pandora_amp.c :100), wrapper 4 in 0x52018 its four at 22-25 and
-// SE0 at 26 (TouchProbe.cpp kGccVoteBits): SE n = first wrapper bit + 4 + n, so wrapper 3 SE5 = 17, which ClockDxe confirms (below);
-// apfs-107 read the vote word 0x7c00000 -> 0x7c21f00.
-constexpr uint32_t kGccVote = 0x52018, kWrap3Bits = 0x1fu << 8, kSe5VoteBit = 1u << 17;
+// gcc-kaanapali.c: wrapper 3 m_ahb/s_ahb/core/core_2x are bits 8-11 of 0x52018 and s5 is bit 17 (Sm8850Gcc.c votes them); their
+// branches, from wuji's UEFI ClockDxe and data-a-live pandora_amp.c, are polled after the vote. apfs-107 read the vote word
+// 0x7c00000 -> 0x7c21f00.
+constexpr uint32_t kGccVote = 0x52018;
 const uint32_t kWrap3Branches[4] __attribute__((section("__DATA_CONST,__const"))) = {0x233f0, 0x233f4, 0x233f8, 0x2340c};
-// SE5's branch and RCG, from wuji's own UEFI clock driver (uefi-wuji/Binaries/wuji/QcomPkg/Drivers/ClockDxe/ClockDxe.efi, the
-// clock and domain tables): gcc_qupv3_wrap3_s5_clk CBCR 0x98630, BCR 0x98000, vote 0x42018 bit 17, its domain's CMD_RCGR 0x98640
-// with a 19-entry frequency table (7.3728 MHz first; wrapper 3 SE0's domain has a 14-entry one, the same first 14 rates), so SE5's
-// DFS levels need not be SE0's. ClockDxe's GCC offsets are the HLOS ones minus 0x10000: its wrap3 s0 RCG 0x98014, wrap4 s0 RCG
-// 0x99014, wrap1 s5 CBCR/RCG 0x8508/0x8518 and vote 0x42018 are pandora_amp.c's 0xa8014, TouchProbe.cpp's 0xa9014 (read on wuji),
-// gcc-kaanapali.c's 0x18508/0x18518 (data-a-live PLAN.md) and 0x52018. Wrapper 3's SE RCGs are 0xa8014 0xa8150 0xa828c 0xa83c8
-// 0xa8504 0xa8640; its last registers are the IBI branches 0xa876c-0xa8778 and the ibi_ctrl RCG 0xa877c: ClockDxe has no register
-// in 0xa8780-0xa8fff. apfs-107 scanned 0xa8000-0xa9000 word by word for RCG look-alikes and the thread never returned (other CPUs
-// ran on): no scan any more, only SE5's own registers.
-constexpr uint32_t kSe5Cbcr = 0xa8630, kSe5Rcg = 0xa8640;
+constexpr uint32_t kSe5Cbcr = 0xa8630, kSe5Rcg = 0xa8640;   // gcc_qupv3_wrap3_s5_clk halt_reg, its clk_src cmd_rcgr
 constexpr uint32_t kBtEnPpid = 0x98c;   // PMH0104 (SID 9) GPIO 5: pinctrl@8800 holds GPIO 1 at 0x88; on SPMI bus 1
 // SPMI arbiter v8 (ButtonProbe.cpp header; pandora 0128/0252/0255): core (FEATURES +4 bus 0 APIDs, +8 bus 1 APIDs, 13 bits), the
 // shared APID->PPID map, bus 1's owner table, EE 0's observer channels, the read-write channels.
@@ -75,11 +80,16 @@ constexpr uint64_t kSpmiCore = 0x0c400000, kSpmiMap = 0x0c403000, kSpmiOwn1 = 0x
                    kSpmiChnls = 0x0c900000;
 constexpr uint32_t kSpmiMaxApids = 8192;
 constexpr unsigned kSwCtrl = 18, kCts = 24, kRts = 25, kTx = 26, kRx = 27;
-// TLMM function number of qup3_se5_l0..l3 on GPIO 24-27: NOT KNOWN (pinctrl-kaanapali.ko not read yet). QUP functions are 1 on
-// every wuji/pandora pin verified so far (touch GPIO 48-51 qup4_se0, amp GPIO 64-65 qup3_se0), so 1; the log shows each CTL word.
+// TLMM function of qup3_se5 on GPIO 24-27: pinctrl-kaanapali.c (Xlie 0eca928) PINGROUP(24..27, qup3_se5, ...) puts it first
+// after msm_mux_gpio, so 1 (kaanapali.dtsi qup_uart18_default / _cts_rts use function "qup3_se5").
 constexpr unsigned kUartFunc = 1;
-constexpr uint32_t kInitBaud = 115200;
+// Both rates of the controller's life are checked in loopback before it is powered: 115200 (its start-up rate) and 3.2 Mbaud
+// (kaanapali-mtp.dts max-speed). This milestone boots at 115200, the rate the SM8850 Linux pin measured the BRAHMA download at
+// without its peripheral baud handshake (btqca.c comment at the TLV loop; hci_qca.c keeps IBS off there); 3.2 Mbaud goes
+// through qbt_boot_variant's peri_baud path once 115200 works.
+constexpr uint32_t kInitBaud = 115200, kOperBaud = 3200000, kBootBaud = kInitBaud;
 constexpr unsigned kStartDelayS = 60;   // after the touch thread's RPMh vote (it starts 20 s in)
+constexpr unsigned kOversampling = 16;  // qcom_geni_serial.c on QUP >= 2.5 (checked in run())
 
 // GENI SE registers (include/linux/soc/qcom/geni-se.h, qcom_geni_serial.c).
 enum : uint32_t {
@@ -100,14 +110,18 @@ constexpr uint32_t M_CMD_DONE = 1u << 0, M_CMD_CANCEL = 1u << 4, M_CMD_ABORT = 1
 constexpr uint32_t kMIrqEn = (0x3fu << 1) | (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29) | M_CMD_DONE;
 constexpr uint32_t kSIrqEn = (0x1fu << 1) | (0x1fu << 9) | (1u << 24) | (1u << 25) | (1u << 26) | (1u << 27);
 constexpr uint32_t kSRxErrors = (0xfu << 9) | (1u << 25);   // S_GP_IRQ_0..3 (parity, break) and RX FIFO overflow
+constexpr uint32_t kRfrOff = 0x80000002u;                   // qbt_geni_regs.h G_RFR_OFF: manual RFR, not ready
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 struct Bt {
     Window gcc, se, qup, rsc, db, pin[5];   // pin: 18, 24, 25, 26, 27
     Window spmiCore, spmiMap, spmiOwn, spmiObs, spmiChnl;   // spmiObs/spmiChnl: the page holding BT_EN's channel
     uint32_t spmiObsOff, spmiChnlOff;       // the channel's offset in that page (spmiChnl unmapped unless EE 0 owns BT_EN)
-    uint32_t level, div, rxDepth, rxTotal, sErrors;
-    uint8_t rx[256];
+    uint32_t baud, hz, div, rxDepth, txBytes, rxTotal, sErrors, refused;
+    bool reading, flow, loopback;
+    struct qbt *core;
+    uint64_t hostBytes;
+    uint8_t rx[256];        // FIFO bytes not yet taken by qbt_receive (or the loopback pattern)
     unsigned rxLength;
 };
 Bt *gBt;
@@ -137,10 +151,10 @@ void seW(uint32_t off, uint32_t v) {wr(gBt->se, off, v);}
 #define NEXT(what, pa) do {WUJI_LOG("wuji bt: next: first access to " what " at %#llx\n", (unsigned long long)(pa)); IOSleep(1200);} \
     while (0)
 int fail(int step) {wuji_bt_stats[0] = -step; WUJI_LOG("wuji bt: step %d failed\n", step); return -step;}
-uint64_t nowUs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000;}
+uint64_t nowNs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns;}
 
 // TLMM CTL: pull [1:0] (1 down, 3 up), func [5:2], drive [8:6] = mA/2-1, OE [9], EGPIO_PRESENT [11], EGPIO_ENABLE [12]
-// (TouchProbe.cpp gpio(), pandora pt_gpio).
+// (pinctrl-kaanapali.c PINGROUP: mux_bit 2, pull_bit 0, drv_bit 6, oe_bit 9, egpio_present 11, egpio_enable 12).
 void gpio(Window &w, unsigned func, unsigned pull, unsigned ma, int out) {
     if (out >= 0) wr(w, 4, out ? 2u : 0u);
     uint32_t ctl = rd(w, 0) & ~0x3ffu;
@@ -148,7 +162,7 @@ void gpio(Window &w, unsigned func, unsigned pull, unsigned ma, int out) {
     if (ctl & (1u << 11)) ctl |= 1u << 12;
     wr(w, 0, ctl);
 }
-// Stage: 0 before anything, 1 after BT_EN high (GPIO 18 = SW_CTRL), 2 with the UART function.
+// Stage: 0 before anything, 1 after BT_EN high (GPIO 18 = SW_CTRL), 2 with the UART function, 3 after qbt_boot.
 const unsigned kPins[5] __attribute__((section("__DATA_CONST,__const"))) = {kSwCtrl, kCts, kRts, kTx, kRx};
 void pinsDump(unsigned stage) {
     const unsigned *pins = kPins;
@@ -158,7 +172,7 @@ void pinsDump(unsigned stage) {
              pins[4], rd(gBt->pin[4], 0), rd(gBt->pin[4], 4) & 3u);
 }
 
-// ---- clocks: wrapper 3 votes (pandora_amp.c pa_clocks), SE5's branch and RCG (kSe5Cbcr, kSe5Rcg) ----
+// ---- clocks: Sm8850Gcc.c vote, SE5's branch, Sm8850GeniUart.c RCG ----
 
 bool branchOn(uint32_t cbcr) {return !(rd(gBt->gcc, cbcr) & 0x80000000u);}
 // SE5's branch after the vote (CLK_OFF, bit 31): the first access to GCC page 0x1a8000, on its own so a hang there is named.
@@ -168,37 +182,10 @@ int se5Branch() {
     WUJI_LOG("wuji bt: SE5 branch %#x = %#x\n", kSe5Cbcr, cbcr);
     return (cbcr & 0x80000000u) ? -1 : 0;
 }
-// SE5's RCG rates and the level and divider for baud (WujiBtCore.c). DFS on (SE_CMD_DFSR +0x14 bit 0): the eight perf levels, chosen
-// through SE_GENI_CLK_SEL (Linux clk_rcg2_dfs_populate_freq, SE_PERF_DFSR +0x1c, M +0x5c, N +0x9c). DFS off: the RCG's current CFG
-// (+4, the same fields), M (+8) and NOT(N-M) (+0xc) as level 0. Reads stop at 0xa86f8, inside SE5's RCG.
-int pickClock(uint32_t baud) {
-    const Window &g = gBt->gcc;
-    const uint32_t rcg = kSe5Rcg, dfs = rd(g, rcg + 0x14);
-    uint64_t hz[8] = {};
-    WUJI_LOG("wuji bt: SE5 RCG %#x: cmd=%#x cfg=%#x m=%#x n=%#x dfs=%#x\n", rcg, rd(g, rcg), rd(g, rcg + 4), rd(g, rcg + 8),
-             rd(g, rcg + 0xc), dfs);
-    if (!(dfs & 1u)) {
-        hz[0] = wuji_bt_dfs_hz(rd(g, rcg + 4), rd(g, rcg + 8), rd(g, rcg + 0xc));
-        WUJI_LOG("wuji bt: SE5 RCG not in DFS mode: %llu Hz\n", (unsigned long long)hz[0]);
-    } else for (unsigned l = 0; l < 8; l++) {
-        const uint32_t perf = rd(g, rcg + 0x1c + 4 * l), m = rd(g, rcg + 0x5c + 4 * l), n = rd(g, rcg + 0x9c + 4 * l);
-        hz[l] = wuji_bt_dfs_hz(perf, m, n);
-        WUJI_LOG("wuji bt: rcg %#x level %u perf=%#x m=%#x n=%#x -> %llu Hz\n", rcg, l, perf, m, n, (unsigned long long)hz[l]);
-    }
-    const unsigned os = rd(gBt->qup, 4) >= 0x20050000u ? 16 : 32;   // qcom_geni_serial.c QUP_SE_VERSION_2_5; sheng :375
-    uint32_t div = 0, ppm = 0;
-    int level = wuji_bt_pick_clock(hz, 8, baud, os, 20000, &div, &ppm);
-    if (level < 0) {WUJI_LOG("wuji bt: no DFS level gives %u baud x%u within 2%%\n", baud, os); return -1;}
-    WUJI_LOG("wuji bt: %u baud: level %d (%llu Hz) div %u oversampling %u error %u ppm\n", baud, level,
-             (unsigned long long)hz[level], div, os, ppm);
-    gBt->level = (uint32_t)level; gBt->div = div;
-    wuji_bt_stats[2] = (int32_t)(((uint32_t)level << 16) | div);
-    return 0;
-}
 int clocks() {
     const Window &g = gBt->gcc;
     const uint32_t before = rd(g, kGccVote);
-    wr(g, kGccVote, before | kWrap3Bits | kSe5VoteBit);
+    if (!sm8850_geni_uart18_vote(g.va + kGccVote / 4, true)) {WUJI_LOG("wuji bt: gcc vote %#x not taken\n", before); return -1;}
     for (uint32_t b : kWrap3Branches) {
         for (unsigned t = 0; t < 10000 && !branchOn(b); t++) IODelay(1);
         if (!branchOn(b)) {WUJI_LOG("wuji bt: wrapper 3 branch %#x off (%#x)\n", b, rd(g, b)); return -1;}
@@ -207,26 +194,47 @@ int clocks() {
     WUJI_LOG("wuji bt: gcc vote %#x -> %#x\n", before, rd(g, kGccVote));
     return 0;
 }
+uint32_t gccRead(void *, uint32_t off) {return rd(gBt->gcc, off);}
+void gccWrite(void *, uint32_t off, uint32_t v) {wr(gBt->gcc, off, v);}
+void delayUs(void *, unsigned us) {IODelay(us);}
+// sheng setRate / prepareEngine: the RCG for baud (Sm8850GeniUart.c), then qbt_geni_set_rate's divider in both serial clock
+// configurations with SE_GENI_CLK_SEL 0. The engine is stopped (no sequencer active) when this runs.
+int setClock(uint32_t baud) {
+    // Constant tables with pointers go to __DATA_CONST: the kernel's __DATA (and __TEXT) have no room left.
+    static const struct sm8850_geni_clock_io io __attribute__((section("__DATA_CONST,__const"))) = {nullptr, gccRead, gccWrite, delayUs};
+    uint32_t hz = 0, div = 0;
+    const int e = sm8850_geni_uart18_source(&io, baud, &hz);
+    const Window &g = gBt->gcc;
+    WUJI_LOG("wuji bt: SE5 RCG %#x for %u baud -> %d: cmd=%#x cfg=%#x m=%#x n=%#x d=%#x dfs=%#x, %u Hz\n", kSe5Rcg, baud, e,
+             rd(g, kSe5Rcg), rd(g, kSe5Rcg + 4), rd(g, kSe5Rcg + 8), rd(g, kSe5Rcg + 0xc), rd(g, kSe5Rcg + 0x10),
+             rd(g, kSe5Rcg + 0x14), hz);
+    if (e) return e;
+    if (wuji_bt_clk_div(hz, baud, kOversampling, &div)) {WUJI_LOG("wuji bt: no divider for %u baud from %u Hz\n", baud, hz); return -ERANGE;}
+    seW(M_CLK_CFG, (div << 4) | 1u);                          // CLK_DIV_SHFT 4, SER_CLK_EN
+    seW(S_CLK_CFG, (div << 4) | 1u);
+    seW(CLK_SEL, 0);
+    gBt->baud = baud; gBt->hz = hz; gBt->div = div;
+    wuji_bt_stats[2] = (int32_t)baud;
+    return 0;
+}
 
-// ---- GENI UART, FIFO mode (qcom_geni_serial.c, qcom-geni-se.c) ----
+// ---- GENI UART, FIFO mode (qcom_geni_serial.c, qcom-geni-se.c; RFR/CTS as qbt_geni.c) ----
 
-// Stage: 0 as found, 1 set up, 2 after the controller commands.
+// Stage: 0 as found, 1 set up, 2 after the controller start-up.
 void seDump(unsigned stage) {
     WUJI_LOG("wuji bt: se[%u]: fw=%#x if_disable=%#x status=%#x hw0=%#x hw1=%#x clk_sel=%#x m_clk=%#x dma=%#x m_irq=%#x "
-             "s_irq=%#x tx=%#x rx=%#x ios=%#x io_macro=%#x loop=%#x rfr=%#x\n", stage, se(FW_REVISION), se(IF_DISABLE),
+             "s_irq=%#x tx=%#x rx=%#x ios=%#x io_macro=%#x loop=%#x rfr=%#x tx_cfg=%#x\n", stage, se(FW_REVISION), se(IF_DISABLE),
              se(GENI_STATUS), se(HW_PARAM_0), se(HW_PARAM_1), se(CLK_SEL), se(M_CLK_CFG), se(DMA_MODE_EN), se(M_IRQ_STATUS),
              se(S_IRQ_STATUS), se(TX_FIFO_STATUS), se(RX_FIFO_STATUS), se(GENI_IOS), se(IO_MACRO_CTRL), se(LOOPBACK_CFG),
-             se(MANUAL_RFR));
-}
-bool waitClear(uint32_t reg, uint32_t mask, unsigned us) {
-    for (unsigned i = 0; i < us; i++) {if (!(se(reg) & mask)) return true; IODelay(1);}
-    return !(se(reg) & mask);
+             se(MANUAL_RFR), se(TX_TRANS_CFG));
 }
 bool waitSet(uint32_t reg, uint32_t mask, unsigned us) {
     for (unsigned i = 0; i < us; i++) {if (se(reg) & mask) return true; IODelay(1);}
     return (se(reg) & mask) != 0;
 }
-// sheng stopEngine (:300-315) without the DMA resets: cancel, then abort, whatever command either sequencer still runs.
+// qbt_geni.c rfr(): RTS follows the hardware watermark only while RX runs with flow control on; otherwise manual, not ready.
+void rfr() {seW(MANUAL_RFR, gBt->reading && gBt->flow ? 0u : kRfrOff);}
+// sheng stopEngine without the DMA resets: cancel, then abort, whatever command either sequencer still runs.
 int stopEngine() {
     seW(SE_IRQ_EN, 0);
     if (se(GENI_STATUS) & M_ACTIVE) {
@@ -239,10 +247,13 @@ int stopEngine() {
     }
     for (unsigned i = 0; i < 64 && (se(RX_FIFO_STATUS) & 0x1ffffffu); i++) (void)se(RX_FIFO);
     seW(M_IRQ_CLEAR, ~0u); seW(S_IRQ_CLEAR, ~0u); seW(DMA_TX_IRQ_CLR, ~0u); seW(DMA_RX_IRQ_CLR, ~0u);
+    gBt->reading = false;
+    rfr();
     return (se(GENI_STATUS) & (M_ACTIVE | S_ACTIVE)) ? -1 : 0;
 }
-// qcom_geni_serial_port_setup + geni_se_init + geni_se_select_fifo_mode + qcom_geni_serial_set_termios (8N1, no CTS flow, RTS
-// forced ready as sheng :220). SE_IRQ_EN stays 0: nothing is attached to SPI 0x24b, the status registers are polled.
+// qcom_geni_serial_port_setup + geni_se_init + geni_se_select_fifo_mode + qcom_geni_serial_set_termios (8N1). Flow control on,
+// as qbt_geni_prepare: CTS honoured (UART_CTS_MASK clear) and RFR not ready until RX starts. SE_IRQ_EN stays 0: nothing is
+// attached to SPI 587, the status registers are polled. The clock is setClock's.
 int seSetup() {
     if (stopEngine()) {WUJI_LOG("wuji bt: SE5 sequencers did not stop (status %#x)\n", se(GENI_STATUS)); return -1;}
     // geni_se_irq_clear (without arming SE_IRQ_EN) and geni_se_io_init.
@@ -256,34 +267,36 @@ int seSetup() {
     uint32_t p0, p1;
     wuji_bt_geni_packing(&p0, &p1);
     seW(TX_PACKING0, p0); seW(TX_PACKING1, p1); seW(RX_PACKING0, p0); seW(RX_PACKING1, p1); seW(BYTE_GRAN, 0);
-    // RX FIFO depth: geni_se_get_rx_fifo_depth, SE_HW_PARAM_1 bits 21:16, 23:16 from QUP_SE_VERSION_3_10 (0x300a0000).
-    const uint32_t ver = rd(gBt->qup, 4);
-    gBt->rxDepth = (se(HW_PARAM_1) >> 16) & (ver >= 0x300a0000u ? 0xffu : 0x3fu);
+    // FIFO depths: geni_se_get_rx/tx_fifo_depth, SE_HW_PARAM_1/0 bits 21:16, 23:16 from QUP_SE_VERSION_3_10 (0x300a0000).
+    const uint32_t ver = rd(gBt->qup, 4), mask = ver >= 0x300a0000u ? 0xffu : 0x3fu;
+    gBt->rxDepth = (se(HW_PARAM_1) >> 16) & mask;
     if (gBt->rxDepth < 4) gBt->rxDepth = 16;                  // DEF_FIFO_DEPTH_WORDS
+    uint32_t txDepth = (se(HW_PARAM_0) >> 16) & mask;
+    if (txDepth < 4) txDepth = 16;
+    gBt->txBytes = 4 * (txDepth - 1);                         // one UART_START_TX never outgrows the FIFO: no wait inside a write
     seW(RX_WATERMARK, 2);                                     // UART_RX_WM
     seW(RX_RFR_WATERMARK, gBt->rxDepth - 2);
     seW(M_IRQ_EN, se(M_IRQ_EN) | kMIrqEn);
     seW(S_IRQ_EN, se(S_IRQ_EN) | kSIrqEn);
     seW(RX_STALE_CNT, 10u * 16u);                             // DEFAULT_BITS_PER_CHAR * STALE_TIMEOUT
     seW(LOOPBACK_CFG, 0);
-    // set_termios: no parity (UART_TX_PAR_EN bit 0, UART_RX_PAR_EN bit 3, PAR_CALC_EN bit 0), CTS ignored (UART_CTS_MASK bit 1),
-    // 8 bits, one stop bit, the DFS level through SE_GENI_CLK_SEL and the divider in both serial clock configurations.
-    seW(TX_TRANS_CFG, (se(TX_TRANS_CFG) & ~1u) | 2u);
+    // set_termios: no parity (UART_TX_PAR_EN bit 0, UART_RX_PAR_EN bit 3, PAR_CALC_EN bit 0), CTS honoured (UART_CTS_MASK bit 1
+    // clear: hci_qca opens the port with CRTSCTS), 8 bits, one stop bit.
+    gBt->flow = true;
+    seW(TX_TRANS_CFG, se(TX_TRANS_CFG) & ~3u);
     seW(TX_PARITY_CFG, se(TX_PARITY_CFG) & ~1u);
     seW(RX_TRANS_CFG, se(RX_TRANS_CFG) & ~(1u << 3));
     seW(RX_PARITY_CFG, se(RX_PARITY_CFG) & ~1u);
     seW(TX_WORD_LEN, 8); seW(RX_WORD_LEN, 8); seW(TX_STOP_BIT_LEN, 0);
-    seW(CLK_SEL, gBt->level & 7u);
-    seW(M_CLK_CFG, (gBt->div << 4) | 1u);                     // CLK_DIV_SHFT 4, SER_CLK_EN
-    seW(S_CLK_CFG, (gBt->div << 4) | 1u);
-    seW(MANUAL_RFR, 0x80000001u);                             // UART_MANUAL_RFR_EN | UART_RFR_READY
+    rfr();
     seW(M_IRQ_CLEAR, ~0u); seW(S_IRQ_CLEAR, ~0u);
     return 0;
 }
-// qcom_geni_serial_start_rx_fifo: UART_START_READ on the secondary sequencer, parameter 0.
-void rxStart() {seW(S_IRQ_CLEAR, ~0u); seW(S_CMD0, 1u << 27);}
-// qcom_geni_serial_stop_rx_fifo: cancel, then abort if it is still active.
+// qcom_geni_serial_start_rx_fifo: UART_START_READ on the secondary sequencer, parameter 0; then RTS to the watermark.
+void rxStart() {seW(S_IRQ_CLEAR, ~0u); seW(S_CMD0, 1u << 27); gBt->reading = true; rfr();}
+// qcom_geni_serial_stop_rx_fifo: RTS off, cancel, then abort if it is still active.
 void rxStop() {
+    gBt->reading = false; rfr();
     if (!(se(GENI_STATUS) & S_ACTIVE)) return;
     seW(S_CMD_CTRL, 1u << 2);
     if (!waitSet(S_IRQ_STATUS, S_CMD_CANCEL, 5000) || (se(GENI_STATUS) & S_ACTIVE)) {
@@ -292,16 +305,17 @@ void rxStop() {
     seW(S_IRQ_CLEAR, ~0u);
 }
 // qcom_geni_serial_handle_rx_fifo: whole words, the last one partial when RX_LAST (bit 31) gives its byte count (bits 30:28).
+// Bytes go to gBt->rx while it has room; the FIFO keeps the rest, and RFR holds the controller once it reaches the watermark.
 unsigned rxPoll() {
     Bt &b = *gBt;
-    const uint32_t st = se(RX_FIFO_STATUS), wc = st & 0x1ffffffu;
     unsigned got = 0;
-    for (uint32_t i = 0; i < wc; i++) {
+    for (;;) {
+        const uint32_t st = se(RX_FIFO_STATUS), wc = st & 0x1ffffffu;
+        if (!wc || sizeof(b.rx) - b.rxLength < 4) break;
         const uint32_t w = se(RX_FIFO);
         unsigned n = 4;
-        if (i + 1 == wc && (st & 0x80000000u) && ((st >> 28) & 7u)) n = (st >> 28) & 7u;
-        for (unsigned j = 0; j < n; j++, got++)
-            if (b.rxLength < sizeof(b.rx)) b.rx[b.rxLength++] = (uint8_t)(w >> (8 * j));
+        if (wc == 1 && (st & 0x80000000u) && ((st >> 28) & 7u)) n = (st >> 28) & 7u;
+        for (unsigned j = 0; j < n; j++, got++) b.rx[b.rxLength++] = (uint8_t)(w >> (8 * j));
     }
     const uint32_t s = se(S_IRQ_STATUS);
     if (s & kSRxErrors) {b.sErrors |= s & kSRxErrors; seW(S_IRQ_CLEAR, s & kSRxErrors);}
@@ -310,37 +324,39 @@ unsigned rxPoll() {
     wuji_bt_stats[4] = (int32_t)b.rxTotal;
     return got;
 }
+// qbt_geni_drained: no main sequencer command and an empty TX FIFO.
+bool txDrained() {return !(se(GENI_STATUS) & M_ACTIVE) && !se(TX_FIFO_STATUS);}
 // qcom_geni_serial_setup_tx + the FIFO fill: SE_UART_TX_TRANS_LEN, UART_START_TX on the main sequencer, words least significant
-// byte first, then M_CMD_DONE (or the sequencer idle, in case the status does not latch with SE_IRQ_EN 0).
-int txSend(const uint8_t *p, unsigned n) {
-    if (!n || n > 64) return -1;
-    if (!waitClear(GENI_STATUS, M_ACTIVE, 10000)) return -2;
+// byte first. At most txBytes, so the FIFO takes them at once; 0 while the previous write is still on the wire.
+size_t txStart(const uint8_t *p, size_t n) {
+    if (!n || !txDrained()) return 0;
+    if (n > gBt->txBytes) n = gBt->txBytes;
     seW(M_IRQ_CLEAR, ~0u);
-    seW(TX_TRANS_LEN, n);
+    seW(TX_TRANS_LEN, (uint32_t)n);
     seW(M_CMD0, 1u << 27);
-    for (unsigned put = 0; put < n;) {
-        if (!waitClear(TX_FIFO_STATUS, 0xfffffffu, 20000) && (se(TX_FIFO_STATUS) & 0xfffffffu) >= 8) {
-            // The TX command is still active: cancel it, or every later txSend fails its M_ACTIVE wait with -2.
-            seW(M_CMD_CTRL, 1u << 2);
-            if (!waitSet(M_IRQ_STATUS, M_CMD_CANCEL, 2000)) {seW(M_CMD_CTRL, 1u << 1); (void)waitSet(M_IRQ_STATUS, M_CMD_ABORT, 2000);}
-            seW(M_IRQ_CLEAR, ~0u);
-            return -3;
-        }
+    for (size_t put = 0; put < n;) {
         uint32_t w = 0;
         for (unsigned j = 0; j < 4 && put < n; j++, put++) w |= (uint32_t)p[put] << (8 * j);
         seW(TX_FIFO, w);
     }
-    // n bytes at >= 115200 baud take < 6 ms; 50 ms is generous.
-    for (unsigned i = 0; i < 50000; i++) {
-        const uint32_t m = se(M_IRQ_STATUS);
-        if ((m & M_CMD_DONE) || !(se(GENI_STATUS) & M_ACTIVE)) {seW(M_IRQ_CLEAR, m); return 0;}
-        IODelay(1);
+    return n;
+}
+// Waits for the wire to drain; false (and the command cancelled) when it does not within ms.
+bool txWait(unsigned ms) {
+    const uint64_t end = nowNs() + 1000000ull * ms;
+    while (!txDrained()) {
+        if (nowNs() >= end) {
+            WUJI_LOG("wuji bt: TX not done: status %#x m_irq %#x tx %#x ios %#x\n", se(GENI_STATUS), se(M_IRQ_STATUS),
+                     se(TX_FIFO_STATUS), se(GENI_IOS));
+            seW(M_CMD_CTRL, 1u << 2);
+            if (!waitSet(M_IRQ_STATUS, M_CMD_CANCEL, 2000)) {seW(M_CMD_CTRL, 1u << 1); (void)waitSet(M_IRQ_STATUS, M_CMD_ABORT, 2000);}
+            seW(M_IRQ_CLEAR, ~0u);
+            return false;
+        }
+        IODelay(10);
     }
-    WUJI_LOG("wuji bt: TX not done: status %#x m_irq %#x tx %#x\n", se(GENI_STATUS), se(M_IRQ_STATUS), se(TX_FIFO_STATUS));
-    seW(M_CMD_CTRL, 1u << 2);
-    if (!waitSet(M_IRQ_STATUS, M_CMD_CANCEL, 2000)) {seW(M_CMD_CTRL, 1u << 1); (void)waitSet(M_IRQ_STATUS, M_CMD_ABORT, 2000);}
     seW(M_IRQ_CLEAR, ~0u);
-    return -4;
+    return true;
 }
 void hexLine(char *line, size_t cap, const uint8_t *b, unsigned n) {
     size_t used = 0;
@@ -359,48 +375,24 @@ void hexLine(char *line, size_t cap, const uint8_t *b, unsigned n) {
         WUJI_LOG("wuji bt: " what " +%03u: %s\n", ho_, hl_); \
     } \
 } while (0)
-// Sends one H4 command and waits for the first complete event; the event is left at gBt->rx[0..length).
-int hciCommand(const uint8_t *cmd, unsigned n, unsigned timeoutMs, unsigned *length) {
-    Bt &b = *gBt;
-    b.rxLength = 0;
-    *length = 0;
-    const int err = txSend(cmd, n);
-    if (err) {WUJI_LOG("wuji bt: TX %d\n", err); return -1;}
-    const uint64_t end = nowUs() + 1000ull * timeoutMs;
-    while (nowUs() < end) {
-        (void)rxPoll();
-        size_t start = 0;
-        const size_t len = wuji_bt_h4_event(b.rx, b.rxLength, &start);
-        if (len) {
-            if (start) {memmove(b.rx, b.rx + start, len); WUJI_LOG("wuji bt: %u bytes before the event\n", (unsigned)start);}
-            b.rxLength = (unsigned)len;
-            *length = (unsigned)len;
-            return 0;
-        }
-        if (b.rxLength == sizeof(b.rx)) break;
-        IOSleep(1);
-    }
-    if (b.rxLength) HEXLOG("unframed", b.rx, b.rxLength);
-    WUJI_LOG("wuji bt: no event: %u bytes, s_errors %#x status %#x rx %#x\n", b.rxLength, b.sErrors, se(GENI_STATUS),
-             se(RX_FIFO_STATUS));
-    return -2;
-}
 
-// sheng loopbackCheck (:331-350): GENI's internal loopback (TX to RX and RFR to CTS) before any pin is a UART pin, so the clocks,
-// FIFO, packing and sequencer commands are checked without the controller.
-int loopback() {
+// sheng loopbackCheck: GENI's internal loopback (TX to RX and RFR to CTS) before any pin is a UART pin, so the clock, FIFO,
+// packing and sequencer commands are checked without the controller; here at each rate the controller will use.
+int loopback(uint32_t baud) {
     static const uint8_t pattern[16] __attribute__((section("__DATA_CONST,__const"))) =
         {0x01, 0x55, 0xaa, 0x00, 0xff, 0x04, 0x0e, 0x7e, 0x81, 0x42, 0x24, 0x18, 0x10, 0x20, 0x40, 0x80};
     Bt &b = *gBt;
+    if (stopEngine() || setClock(baud)) return -1;
     seW(LOOPBACK_CFG, 3);
     b.rxLength = 0;
     rxStart();
-    int err = txSend(pattern, sizeof(pattern));
-    const uint64_t end = nowUs() + 50000;
-    while (!err && b.rxLength < sizeof(pattern) && nowUs() < end) {if (!rxPoll()) IODelay(100);}
+    const size_t sent = txStart(pattern, sizeof(pattern));
+    const bool drained = sent == sizeof(pattern) && txWait(50);
+    const uint64_t end = nowNs() + 50000000ull;
+    while (drained && b.rxLength < sizeof(pattern) && nowNs() < end) {if (!rxPoll()) IODelay(100);}
     const bool match = b.rxLength == sizeof(pattern) && !memcmp(b.rx, pattern, sizeof(pattern));
-    WUJI_LOG("wuji bt: loopback: tx %d, %u of %u bytes back, match %d, s_errors %#x\n", err, b.rxLength,
-             (unsigned)sizeof(pattern), match, b.sErrors);
+    WUJI_LOG("wuji bt: loopback at %u baud (%u Hz / %u / %u): sent %u, %u of %u bytes back, match %d, s_errors %#x\n", baud,
+             b.hz, b.div, kOversampling, (unsigned)sent, b.rxLength, (unsigned)sizeof(pattern), match, b.sErrors);
     if (!match && b.rxLength) HEXLOG("loopback", b.rx, b.rxLength);
     rxStop();
     seW(LOOPBACK_CFG, 0);
@@ -626,36 +618,111 @@ int btEnable(bool high) {
     return err;
 }
 
+// ---- QcaBluetooth platform (qbt.h struct qbt_platform; sheng BluetoothProbe.cpp worker() callbacks, polled) ----
+
+void *qAllocate(void *, size_t n) {return IOMallocData(n);}
+void qRelease(void *, void *p, size_t n) {IOFreeData(p, n);}
+uint64_t qNow(void *) {return nowNs();}
+// A refused write is retried by qbt at QBT_TX_POLL (1 ms) while the UART is idle; a busy UART returns 0 too.
+size_t qWrite(void *, const uint8_t *p, size_t n) {
+    if (!gBt->reading) {gBt->refused++; return 0;}
+    return txStart(p, n);
+}
+bool qDrained(void *) {return txDrained();}
+// sheng setRate: quiesce (RX stopped, TX drained: qbt calls this after qbt_drain), the RCG and divider, RX again.
+int qSpeed(void *, uint32_t baud) {
+    if (!txWait(50)) return -EBUSY;
+    rxStop();
+    const int e = setClock(baud);
+    rxStart();
+    WUJI_LOG("wuji bt: UART speed %u -> %d\n", baud, e);
+    return e;
+}
+// qbt_geni_set_flow: CTS honoured or ignored (UART_CTS_MASK), RTS to the watermark or held not ready.
+int qFlow(void *, bool enabled) {
+    gBt->flow = enabled;
+    const uint32_t cfg = se(TX_TRANS_CFG);
+    seW(TX_TRANS_CFG, enabled ? (cfg & ~2u) : (cfg | 2u));
+    rfr();
+    return 0;
+}
+// qbt.h: clock(false) succeeds only with a real RX wake source armed. None is (no TLMM 27 wake interrupt in polled mode), so the
+// clock stays on and qbt never gates it.
+int qClock(void *, bool enabled) {return enabled ? 0 : -ENOTSUP;}
+void qPump(void *) {
+    Bt &b = *gBt;
+    (void)rxPoll();
+    if (!b.rxLength || !b.core) return;
+    size_t used = qbt_receive(b.core, b.rx, b.rxLength);
+    if (used > b.rxLength) used = b.rxLength;
+    memmove(b.rx, b.rx + used, b.rxLength - used);
+    b.rxLength -= (unsigned)used;
+}
+// No interrupt wakes this thread: it polls at most 1 ms apart (the RX FIFO holds 192 bytes, 16 ms at 115200; RFR holds the
+// controller beyond that).
+void qWait(void *, uint64_t deadline) {
+    const uint64_t t = nowNs();
+    if (deadline <= t) return;
+    if (deadline - t >= 1000000ull) IOSleep(1);
+    else IODelay((uint32_t)((deadline - t) / 1000) + 1);
+}
+// Host side: no UART.SK transport in this milestone (qbt_transport.c comes with bluetoothd); events after start-up are counted.
+size_t qReceive(void *, const uint8_t *, size_t n) {gBt->hostBytes += n; return n;}
+int qFirmware(void *, const char *name, const uint8_t **data, size_t *size) {
+    uint8_t *bytes = nullptr;
+    const int e = wuji_qcabt_firmware_read(name, &bytes, size);
+    *data = bytes;
+    WUJI_LOG("wuji bt: firmware %s -> %d (%lu bytes)\n", name, e, (unsigned long)(e ? 0 : *size));
+    return -e;
+}
+void qFirmwarePut(void *, const uint8_t *data, size_t size) {wuji_qcabt_firmware_release(const_cast<uint8_t *>(data), size);}
+void qLog(void *, int level, const char *line) {WUJI_LOG("wuji bt: qca<%d> %s\n", level, line);}
+
+// sheng address(): the BD address from /chosen unique-chip-id (WujiBtCore.c). Publishing it (local-mac-address, the bluetooth
+// IOService) needs the bluetooth DT node, which wuji does not have yet.
+bool address(uint8_t out[6]) {
+    static const char kChosen[] __attribute__((section("__DATA_CONST,__const"))) = "/chosen";
+    static const char kChipId[] __attribute__((section("__DATA_CONST,__const"))) = "unique-chip-id";
+    IORegistryEntry *chosen = IORegistryEntry::fromPath(kChosen, gIODTPlane);
+    OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty(kChipId)) : nullptr;
+    const bool ok = id && id->getLength() >= 8 &&
+        !wuji_bt_address(static_cast<const uint8_t *>(id->getBytesNoCopy()), id->getLength(), out);
+    if (chosen) chosen->release();
+    return ok;
+}
+
 // ---- controller ----
 
 int controller() {
     Bt &b = *gBt;
-    // hci_qca.c qca_setup: version first at the 115200 start-up rate (btqca.c qca_read_soc_version), then HCI_Reset.
-    static const uint8_t version[5] __attribute__((section("__DATA_CONST,__const"))) = {0x01, 0x00, 0xfc, 0x01, 0x19};
-    static const uint8_t reset[4] __attribute__((section("__DATA_CONST,__const"))) = {0x01, 0x03, 0x0c, 0x00};
-    unsigned length = 0;
-    for (unsigned attempt = 1; attempt <= 3; attempt++) {
-        if (hciCommand(version, sizeof(version), 1000, &length)) continue;
-        HEXLOG("version event", b.rx, length);
-        const uint8_t *ret = nullptr; size_t retLength = 0;
-        struct wuji_bt_qca_version v = {};
-        if (wuji_bt_cmd_complete(b.rx, length, 0xfc00, &ret, &retLength) >= 0 && !wuji_bt_qca_version(ret, retLength, &v)) {
-            wuji_bt_stats[6] = (int32_t)v.soc_id; wuji_bt_stats[7] = (int32_t)v.product_id;
-            WUJI_LOG("wuji bt: QCA product %#x soc %#x rom %#x patch %#x\n", v.product_id, v.soc_id, v.rom_ver, v.patch_ver);
-            wuji_bt_stats[0] = 9;
-        }
-        break;
-    }
-    for (unsigned attempt = 1; attempt <= 3; attempt++) {
-        if (hciCommand(reset, sizeof(reset), 1000, &length)) {WUJI_LOG("wuji bt: HCI_Reset attempt %u: no event\n", attempt); continue;}
-        HEXLOG("reset event", b.rx, length);
-        const int status = wuji_bt_cmd_complete(b.rx, length, 0x0c03, nullptr, nullptr);
-        if (status < 0) continue;
-        wuji_bt_stats[5] = 0x100 | status;
-        WUJI_LOG("wuji bt: HCI_Reset status %#x\n", status);
-        return status ? -2 : 0;
-    }
-    return -1;
+    uint8_t bd[6];
+    if (!address(bd)) {WUJI_LOG("wuji bt: no /chosen unique-chip-id: no BD address\n"); return -ENOENT;}
+    WUJI_LOG("wuji bt: BD address %02x:%02x:%02x:%02x:%02x:%02x\n", bd[0], bd[1], bd[2], bd[3], bd[4], bd[5]);
+    static const struct qbt_platform ops __attribute__((section("__DATA_CONST,__const"))) = {nullptr, qAllocate, qRelease, qNow, qWrite, qDrained, qSpeed, qFlow, qClock, qPump, qWait,
+                                                                                     qReceive, qFirmware, qFirmwarePut, qLog, nullptr};
+    b.core = qbt_create(&ops);
+    if (!b.core) return -ENOMEM;
+    // The firmware is read during qca_uart_setup; the Data addon is normally mounted long before this thread gets here.
+    if (wuji_qcabt_firmware_wait(30)) WUJI_LOG("wuji bt: Data addon not mounted: the firmware reads will fail (EAGAIN)\n");
+    // Peach / BRAHMA: the SM8850 Linux pin's firmware-name (Xlie 0eca928 kaanapali-oneplus-infiniti-common.dts) with the TLV
+    // rampatch, and its peripheral baud handshake (patches/QcaBluetooth/0001).
+    static const char kRampatch[] __attribute__((section("__DATA_CONST,__const"))) = "brhbtfw20.tlv";
+    static const char kNvm[] __attribute__((section("__DATA_CONST,__const"))) = "brhbtnv20";
+    static const struct qbt_variant peach __attribute__((section("__DATA_CONST,__const"))) = {kRampatch, kNvm, true};
+    wuji_bt_stats[5] = 1;
+    const int e = qbt_boot_variant(b.core, kBootBaud, bd, &peach);
+    struct qbt_info info;
+    struct qbt_stats stats;
+    qbt_get_info(b.core, &info);
+    qbt_get_stats(b.core, &stats);
+    wuji_bt_stats[5] = e; wuji_bt_stats[6] = (int32_t)info.soc; wuji_bt_stats[7] = (int32_t)info.product;
+    WUJI_LOG("wuji bt: qbt_boot %u baud -> %d: state %u product %#x soc %#x rom %#x patch %#x firmware '%s' baud %u\n", kBootBaud,
+             e, info.state, info.product, info.soc, info.rom, info.patch, info.firmware, info.baud);
+    WUJI_LOG("wuji bt: qbt stats: tx %llu rx %llu commands %llu timeouts %llu malformed %llu unmatched %llu tlv %llu/%llu final %#llx "
+             "hw errors %llu (last %#llx); refused writes %u, s_errors %#x\n", stats.tx_bytes, stats.rx_bytes, stats.commands,
+             stats.timeouts, stats.malformed, stats.unmatched_events, stats.tlv_acks, stats.tlv_sent, stats.tlv_final_status,
+             stats.hardware_errors, stats.last_hardware_error, b.refused, b.sErrors);
+    return e;
 }
 
 int run() {
@@ -679,18 +746,19 @@ int run() {
     wuji_bt_stats[1] = (int32_t)fw;
     WUJI_LOG("wuji bt: QUP version %#x, SE5 protocol %u (2 = UART), FIFO interface disabled %u\n", qupVersion, (fw >> 8) & 0xffu,
              se(IF_DISABLE) & 1u);
-    // sheng :375-376: QUP >= 2.5 and the UART protocol (2) loaded in the SE; FIFO mode needs the FIFO interface.
+    // sheng: QUP >= 2.5 (oversampling 16) and the UART protocol (2) loaded in the SE; FIFO mode needs the FIFO interface.
     if (qupVersion < 0x20050000u || ((fw >> 8) & 0xffu) != 2 || (se(IF_DISABLE) & 1u)) return fail(3);
     wuji_bt_stats[0] = 4;
     NEXT("GCC page 0x1a8000, SE5 branch (read)", kGcc + kSe5Cbcr);
     if (se5Branch()) return fail(4);
-    NEXT("SE5 RCG and its DFS levels (reads)", kGcc + kSe5Rcg);
-    if (pickClock(kInitBaud)) return fail(4);
+    if (stopEngine()) {WUJI_LOG("wuji bt: SE5 sequencers did not stop (status %#x)\n", se(GENI_STATUS)); return fail(4);}
+    NEXT("SE5 RCG writes (DFS off, M/N/D, GPLL0 even, update)", kGcc + kSe5Rcg);
+    if (setClock(kInitBaud)) return fail(4);
     NEXT("SE5 FIFO-mode set-up (writes)", kSe);
     if (seSetup()) return fail(5);
     seDump(1);
     wuji_bt_stats[0] = 5;
-    if (loopback()) return fail(6);
+    if (loopback(kOperBaud) || loopback(kInitBaud)) return fail(6);   // ends at the start-up rate
     wuji_bt_stats[0] = 6;
     // BT_EN reachable before anything is powered: its bus 1 APID, EE 0 ownership, an LV/MV PMIC GPIO (reads only). A failure here
     // leaves every rail and pin as found.
@@ -698,16 +766,14 @@ int run() {
     if (const int e = btEnDump(0)) {WUJI_LOG("wuji bt: BT_EN not readable or not an LV/MV PMIC GPIO (%d); not written\n", e); return fail(7);}
     if (!b.spmiChnl.va) {WUJI_LOG("wuji bt: BT_EN is not EE 0's to write; nothing powered\n"); return fail(7);}
     // Power. The touch thread votes through the same DRV's TCSs once, about 20 s after its start; this thread starts 60 s in
-    // (kStartDelayS), so the two never pick a TCS at the same time unless wuji-touch-delay moves the touch past 60 s. WujiWifi.c
-    // (wuji-f 0x2) also votes on apps DRV 2 under its own static mutex, which this file cannot take: with 0x2 and 0x80 both set
-    // a TCS can be picked by both (same rails, S2J/S1J/S7F/S8F/L3G/L2G, and the RF clock); run one of the two per boot until a
-    // shared RPMh lock exists.
+    // (kStartDelayS), so the two never pick a TCS at the same time unless wuji-touch-delay moves the touch past 60 s. Wi-Fi
+    // (WujiWifi.c) votes the same rails under its own mutex: wuji_bt_start refuses to run with it (see there).
     const int votes = rpmhVotes();
     WUJI_LOG("wuji bt: supply and clock votes -> %d\n", votes);
     if (votes) return fail(7);
     wuji_bt_stats[0] = 7;
-    // sheng powerOn (:367-369, :382-384): UART pins as GPIOs with Android's default pulls, BT_EN low 100 ms, high, settle, then the
-    // UART function with the active pulls.
+    // sheng powerOn: UART pins as GPIOs with Android's default pulls, BT_EN low 100 ms, high, settle, then the UART function with
+    // the active pulls.
     NEXT("UART pins as GPIOs", kTlmm + 0x1000ull * kCts);
     gpio(b.pin[1], 0, 0, 2, -1); gpio(b.pin[2], 0, 1, 2, -1); gpio(b.pin[3], 0, 3, 2, -1); gpio(b.pin[4], 0, 1, 2, -1);
     NEXT("BT_EN low (SPMI writes)", kBtEnPpid);
@@ -719,19 +785,23 @@ int run() {
     IOSleep(100);
     wuji_bt_stats[0] = 8;
     pinsDump(1);   // GPIO 18 (SW_CTRL) input high once the controller is up
-    NEXT("UART pins to the QUP function (kUartFunc, unverified)", kTlmm + 0x1000ull * kCts);
+    NEXT("UART pins to qup3_se5 (function 1)", kTlmm + 0x1000ull * kCts);
     gpio(b.pin[1], kUartFunc, 0, 2, -1); gpio(b.pin[2], kUartFunc, 1, 2, -1); gpio(b.pin[3], kUartFunc, 3, 2, -1);
     gpio(b.pin[4], kUartFunc, 0, 2, -1);
     pinsDump(2);
     rxStart();
     IOSleep(20);
     (void)rxPoll();
-    if (b.rxLength) HEXLOG("before the first command", b.rx, b.rxLength);   // sheng :389-393
+    if (b.rxLength) HEXLOG("before the first command", b.rx, b.rxLength);   // sheng log-bluetooth=2: controller output, not a reply
+    b.rxLength = 0;
+    wuji_bt_stats[0] = 9;
     const int err = controller();
     seDump(2);
+    pinsDump(3);
     rxStop();
-    WUJI_LOG("wuji bt: milestone 1 -> %d (rx %u bytes, s_errors %#x); controller left powered\n", err, b.rxTotal, b.sErrors);
-    if (err) return fail(10);
+    WUJI_LOG("wuji bt: milestone 2 -> %d (rx %u bytes, host %llu bytes, s_errors %#x); controller left powered\n", err, b.rxTotal,
+             b.hostBytes, b.sErrors);
+    if (err) return fail(9);
     wuji_bt_stats[0] = 10;
     return 0;
 }
@@ -741,7 +811,7 @@ void btThread(void *, wait_result_t) {
     gBt = static_cast<Bt *>(IOMallocZeroData(sizeof(Bt)));
     if (!gBt) {(void)fail(1); return;}
     (void)run();
-    // Windows stay mapped (boot lifetime), as TouchProbe's; the controller stays on for the next milestone's firmware download.
+    // Windows stay mapped (boot lifetime), as TouchProbe's; the controller stays on for the next milestone's transport.
 }
 }
 
@@ -749,6 +819,14 @@ extern "C" void wuji_bt_start(void) {
     uint32_t features = 0;
     static const char kArg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-f";
     if (!PE_parse_boot_argn(kArg, &features, sizeof features) || !(features & WUJI_F_BLUETOOTH)) return;
+    // WujiWifi.c (wuji-f 0x2; its sub-bits 0x10000/0x20000 do nothing without it) votes the same WCN rails (S2J/S1J/S7F/S8F/
+    // L3G/L2G) and RF clock on apps DRV 2 under its own mutex: one radio per boot until a shared WCN power owner exists (sheng
+    // WcnPower.h: one vote per radio, the last owner releases; WCN on active TCS 0 only).
+    if (features & 0x2u) {
+        WUJI_LOG("wuji bt: wuji-f %#x also starts Wi-Fi; Bluetooth not started (no shared WCN power owner yet)\n", features);
+        wuji_bt_stats[0] = -1;
+        return;
+    }
     uint32_t expected = 0;
     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     thread_t thread = nullptr;

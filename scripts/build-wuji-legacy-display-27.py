@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -327,7 +328,8 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
         elif not value.startswith('-W'):
             cmd.append(value)
         i += 1
-    cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/wuji'), *extra]
+    cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/wuji'),
+            '-I', str(ROOT / 'kits/ArmSmmu4K'), *extra]
     run(cmd, cwd=rc['directory'])
 
 
@@ -416,6 +418,10 @@ extern "C" void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, ui
 // Weak: UniXNU's ShengUfs (the source storage archive) defines the real ones; DPU scanout stays off on wuji.
 extern "C" __attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
 extern "C" __attribute__((weak)) volatile uint32_t native_ufs_dpu_state = 0;
+// GopFramebuffer f39d82b weak imports wuji does not implement (arm64e ld64 needs a concrete target). Strong, as the stubs above: a
+// weak definition with no strong one leaves a weak-def-coalesce chained import in the kernel, which XnuPrelink refuses.
+extern "C" bool native_adreno_ring_done_lockfree(uint32_t *, uint32_t *) { return false; }
+extern "C" void sheng_gpu_note_display_wait(void) {}
 extern "C" const unsigned native_legacy_request_layout[6] = {
     17, 81, 984, 996, 1008, 2944
 };
@@ -584,7 +590,8 @@ compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
 input_objects = [hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o', SRC / 'ButtonProbe.o', SRC / 'TouchProbe.o']
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 
-# Adreno 840 (kits/wuji/WujiGpu.c: UniXNU-pudding's pudding_gpu.c, with UniXNU's ArmSmmu4K under kits/wuji/adreno). The firmware is
+# Adreno 840 (kits/wuji/WujiGpu.c: UniXNU-pudding's pudding_gpu.c, with the catalog ArmSmmu4K kit, kits/ArmSmmu4K 83969cd, as myron's
+# build-native-legacy-display.py builds it; WujiGpuPerf.c attaches the GPU interrupt). The firmware is
 # the tablet's own (/vendor/firmware/gen80200_{gmu.bin,sqe.fw,aqe.fw,zap.mbn}, pulled with adb into WUJI_GPU_FW); it is turned into
 # a header here, in the build directory, and never enters the device repository. Without it the GPU objects are left out.
 GPU_OUT = OUT / 'gpu'
@@ -603,10 +610,10 @@ if all((gpu_fw / name).is_file() for name in gpu_names):
             text += f'static const unsigned int {symbol}_size = {len(blob)}u;\n'
     (GPU_OUT / 'wuji_gpu_fw.h').write_text(text)
     gpu_flags = ('-I', str(GPU_OUT), '-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-missing-field-initializers')
-    for src in ['WujiGpu.c', 'WujiGpuShim.c', 'QcomQmp.c'] + sorted(p.name for p in (ROOT / 'kits/wuji/adreno').glob('ArmSmmu4K*.c')):
-        path = ROOT / 'kits/wuji' / src if not src.startswith('ArmSmmu4K') else ROOT / 'kits/wuji/adreno' / src
-        compile_c(path, GPU_OUT / (Path(src).stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json', gpu_flags)
-        gpu_objects.append(GPU_OUT / (Path(src).stem + '.o'))
+    for path in [ROOT / 'kits/wuji' / s for s in ('WujiGpu.c', 'WujiGpuPerf.c', 'WujiGpuShim.c', 'QcomQmp.c')] + \
+            sorted((ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c')):
+        compile_c(path, GPU_OUT / (path.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json', gpu_flags)
+        gpu_objects.append(GPU_OUT / (path.stem + '.o'))
     # display120 (kits/wuji/WujiDpu.c + WujiDpuPresent.cpp, wuji-f bit 0x8): needs ArmSmmu4K and pandora_gpu_issued/wait from WujiGpu.c.
     compile_c(ROOT / 'kits/wuji/WujiDpu.c', GPU_OUT / 'WujiDpu.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json', gpu_flags)
     gpu_objects.append(GPU_OUT / 'WujiDpu.o')
@@ -666,11 +673,56 @@ input_objects += [OUT / 'WujiSensorsCore.o', OUT / 'WujiSensors.o']
 # Read-only census for the home indicator / Dock folder crash (kits/wuji/WujiUiProbe.c, wuji-f 0x8000).
 compile_c(ROOT / 'kits/wuji/WujiUiProbe.c', OUT / 'WujiUiProbe.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
 input_objects.append(OUT / 'WujiUiProbe.o')
-# Bluetooth milestone 1 (kits/wuji/WujiBt.cpp + WujiBtCore.c, wuji-f 0x80): WCN7860 BT over QUP wrapper 3 SE5 HS-UART.
+# Bluetooth milestone 2 (wuji-f 0x80): UniXNU/QcaBluetooth's qbt core (+ patches/QcaBluetooth) over WujiBt.cpp's polled UART,
+# the SE5 clock from kits/wuji/Sm8850Platform (UniXNU's Sm8550GeniUart.c for wrapper 3 SE5), Peach firmware via QcaBtFirmware.c.
+# The QcaBluetooth checkout, in sheng's lookup order: QCA_BLUETOOTH_DIR (e.g. QCA_BLUETOOTH_DIR=~/code/unixnu/refs/QcaBluetooth on the
+# build command line), else the tree's drivers/QcaBluetooth, else the device repository's drivers/QcaBluetooth (a submodule of
+# https://github.com/UniXNU/QcaBluetooth at the components.toml pin a474093, not added yet: set the variable until it is).
+WUJI_DEVICE = (ROOT / 'kits/wuji').resolve().parent   # kits/wuji links the device repository's package/
+BLUETOOTH = Path(os.environ.get('QCA_BLUETOOTH_DIR') or
+                 (ROOT / 'drivers/QcaBluetooth' if (ROOT / 'drivers/QcaBluetooth').is_dir() else WUJI_DEVICE / 'drivers/QcaBluetooth'))
+require((BLUETOOTH / 'include/qbt.h').exists(), 'QcaBluetooth module directory')
+BT_OUT = OUT / 'qca-bluetooth'
+bt_src = BT_OUT / 'src'
+if bt_src.exists():
+    shutil.rmtree(bt_src)
+shutil.copytree(BLUETOOTH, bt_src, ignore=shutil.ignore_patterns('.git'))
+for patch in sorted((WUJI_DEVICE / 'patches/QcaBluetooth').glob('*.patch')):
+    run(['patch', '-p1', '--forward', '--quiet', '-i', patch], cwd=bt_src)
+run([sys.executable, bt_src / 'tools/prepare-linux.py'])   # byte-identical btqca.c/.h, SHA-256 checked, into bt_src/out/linux
+
+
+def data_const_strings(obj):
+    """Move a locked third-party object's __TEXT,__cstring/__const to __DATA_CONST (btqca.c cannot wrap its literals)."""
+    b = bytearray(Path(obj).read_bytes())
+    magic, _, _, filetype, ncmds = struct.unpack_from('<IiiII', b, 0)
+    require(magic == 0xfeedfacf and filetype == 1, f'{obj}: not a 64-bit MH_OBJECT')
+    off = 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from('<II', b, off)
+        if cmd == 0x19:
+            for i in range(struct.unpack_from('<I', b, off + 64)[0]):
+                s = off + 72 + 80 * i
+                if b[s + 16:s + 32].rstrip(b'\0') == b'__TEXT' and b[s:s + 16].rstrip(b'\0') in (b'__cstring', b'__const'):
+                    b[s + 16:s + 32] = b'__DATA_CONST'.ljust(16, b'\0')
+        off += size
+    Path(obj).write_bytes(b)
+
+
+qbt_flags = ['-I', str(bt_src / 'include'), '-I', str(bt_src / 'src'), '-I', str(bt_src / 'shim'), '-I', str(bt_src / 'out/linux'),
+             '-Wno-sign-compare', '-Wno-unused-parameter', '-Wno-shadow']
+for src in ('src/qbt_core.c', 'src/qbt_linux.c', 'out/linux/btqca.c'):
+    obj = BT_OUT / (Path(src).stem + '.o')
+    compile_c(bt_src / src, obj, 'bsd/DEVELOPMENT/wuji_ufs.o.json', qbt_flags)
+    data_const_strings(obj)
+    input_objects.append(obj)
+for stem in ('Sm8850GeniUart', 'Sm8850Gcc'):
+    compile_c(ROOT / f'kits/wuji/Sm8850Platform/{stem}.c', OUT / f'{stem}.o')
+    input_objects.append(OUT / f'{stem}.o')
 compile_c(ROOT / 'kits/wuji/WujiBtCore.c', OUT / 'WujiBtCore.o')
-input_objects.append(OUT / 'WujiBtCore.o')
-compile_cpp(ROOT / 'kits/wuji/WujiBt.cpp', OUT / 'WujiBt.o')
-input_objects.append(OUT / 'WujiBt.o')
+compile_c(ROOT / 'kits/wuji/QcaBtFirmware.c', OUT / 'QcaBtFirmware.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
+compile_cpp(ROOT / 'kits/wuji/WujiBt.cpp', OUT / 'WujiBt.o', ['-I', str(bt_src / 'include')])
+input_objects += [OUT / 'WujiBtCore.o', OUT / 'QcaBtFirmware.o', OUT / 'WujiBt.o']
 # UniXNU-sheng's touch core (NvtTouchCore.c) on the GT9976N grid: TouchProbe.cpp's fingers.
 compile_c(ROOT / 'kits/wuji/WujiTouchCore.c', OUT / 'WujiTouchCore.o')
 input_objects.append(OUT / 'WujiTouchCore.o')
@@ -680,7 +732,7 @@ compile_c(ROOT / 'kits/wuji/WujiWifi.c', OUT / 'WujiWifi.o', 'bsd/DEVELOPMENT/wu
 compile_c(ROOT / 'kits/wuji/WujiWifiMhiFirmware.c', OUT / 'WujiWifiMhiFirmware.o')
 input_objects += [OUT / 'WujiWifi.o', OUT / 'WujiWifiMhiFirmware.o']
 if not gpu_objects:
-    for p in sorted((ROOT / 'kits/wuji/adreno').glob('ArmSmmu4K*.c')):
+    for p in sorted((ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c')):
         compile_c(p, OUT / (p.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json',
                   ('-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-missing-field-initializers'))
         input_objects.append(OUT / (p.stem + '.o'))
@@ -793,9 +845,9 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      USB_OUT / 'WujiQcomDwc3.o', usb_late])
 input_objects += [usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'WujiUsbXdci.o']
 print(f'USB device: {len(usb_bindings)} original AppleUSBXDCI bindings, {usb_vt} matches the original diversities')
-# Panel sleep (kits/wuji/WujiPower.cpp, wuji-f bit 0x20).
-compile_cpp(ROOT / 'kits/wuji/WujiPower.cpp', OUT / 'WujiPower.o')
-input_objects.append(OUT / 'WujiPower.o')
+# Panel standby (kits/wuji/WujiDisplayStandby.cpp, disp-standby=1/2): GopFramebuffer's display power hooks, as UniXNU-sheng PR #183.
+compile_cpp(ROOT / 'kits/wuji/WujiDisplayStandby.cpp', OUT / 'WujiDisplayStandby.o')
+input_objects.append(OUT / 'WujiDisplayStandby.o')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
@@ -818,7 +870,8 @@ sources = [
     keystore_source,
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
     aes_source, ROOT / 'drivers/SoftwareAES/OriginalAESABI.h', aes_probe, aes_fixture,
-    hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', ROOT / 'kits/wuji/WujiTouchCore.c', ROOT / 'kits/wuji/WujiBacklight.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
+    hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', ROOT / 'kits/wuji/WujiTouchCore.c', ROOT / 'kits/wuji/WujiBacklight.cpp',
+    ROOT / 'kits/wuji/WujiDisplayStandby.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
 ]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={source_name(p): sha(p) for p in sources},

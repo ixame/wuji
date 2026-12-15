@@ -36,10 +36,10 @@
 #include <arm/caches_internal.h>
 #include "WujiLog.h"
 #include "WujiDpu.h"
-#include "adreno/ArmSmmu4K.h"
-#include "adreno/ArmSmmu4KContext.h"
-#include "adreno/ArmSmmu4KProgram.h"
-#include "adreno/ArmSmmu4KMmio.h"
+#include "ArmSmmu4K.h"
+#include "ArmSmmu4KContext.h"
+#include "ArmSmmu4KProgram.h"
+#include "ArmSmmu4KMmio.h"
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
@@ -870,7 +870,7 @@ wuji_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t h)
 	const uint32_t tear0 = dpu_rd(intf_base + INTF_TEAR_LINE);
 	const uint32_t cur0 = dpu_rd(sc.pipes[0].rec + SC_CURRENT0);
 	sc_wr(sc.cb_off + 4u, SC_ACTLR);
-	sc.ctx = (ArmSmmu4KContextConfig){ &sc.tcfg, NULL, &sc.tables, NULL, id0, id2, asid, 0u, 0u, 0u };
+	sc.ctx = (ArmSmmu4KContextConfig){ &sc.tcfg, NULL, &sc.tables, NULL, id0, id2, asid, 0u, 0u, 0u, 0u };
 	ArmSmmu4KProgramResult prog;
 	st = ArmSmmu4KProgramDisabledContext(&sc.io, sc.bank, &sc.ctx, 1000u, &prog);
 	if (sc.kick) {

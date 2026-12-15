@@ -273,6 +273,8 @@ findings = [
   "native_legacy_display_late_probe starts the software AES provider (wuji_software_aes_probe) before the keystore probe, so AppleImage4 can finish on defaults.",
   "build-wuji-legacy-display-27.py no longer defines an empty boot_kthread_report_nth; the kernel provides it (0019).",
   "LegacyDisplaySupport27 uses the exact 24A446 request layout offsets and concrete stubs for optional GPU, DPU and trace hooks.",
+  "GopFramebuffer f39d82b (until the catalog pin moves past 2bb3503: --local-module driver:GopFramebuffer=<clone>) calls the display standby hooks sheng_display_standby_notify/wait_awake on setPowerState(0/1), on the blank transfer and before each flip; package/WujiDisplayStandby.cpp implements them as UniXNU-sheng PR #183 (same FSM and hook names), armed from native_legacy_display_late_probe after the backlight. disp-standby=2 (default when wuji-f has 0x20) is Stage 1C for the RM693A0: DCS 28/10 off and 11/29 on through the backlight's DSI0 command FIFO; disp-standby=1 audits only; Stage 1D (DISP_CC gating) is not ported on SM8850.",
+  "WujiPower.cpp and xnu patch 0061 (the request_power_change sniffer) are removed. WujiBacklight.cpp starts on backlight=1 (default 1; this kernel does not read PE_builtin_boot_args) and fills native_backlight_stats in sheng's layout, so BootLog prints the L / L path / L2 rows (st=4 published, xerr=0).",
 ]
 completion = [
   "The panel shows the console and the iPadOS UI at 1600x2560 without tearing or offset.",
@@ -379,7 +381,7 @@ configuration = [
   "arm64-sleep-hook.patch and platform-power-hook.patch provide the hooks ArmCpu and the boot-progress patch link against.",
 ]
 procedure = ["Record the regulators, battery gauge and charger from the vendor DTB."]
-findings = ["Sleep and watchdogd are disabled for bring-up; the hooks only satisfy link requirements."]
+findings = ["Sleep and watchdogd are disabled for bring-up; the hooks only satisfy link requirements.", "Panel standby follows GopFramebuffer's display power hooks (display area: WujiDisplayStandby.cpp, disp-standby=2); system sleep/wake darkening (sheng) is deferred until wuji has platform sleep."]
 completion = ["Battery level is reported and sleep and wake work."]
 limits = ["No power management is implemented."]
 next_action = ["Record the battery gauge and charger parts."]
