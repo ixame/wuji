@@ -42,6 +42,7 @@ void pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_
 int pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns);
 uint64_t pandora_gpu_timestamp(void);
 uint32_t pandora_gpu_chip_id(void);
+uint32_t pandora_gpu_coherent(void);
 int pandora_gpu_bo_import(int client, const uint64_t *pages, uint32_t n, void *ref, bool readonly,
     uint64_t *handle);
 void pandora_gpu_release_ref(void *ref);
@@ -52,6 +53,13 @@ void native_adreno_note_property_read(const char *key);
 
 #define PUDDING_GPU_OPEN_TYPE   0x4147u
 #define PUDDING_GPU_TUNNEL      0x4e544e4cu     /* 'NTNL' */
+/* The official display hand-off (drivers/Adreno740/NativeAdrenoPublish.cpp, drivers/GopFramebuffer/NativeGOPPresenter.cpp). */
+#define WUJI_HANDOFF_BASE       0x7000u
+#define WUJI_HANDOFF_LAST       0x7003u
+#define WUJI_SCANOUT_TYPE       0x5343u
+#define WUJI_HANDOFF_OPEN_TYPE  0x4148u
+extern "C" IOReturn native_gop_handoff_call(uint32_t op, task_t task, const void *in, size_t inSize, void *out, size_t outSize);
+extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
 #define PUDDING_GPU_PROBE       0xffffffffu
 #define PUDDING_GPU_SUBMIT16_BYTES (offsetof(NativeAdrenoAbiSubmit, buffers) + 16 * sizeof(NativeAdrenoAbiSubmitBuffer))
 #define PUDDING_GPU_TOKENS      4096u
@@ -90,6 +98,7 @@ class AGXDeviceUserClient : public IOUserClient {
 
 public:
 	int client_ = -1;
+	bool handoff_ = false;                      /* open type 0x4148: the display hand-off only, no GPU window */
 	task_t task_ = TASK_NULL;                   /* opening task: BoImport pins its pages */
 	IOMemoryDescriptor **views_ = nullptr;      /* per CPU-view token, kept until its last lease */
 
@@ -132,9 +141,20 @@ AGXDeviceUserClient::clientClose(void)
 
 /* TYPE is a token from BoCpuMap: the buffer's physical range (pool pages, wired for good). */
 IOReturn
-AGXDeviceUserClient::clientMemoryForType(UInt32 type, __unused IOOptionBits *options,
+AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
     IOMemoryDescriptor **memory)
 {
+	/* As the official NativeAdrenoPublish.cpp: memory type NativeAdrenoScanoutType is the writable firmware scanout of the
+	 * display hand-off (drivers/GopFramebuffer, fb-gpu=1), device memory never cached by the CPU. */
+	if (type == WUJI_SCANOUT_TYPE) {
+		IOMemoryDescriptor *scanout = native_gop_handoff_memory();   /* already retained for the caller */
+		if (scanout == nullptr || options == nullptr) {
+			return kIOReturnNotReady;
+		}
+		*memory = scanout;
+		*options = kIOMapAnywhere | kIOMapInhibitCache;
+		return kIOReturnSuccess;
+	}
 	uint64_t pa = 0, bytes = 0;
 	if (client_ < 0 || type < 1 || type > PUDDING_GPU_TOKENS ||
 	    pandora_gpu_token_phys(client_, type, &pa, &bytes)) {
@@ -192,7 +212,12 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 	}
 	switch (m) {
 	case NativeAdrenoMethodQuery: {
-		NativeAdrenoAbiParams p = { NativeAdrenoAbiVersion, 32, 36, NativeAdrenoParamsHostImport,
+		/* OwnedCoherent with WujiGpu's IO-coherent user mappings (pandora_gpu_coherent, boot-arg wuji-gpu-coherent): Turnip then
+		 * offers the HOST_CACHED|HOST_COHERENT memory type the official runtime's floor requires (wuji apfs-56: "no bundled Vulkan
+		 * device meets the runtime contract ... HOST_CACHED_BIT") and maps the CPU view copy-back, as the official driver's
+		 * ownedCoherent(). */
+		NativeAdrenoAbiParams p = { NativeAdrenoAbiVersion, 32, 36,
+			NativeAdrenoParamsHostImport | (pandora_gpu_coherent() ? NativeAdrenoParamsOwnedCoherent : 0u),
 			1ull << PUDDING_GPU_MAX_BO_SHIFT };
 		memcpy(out, &p, sizeof(p));
 		return kIOReturnSuccess;
@@ -425,7 +450,7 @@ IOReturn
 AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
 {
-	if (client_ < 0 || args->scalarInputCount || args->scalarOutputCount ||
+	if ((client_ < 0 && !handoff_) || args->scalarInputCount || args->scalarOutputCount ||
 	    args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr) {
 		return kIOReturnBadArgument;
 	}
@@ -442,6 +467,15 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			args->structureOutputSize = 0;
 			return kIOReturnSuccess;
 		}
+	}
+	/* The display hand-off, as the official runTimed: methods 0x7000 + the presenter's NGP_METHOD numbers go to
+	 * native_gop_handoff_call unchanged, without the GPU lock (a wait sleeps). */
+	if (m >= WUJI_HANDOFF_BASE && m <= WUJI_HANDOFF_LAST) {
+		return native_gop_handoff_call(m - WUJI_HANDOFF_BASE, current_task(), in, in_len, args->structureOutput,
+		           args->structureOutputSize);
+	}
+	if (handoff_) {
+		return kIOReturnUnsupported;
 	}
 	uint8_t out[sizeof(NativeAdrenoAbiMetadata)];
 	uint32_t out_len = args->structureOutputSize;
@@ -472,6 +506,49 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	return ret;
 }
 
+static char text_line[80];
+static char text_owner[20];
+static unsigned text_len;
+static unsigned text_lines;
+static volatile SInt32 text_busy;
+
+static void
+text_flush_locked(void)
+{
+	if (text_len && ++text_lines <= 256u) {
+		text_line[text_len] = 0;
+		uc_log("[PUGPU-TEXT] %s: %s", text_owner, text_line);
+	}
+	text_len = 0;
+}
+
+static void
+text_flush(void)
+{
+	while (!OSCompareAndSwap(0, 1, &text_busy)) {
+	}
+	text_flush_locked();
+	text_busy = 0;
+}
+
+static void
+text_mark(const char *owner, uint32_t v)
+{
+	while (!OSCompareAndSwap(0, 1, &text_busy)) {
+	}
+	if (v == 0x7fffu || v == 0x7ffeu || v < 0x7000u) {
+		text_flush_locked();
+		strlcpy(text_owner, owner, sizeof(text_owner));
+	} else if (text_len < 63u) {
+		char c = (char)(v & 0xffu);
+		text_line[text_len++] = (c >= 0x20 && c < 0x7f) ? c : '.';
+		if (text_len == 63u) {
+			text_flush_locked();
+		}
+	}
+	text_busy = 0;
+}
+
 /*
  * pudding_gpu_new_client with the official signature (drivers/Adreno740/NativeAdrenoAccelerator.cpp). LIMIT (gpu-metal-opens) is not
  * applied: pandora_gpu_open refuses once its client windows are taken.
@@ -489,12 +566,42 @@ native_adreno_new_user_client(IOService *provider, task_t owningTask, void *secu
 	 * stream (NativeAdrenoPublish.cpp), which would take a line per character. */
 	if ((type & 0xffff0000u) == 0x41470000u) {
 		static uint32_t mark_logs = 0;
-		if ((type & 0xffffu) < 0x7000u && ++mark_logs <= 128u) {
-			char mname[32];
-			proc_selfname(mname, sizeof(mname));
-			uc_log("[PUGPU-MARK] %s 0x%04x", mname, type & 0xffffu);
+		const uint32_t v = type & 0xffffu;
+		char mname[32];
+		proc_selfname(mname, sizeof(mname));
+		/* The plugin's text lines (NativeAdrenoUserTest.h streamText/streamText7: 0x7fff or 0x7ffe, then 0x7000 | each character, at
+		 * most 63): gathered and logged as one line when the next line or marker comes, or when it is full (wuji apfs-55: the render
+		 * server's "PUB no device" reason was dropped with the characters). */
+		text_mark(mname, v);
+		if (v < 0x7000u && ++mark_logs <= 128u) {
+			uc_log("[PUGPU-MARK] %s 0x%04x", mname, v);
 		}
 		return kIOReturnUnsupported;
+	}
+	text_flush();
+	/* Open type 0x4148 (official NativeAdrenoHandoffOpenType): a connection serving only the display hand-off; it takes no GPU window. */
+	if (type == WUJI_HANDOFF_OPEN_TYPE) {
+		AGXDeviceUserClient *h = OSTypeAlloc(AGXDeviceUserClient);
+		if (h == nullptr || !h->initWithTask(owningTask, securityID, type, properties)) {
+			if (h != nullptr) {
+				h->release();
+			}
+			return kIOReturnNoMemory;
+		}
+		h->handoff_ = true;
+		h->task_ = owningTask;
+		if (provider == nullptr || !h->attach(provider) || !h->start(provider)) {
+			if (provider != nullptr) {
+				h->detach(provider);
+			}
+			h->release();
+			return kIOReturnError;
+		}
+		char hname[32];
+		proc_selfname(hname, sizeof(hname));
+		uc_log("[PUGPU-UC] display hand-off connection opened by %s", hname);
+		*handler = h;
+		return kIOReturnSuccess;
 	}
 	if (type != PUDDING_GPU_OPEN_TYPE) {
 		return kIOReturnUnsupported;

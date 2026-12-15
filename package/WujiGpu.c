@@ -2148,11 +2148,27 @@ smmu_map(struct smmu_ctx *c, uint64_t iova, uint64_t pa, uint64_t bytes, unsigne
 
 /* PAGES, when given, holds the physical address of each 4K page (an imported buffer, patch 0187);
  * otherwise the range is PA onwards. A failure takes back the leaves this call wrote. */
+/* wuji: an extra smmu_map_pages permission bit. User buffers under IO coherence (NativeAdrenoParamsOwnedCoherent, which the
+ * official metal2vulkan runtime's floor requires as a HOST_VISIBLE|HOST_COHERENT|HOST_CACHED memory type): MAIR index 1
+ * (write-back, write-allocate) and inner shareable, as the official NativeAdrenoVm coherentMapping; the wuji DT's kgsl-smmu is
+ * dma-coherent. Everything else keeps index 0 (non-cacheable) outer shareable. */
+#define GPU_MAP_COHERENT 0x100u
+static uint32_t gpu_coherent = 1;   /* boot-arg wuji-gpu-coherent=0 turns it off */
+uint32_t pandora_gpu_coherent(void);
+uint32_t
+pandora_gpu_coherent(void)
+{
+	return gpu_coherent;
+}
+
 static bool
 smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *pages, uint64_t bytes,
     unsigned perm)
 {
 	uint64_t pool = c->tables.root_physical, attr = (1u << 11) | (1u << 10) | 3 | (2u << 8);
+	if (perm & GPU_MAP_COHERENT) {
+		attr = (attr & ~(3ull << 8)) | (3u << 8) | (1u << 2);
+	}
 	unsigned in = c->tcfg.input_bits, start = c->tables.start_level;
 	if (((iova | pa | bytes) & 0xfff) || !bytes || iova + bytes > (1ull << in) || !(perm & ArmSmmu4KRead)) {
 		return false;
@@ -3004,7 +3020,7 @@ pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
 	} else if (b->iova) {
 		err = EBUSY;
 	} else if (!smmu_map_pages(&gpu_smmu, iova, gpu_pool_pa + b->off, b->pages, b->bytes,
-	    ArmSmmu4KRead | ((perm & 2) && !b->readonly ? ArmSmmu4KWrite : 0))) {
+	    ArmSmmu4KRead | ((perm & 2) && !b->readonly ? ArmSmmu4KWrite : 0) | (gpu_coherent ? GPU_MAP_COHERENT : 0u))) {
 		err = EEXIST;
 	} else {
 		b->iova = iova;
@@ -4370,6 +4386,8 @@ pandora_gpu_init(void)
 		printf("[PUGPU]: disabled by boot-arg (level=%d)\n", level);
 		return;
 	}
+	(void)PE_parse_boot_argn("wuji-gpu-coherent", &gpu_coherent, sizeof(gpu_coherent));
+	printf("[PUGPU]: user buffers %s\n", gpu_coherent ? "IO coherent (write-back inner shareable)" : "non-cacheable");
 	/* wuji: the driver's large tables, kept out of __DATA (the 24A446 fileset layout has no room for them there). */
 	const vm_size_t t_bos = sizeof(struct gpu_bo) * GPU_MAX_BOS, t_ext = sizeof(uint64_t) * GPU_POOL_EXTENTS,
 	    t_hist = sizeof(struct gpu_hist) * GPU_HIST, t_freed = sizeof(struct gpu_freed) * GPU_FREED;
