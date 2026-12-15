@@ -76,7 +76,7 @@ def main():
     record = json.loads(recipe.read_text().strip().rstrip(','))
     package = (ROOT / 'kits/wuji').resolve()
     report = dict(ShengHidInput=dict(path=str(shengHid), revision=revision), IOHIDFamily=pins['IOHIDFamily']['commit'], objects={})
-    for source, flags in ((shengHid / 'NativeHidInput.cpp', ['-DNATIVE_HID_SOURCE_API=1']), (package / 'ButtonProbe.cpp', [])):
+    for source, flags in ((shengHid / 'NativeHidInput.cpp', ['-DNATIVE_HID_SOURCE_API=1']), (package / 'ButtonProbe.cpp', []), (package / 'TouchProbe.cpp', [])):
         output = OUT / (source.stem + '.o')
         output.unlink(missing_ok=True)
         command = drivers.compile_command(record, source, output, includes, extra + flags)

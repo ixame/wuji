@@ -522,6 +522,7 @@ void native_legacy_display_late_probe(void);
 extern void native_keystore_probe(void);
 extern "C" void wuji_software_aes_probe(void);   // SoftwareAesProbe.cpp
 extern "C" void sheng_buttons_probe(void);       // ButtonProbe.cpp
+extern "C" void wuji_touch_probe(void);          // TouchProbe.cpp
 extern "C" void native_hid_input_probe(void);     // HidInputProbe.cpp
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
 // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
@@ -604,6 +605,7 @@ void native_legacy_display_late_probe(void) {
     // As UniXNU-sheng: the buttons (ButtonProbe.cpp, buttons=1), then the HID device they report through (HidInputProbe.cpp,
     // offline-hid-input=1 offline-hid-home=1), which loads IOHIDFamily and waits up to 5 s for its IOHIDResource.
     sheng_buttons_probe();
+    wuji_touch_probe();
     native_hid_input_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");

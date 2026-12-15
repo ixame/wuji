@@ -581,7 +581,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      SRC / 'NativeHidInput.o', hid_late])
 hid_probe = ROOT / 'kits/wuji/HidInputProbe.cpp'
 compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
-input_objects = [hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o', SRC / 'ButtonProbe.o']
+input_objects = [hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o', SRC / 'ButtonProbe.o', SRC / 'TouchProbe.o']
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
@@ -606,7 +606,7 @@ sources = [
     keystore_source,
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
     aes_source, ROOT / 'drivers/SoftwareAES/OriginalAESABI.h', aes_probe, aes_fixture,
-    hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
+    hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
 ]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={source_name(p): sha(p) for p in sources},

@@ -1,0 +1,36 @@
+The firmware UFS context's one-to-one mapping (wuji-ufs-dma=3) for another device's DMA page: wuji's touch controller
+reaches memory through GPI DMA (streams 0x536, 0x523), matched to the same context.
+
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index 36a61ef..5b7d793 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -3288,3 +3288,28 @@ wuji_log_flush_emergency(void)
+ 		lck_mtx_unlock(&wuji_log_lock);
+ 	}
+ }
++
++/*
++ * 0055: another device's DMA page into the firmware's context for the UFS stream, one to one, as wuji-ufs-dma=3 maps the UFS
++ * data region: the touch controller's GPI DMA (streams 0x536, 0x523, matched to the UFS stream's context by the caller) reaches
++ * only what that stage-1 context maps. 0 when [pa, pa + len) maps one to one afterwards; why says what stopped it otherwise.
++ */
++int wuji_smmu_identity_map(uint64_t pa, uint64_t len, char *why, size_t why_size);
++int
++wuji_smmu_identity_map(uint64_t pa, uint64_t len, char *why, size_t why_size)
++{
++	char mapped[96] = "";
++	if (ufs_smmu_base == NULL || wuji_ufs.ctrl_pa == 0) {
++		snprintf(why, why_size, "no SMMU window or UFS list page");
++		return ENODEV;
++	}
++	if (ufs_smmu_fw_identity(pa, len, why, why_size)) {
++		return 0;
++	}
++	if (ufs_smmu_fw_map(pa, len, wuji_ufs.ctrl_pa, mapped, sizeof(mapped)) && ufs_smmu_fw_identity(pa, len, why, why_size)) {
++		return 0;
++	}
++	size_t used = strlen(why);
++	snprintf(why + used, why_size - used, "; %s", mapped);
++	return EIO;
++}

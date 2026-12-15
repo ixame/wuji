@@ -160,3 +160,40 @@ extern "C" void sheng_buttons_probe(void) {
     if (kernel_thread_start(buttonsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else fail(7, -12);
 }
+
+// One PMIC register through this EE's observer channel, for other wuji drivers (TouchProbe.cpp reads the touch avdd switch, PMH0110
+// GPIO 8). Only once the buttons thread has mapped the arbiter (stage 2 or later); -1 before, -2 for a PPID with no APID.
+extern "C" int wuji_spmi_read8(uint32_t ppid, uint8_t reg, uint8_t *value) {
+    if (native_buttons_stats[0] < 2 || !gObs.va || !gMap.va) return -1;
+    const int apid = findApid(ppid, (uint32_t)native_buttons_stats[7]);
+    if (apid < 0) return -2;
+    return br_read8(gObs.va, &gArb, apid, reg, value);
+}
+
+// One PMIC register written, as data-a-live's pandora_spmi_write (xnu/patches/0252) does on this SoC: Linux spmi-pmic-arb
+// pmic_arb_write_cmd on v8, the read-write channel "chnls" 0x0c900000 + 0x200 * APID (not v7's 0x1000), WDATA0 +0x10, the command
+// at +0 (EXT_WRITEL, opcode 0: register << 4, byte count - 1), STATUS +0x08 bit 0 done, bits 1-6 failure. Only for a peripheral
+// whose write owner is this EE, as Linux checks. -1 before the arbiter is mapped, -2 no APID, -3 not ours, -4 no mapping,
+// -5 failed, -6 timeout.
+extern "C" int wuji_spmi_write8(uint32_t ppid, uint8_t reg, uint8_t value) {
+    if (native_buttons_stats[0] < 2 || !gObs.va || !gMap.va || !gOwner.va) return -1;
+    const int apid = findApid(ppid, (uint32_t)native_buttons_stats[7]);
+    if (apid < 0) return -2;
+    if ((gOwner.va[apid] & 7u) != gArb.ee) return -3;
+    const uint64_t pa = 0x0c900000ull + 0x200ull * (uint64_t)apid;
+    Window page{};
+    if (!mapWindow(page, pa & ~0xfffull, 0x1000)) return -4;
+    volatile uint32_t *ch = page.va + (pa & 0xfffu) / 4;
+    ch[0x10 / 4] = value;
+    __asm__ volatile("dmb oshst" ::: "memory");
+    ch[0] = ((uint32_t)reg << 4) | 0u;
+    __asm__ volatile("dsb osh" ::: "memory");
+    int rc = -6;
+    for (unsigned i = 0; i < 1000; ++i) {
+        const uint32_t st = ch[0x08 / 4];
+        if (st & 1u) {rc = (st & 0x7eu) ? -5 : 0; break;}
+        IODelay(1);
+    }
+    page.map->release();
+    return rc;
+}
