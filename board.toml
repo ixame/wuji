@@ -84,7 +84,7 @@ lba_bytes = 4096
 
 [payload]
 volume = "WUJIESP"
-size_mib = 128
+size_mib = 144   # b11b: AppSync runtime in the GPU addon (payload files 132 MiB at 128); sheng sets 176
 loader = "firmware"
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
@@ -110,11 +110,17 @@ skip_setup_args = ["--no-auto-dim", "--build=24A446"]
 # (WUJI_F_THERMAL_LEVEL: AppleSMCSensorDispatcher's mTPL for thermalmonitord, capped at 30). Control B from the same image:
 # 0x5a200af (thermal level only). Fallbacks: retention fails -> clear 0x400000; thermal fails -> clear 0x800000; both -> 0x52200af.
 # The line stays 991 of 1000 bytes. The low-battery guard (WujiBattery.cpp) has no bit.
+# b11b (USB to Mac + AppSync): wuji-f 0x25a201ae = b10's 0x52200af with the USB CDC console 0x1 off and XDCI 0x100 on (Apple's USB
+# device stack: lockdownd pairing, installation_proxy; 0x1 and 0x100 drive the one controller, WujiUsbXdci.cpp refuses both), plus
+# 0x20000000 WUJI_F_APPSYNC (patches 0075/0076: sheng's AppSync runtime mounts and user trust; sheng's appsync=1) and 0x800000
+# (reserved for the b11a thermal level; no reader in this tree, inert here), 0x400000 (b11a core retention) off. wuji-autoreset=900
+# instead of 600 (pairing and the install need the time). 992 of 1000 bytes. Console back for the next boot: 0x25a200af (0x1 on,
+# 0x100 off; installed apps stay trusted while 0x20000000 is set). AppSync off: clear 0x20000000 (0x5a201ae).
 # wuji-f 0x2000000 (WUJI_F_CPU_STATIC_FLOOR, patch 0056, perf B1) is the CPU floor off switch: set it to go back to the static
 # floors 11 / 8 without touch boost. Unset here; no other code reads the bit (porting.toml configuration findings).
 # The one boot after a platform seed change (scripts/wuji-seed.sh --reset) builds from these arguments without log-audio=1 and
 # offline-hid-auto-home=200, plus data-reset=1, sheng-rerun-migration=1 and wuji-autoreset=1500 (991 bytes); not kept here.
-kernel_args = ["-v", "serial=3", "debug=0x14e", "native-source-storage=1", "native-ufs-root=1", "log=1", "data-persist=2", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "vsync=120", "vsync-fixed=1", "owner-dataprotect=1", "pandora_cpu=2", "wuji-ufs-dma=3", "smp=1", "armcpu-spi-ipi=1", "armcpu-ipi-clearpend=1", "wuji-clear-sigp=1", "armcpu-idle-latency-us=50", "disable-watchdogd=1", "lite=1", "owner-staged-apps=1", "disable-jobs=com.apple.cameracaptured", "log-sys=1", "log-audio=1", "wuji-autoreset=600", "wuji-snapshot-exits=0", "buttons=1", "offline-hid-input=1", "offline-hid-home=1", "offline-hid-auto-home=200", "wuji-touch=2", "touch-hid=1", "pudding_gpu=15", "wuji-gpu-metal=1", "gpu-addon=1", "fb-gpu=1", "fb-bgra=1", "pandora_gpu_perf=9", "wuji-vmm-hide=1", "wuji-battery=2", "no-lc=1", "wuji-f=0x5a200af"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "native-source-storage=1", "native-ufs-root=1", "log=1", "data-persist=2", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "vsync=120", "vsync-fixed=1", "owner-dataprotect=1", "pandora_cpu=2", "wuji-ufs-dma=3", "smp=1", "armcpu-spi-ipi=1", "armcpu-ipi-clearpend=1", "wuji-clear-sigp=1", "armcpu-idle-latency-us=50", "disable-watchdogd=1", "lite=1", "owner-staged-apps=1", "disable-jobs=com.apple.cameracaptured", "log-sys=1", "log-audio=1", "wuji-autoreset=900", "wuji-snapshot-exits=0", "buttons=1", "offline-hid-input=1", "offline-hid-home=1", "offline-hid-auto-home=200", "wuji-touch=2", "touch-hid=1", "pudding_gpu=15", "wuji-gpu-metal=1", "gpu-addon=1", "fb-gpu=1", "fb-bgra=1", "pandora_gpu_perf=9", "wuji-vmm-hide=1", "wuji-battery=2", "no-lc=1", "wuji-f=0x25a201ae"]
 
 # The payload.runtime audio keys as UniXNU-sheng sets them (board.toml:71-73). wuji still builds its GPU addon and owner trust by
 # hand (WUJI_GPU_ADDON), so the table stays off (runtime.prepare skips it); scripts/stage-audio-runtime.py runs this same path
@@ -132,6 +138,12 @@ audio_system_plugins = []   # wuji: union overlay keeps the OS copy visible; a s
 # (wuji-f 0x80). The Apple binaries come from the OS image at staging time and never enter git.
 bluetooth_tool = "scripts/build-bluetooth-userspace.py"
 bluetooth_target = "ios27"
+# AppSync as sheng sets it (board.toml:82): build-boot-runtime.py runs UniXNU scripts/appsync/build.py against the mounted OS image
+# (owner-signed copies of installd, backboardd, MobileInstallationHelperService and SpringBoard, each pinned by SHA-256 and loading
+# UniXNUAppSync.dylib; the ldid signer library; unixnu-appinst) and adds their hashes to the owner trust. With the table off,
+# scripts/stage-appsync-runtime.py runs that path on wuji's hand-built addon; patches 0075/0076 mount it and trust user apps
+# (wuji-f 0x20000000 instead of sheng's appsync=1). The Apple binaries come from the OS image at staging time and never enter git.
+appsync = true
 # payload.runtime.launchd_job_environment (sheng sets it for iconservicesagent, board.toml:84-86) is unset: the audiomxd
 # MallocStackLogging=lite measurement (scratchpad amxd-measure.md) is over, so the merged cache carries no job environment.
 

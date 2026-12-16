@@ -12,6 +12,9 @@
 // Sub-options, only looked at with WUJI_F_XDCI set (bits no other wuji-f user defines; only these macros name them):
 #define WUJI_F_XDCI_DRY       0x00000200u   // checks only: the inherit test and the SMMU plan are logged, nothing is written
 #define WUJI_F_XDCI_UTMI      0x00000800u   // dwc3_qcom_select_utmi_clk before Apple's reset (no PIPE clock without the QMP PHY)
+// Read by the kernel patches only (0075 runtime mounts, 0076 user trust; they use the literal, as 0071 does for 0x80): UniXNU-sheng's
+// AppSync runtime, sheng's appsync=1. Installing from a Mac needs WUJI_F_XDCI too (installation_proxy over lockdownd).
+#define WUJI_F_APPSYNC        0x20000000u
 
 #ifdef __cplusplus
 extern "C" {

@@ -44,7 +44,7 @@ findings = [
   "board.toml no longer sets [adt.chosen.u32] ephemeral-storage (shared-iPad storage paths; see storage, 0031).",
   "board.toml kernel_args set wuji-ufs-dma=3 (map the 128 KiB UFS buffer into the firmware SMMU context, see storage); earlier wuji-ufs-dma=1 (128 KiB UFS data only where the firmware SMMU context maps it one to one, see storage).",
   "board.toml kernel_args add smp=1, armcpu-spi-ipi=1, armcpu-ipi-clearpend=1 and wuji-clear-sigp=1, without armcpu-self-ipi (see cpu); the payload changes without a kernel rebuild.",
-  "Feature gates: the kernel command line is full and wuji's XNU does not read PE_builtin_boot_args, so board features are bits of one argument, wuji-f (defines in package/*.h and the device patches; a bit freed by a removed out-of-tree set is reused only after a grep shows no reader), instead of the official per-feature arguments. Mapping to the official names: 0x1 USB serial console (QcomXnuUsbDebug-style CDC ACM), 0x100 XDCI with Apple's USB stack (usb=), 0x2 Wi-Fi milestones (wifi=), 0x10000/0x20000 Wi-Fi survey-only/own SMMU context and SBL, 0x4 audio (audio=), 0x400 tone, 0x40000 audio look mode, 0x8 display survey and 0x80000 DPU scanout (dpu=, dpu-scanout=), 0x20 panel standby (disp-standby=2), 0x40 sensors, 0x80 Bluetooth (bluetooth=1), 0x8000 read-only UI census, 0x2000000 WUJI_F_CPU_STATIC_FLOOR (0056, perf B1: turns the activity-following CPU floors off and restores the static floors 11 / 8 with no touch boost; unset by default; the former sleep sub-bit WUJI_F_SLEEP_NO_SLEEP_IN, which left the tree with the sleep test, and no other code reads it), 0x1000000 WUJI_F_AUDIO_SPEAKERS (b10: the audio service with the speakers and no boot tone; clear = dry; the sleep test's former dry-run bit), 0x40000000 WUJI_F_WIFI_POLL_1MS (b10 P7 off switch, unset) and 0x80000000 WUJI_F_GPU_BW_LOW (b10 P8 off switch, unset); both were GPU experiment bits of another worktree and nothing in this tree read them. b11 (bit map checked by grep over package/*.h, every wuji-f reader and the device patches): 0x400000 WUJI_F_CPU_RETENTION (0074, P6 core retention on cpus 1-5; unset = WFI as before), 0x800000 WUJI_F_THERMAL_LEVEL (package/WujiThermalLevel.h, the thermal pressure level for thermalmonitord), 0x20000000 reserved for AppSync (replaces sheng's appsync=1) and 0x10000000 reserved for the microphone; 0x8000000 stays free (the low-battery guard needs no bit) and 0x10 is kept back. Like b10's, these were bits of the out-of-tree realign-gpu DCVS set (wuji-wifi WujiGpuPerf.h: 0x400000 GPU_NO_SERIAL, 0x800000 GPU_NO_FAST, 0x8000000 GPU_NO_IRQ, 0x10000000 GPU_DCVS), which must move to other bits if it is ever revived. With them the word is nearly full: the next feature needs a reclaimed investigation bit (0x200, 0x1000, 0x10000, 0x8000) or a second word. Patch numbers: 0074 P6 core retention, 0075 and 0076 reserved for sheng's AppSync runtime and user trust, 0077 the thermal look's cache. A fallback value is the current word OR the bit (0x52200af | 0x40000000 = 0x452200af, | 0x80000000 = 0x852200af). backlight and disp-standby default on in code. The f4c38b8 test set is wuji-f=0x000a1 (USB console, standby, Bluetooth).",
+  "Feature gates: the kernel command line is full and wuji's XNU does not read PE_builtin_boot_args, so board features are bits of one argument, wuji-f (defines in package/*.h and the device patches; a bit freed by a removed out-of-tree set is reused only after a grep shows no reader), instead of the official per-feature arguments. Mapping to the official names: 0x1 USB serial console (QcomXnuUsbDebug-style CDC ACM), 0x100 XDCI with Apple's USB stack (usb=), 0x2 Wi-Fi milestones (wifi=), 0x10000/0x20000 Wi-Fi survey-only/own SMMU context and SBL, 0x4 audio (audio=), 0x400 tone, 0x40000 audio look mode, 0x8 display survey and 0x80000 DPU scanout (dpu=, dpu-scanout=), 0x20 panel standby (disp-standby=2), 0x40 sensors, 0x80 Bluetooth (bluetooth=1), 0x8000 read-only UI census, 0x2000000 WUJI_F_CPU_STATIC_FLOOR (0056, perf B1: turns the activity-following CPU floors off and restores the static floors 11 / 8 with no touch boost; unset by default; the former sleep sub-bit WUJI_F_SLEEP_NO_SLEEP_IN, which left the tree with the sleep test, and no other code reads it), 0x1000000 WUJI_F_AUDIO_SPEAKERS (b10: the audio service with the speakers and no boot tone; clear = dry; the sleep test's former dry-run bit), 0x40000000 WUJI_F_WIFI_POLL_1MS (b10 P7 off switch, unset) and 0x80000000 WUJI_F_GPU_BW_LOW (b10 P8 off switch, unset); both were GPU experiment bits of another worktree and nothing in this tree read them. b11 (bit map checked by grep over package/*.h, every wuji-f reader and the device patches): 0x400000 WUJI_F_CPU_RETENTION (0074, P6 core retention on cpus 1-5; unset = WFI as before), 0x800000 WUJI_F_THERMAL_LEVEL (package/WujiThermalLevel.h, the thermal pressure level for thermalmonitord), 0x20000000 WUJI_F_APPSYNC (b11b, patches 0075/0076: UniXNU-sheng's AppSync runtime mounts and user-app trust; replaces sheng's appsync=1) and 0x10000000 reserved for the microphone; 0x8000000 stays free (the low-battery guard needs no bit) and 0x10 is kept back. Like b10's, these were bits of the out-of-tree realign-gpu DCVS set (wuji-wifi WujiGpuPerf.h: 0x400000 GPU_NO_SERIAL, 0x800000 GPU_NO_FAST, 0x8000000 GPU_NO_IRQ, 0x10000000 GPU_DCVS), which must move to other bits if it is ever revived. With them the word is nearly full: the next feature needs a reclaimed investigation bit (0x200, 0x1000, 0x10000, 0x8000) or a second word. Patch numbers: 0074 P6 core retention, 0075 and 0076 reserved for sheng's AppSync runtime and user trust, 0077 the thermal look's cache. A fallback value is the current word OR the bit (0x52200af | 0x40000000 = 0x452200af, | 0x80000000 = 0x852200af). backlight and disp-standby default on in code. The f4c38b8 test set is wuji-f=0x000a1 (USB console, standby, Bluetooth).",
 ]
 completion = [
   "unixnu fetch resolves every source pin and scripts/package.sh --check passes for ipados-27.0.1-24A446.",
@@ -487,6 +487,44 @@ evidence = [
 ]
 
 [[area]]
+id = "appsync"
+status = "implemented"
+components = ["AppSync"]
+paths = ["patches/xnu-12377/0075-sheng-appsync-runtime.patch", "patches/xnu-12377/0076-sheng-appsync-user-trust.patch", "scripts/stage-appsync-runtime.py", "package/WujiUsbXdci.h"]
+inputs = [
+  "UniXNU scripts/appsync (AppSync Unified 235aca6 port, GPL-3.0-or-later): UniXNUAppSync.dylib (AppSync.m, Signing.m, BacklightMode.m), libunixnu-ldid.dylib from the ldid/OpenSSL/libplist sources pinned in signer-sources.json, unixnu-appinst.",
+  "The 24A446 installd, backboardd, MobileInstallationHelperService and SpringBoard, read from the OS image at staging time; build.py refuses any whose SHA-256 differs from its pins (they match wuji's image). Never in git.",
+  "USB device mode: wuji-f 0x100 (WujiUsbXdci.cpp + WujiQcomDwc3.cpp with Apple's USB stack); lockdownd pairing and installation_proxy.",
+]
+configuration = [
+  "wuji-f 0x20000000 (WUJI_F_APPSYNC) replaces sheng's appsync=1 in the runtime mounts (0075) and the four trust sites (0076); payload.runtime.appsync = true documents sheng's key with the table off.",
+  "scripts/stage-appsync-runtime.py runs build-boot-runtime.py's AppSync path (465-481, trust 560-583) on wuji's hand-built addon, after stage-bluetooth-runtime.py and stage-launchd-environment.py.",
+  "The b11b test set is wuji-f=0x25a201ae (0x1 off, 0x100 on) with wuji-autoreset=900; the USB console (0x1) and XDCI (0x100) exclude each other.",
+]
+procedure = [
+  "Mac: idevicepair pair (tap Trust), idevicepair validate, then ideviceinstaller -i App.ipa (unsigned or fakesigned, decrypted arm64); the app appears on the Home Screen and launches.",
+]
+findings = [
+  "The SHA-256 of the four 24A446 executables in wuji's OS image equals UniXNU scripts/appsync/build.py PINS (b11 design check), so build.py runs unchanged.",
+  "wuji's 0059 (wuji-vmm-hide=1: backboardd reads vmm-present 0) and BacklightMode.m (initBLControl: 3 -> 1) choose the same physical backlight control; with both, BacklightMode.m sees mode 1 and changes nothing. 0059 stays (it works without AppSync).",
+]
+completion = [
+  "An unsigned IPA installs from the Mac, launches, stays up, and is still installed and launchable after a reboot with the bit set.",
+]
+limits = [
+  "Not booted on wuji. apfs-104 proved pairing with wuji-f 0x100 alone; b11b is the first 0x100 boot next to Wi-Fi, Bluetooth and audio.",
+  "With 0x100 the USB console is off: evidence comes from BootLog on UFS and idevicesyslog on the Mac.",
+  "FairPlay-encrypted (App Store) apps do not run. Apps installed through AppSync fail to launch on boots without 0x20000000 (no trust), and work again when it is back.",
+]
+next_action = [
+  "Boot b11b: pair, validate, install the test IPA, launch; then re-check the installed app on a console boot (0x25a200af).",
+]
+evidence = [
+  { kind = "source", reference = "patches/xnu-12377/0075-sheng-appsync-runtime.patch", result = "sheng 639d6a0 runtime mounts, gate wuji-f 0x20000000." },
+  { kind = "source", reference = "patches/xnu-12377/0076-sheng-appsync-user-trust.patch", result = "sheng 639d6a0 user trust (ubc_cs_blob_add registration, exec platform clear), gate wuji-f 0x20000000." },
+]
+
+[[area]]
 id = "cellular"
 status = "planned"
 components = []
@@ -632,7 +670,7 @@ inputs = [
 configuration = [
   "CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y; CONFIG_XNU_CRYPTO_BOOTSTRAP = source.",
   "[os_overrides.\"ipados-27.0.1-24A446\".kernel.prelink] roots without com.apple.filesystems.apfs; regression_policy = scripts/policies/ipados-27.0.1-24A446/wuji-prelink-regression.json.",
-  "[payload] size_mib = 128; [payload.adt] unique_chip_id = required.",
+  "[payload] size_mib = 144 (128 until b11b: the AppSync runtime brought the payload files to 132 MiB; sheng sets 176); [payload.adt] unique_chip_id = required.",
   "Patches 0004 (the official 24A446 kernel stack alignment and _unixnu_kernel_stack_shift) and 0010 (Darwin 26 ABI after UniXNU-sheng: psa_from_darwin26, security.mac.lockdown_mode_state_public, 16K dyld pager on the 4K kernel, IOUserClient2022, hw.pagesize sandbox exemption, wuji-exit: process exit log).",
   "0009 seeds five skip-setup plists, disabled.plist and disabled.migrated, and sets commpage dyld_flags |= 8 to skip libignition.",
 ]
