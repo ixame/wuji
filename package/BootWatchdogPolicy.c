@@ -41,7 +41,9 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const")))=
  // Advice and statistics services with nothing to advise on here (untagged-3f2bd680: PerfPowerServices alone held 1.8 of 7 CPUs while it
  // wrote its power database, BackgroundShortcutRunner 0.3 to 0.5 all boot, duetexpertd 0.17 in Safari). Temporarily disabled to measure.
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
- "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
+ // wuji: siriactionsd stays enabled. It alone serves com.apple.siri.VoiceShortcuts.xpc; without it every AppIntent control (Camera's
+ // Lock Screen / Control Center button) traps in WidgetKit ControlAction.init (apfs-130: LauncherControlExtension x3).
+ "com.apple.siriknowledged,com.apple.duetexpertd,com.apple.modelcatalogd,"
  // wuji: fskitd (user-space file systems for external drives) exits with status 1 at once and launchd starts it again every 10 s.
  "com.apple.filesystems.fskitd";
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,

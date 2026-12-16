@@ -65,3 +65,4 @@ arm64-sleep-hook.patch
 0069-wuji-audio-quiesce.patch
 0070-wuji-audio-stale-bundle.patch
 0071-sheng-bluetooth-runtime.patch
+0072-sheng-vmwait-dyld-pager-source-release.patch
