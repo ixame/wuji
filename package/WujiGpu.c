@@ -1235,19 +1235,115 @@ gpu_level5(void)
 #define HFI_H2F_MSG_TABLE         15u
 #define HFI_TABLE_GPU_PERF        1u
 
-/* Phone DT qcom,gpu-pwrlevels-1 (speed-bin 0xfc; Android lists exactly these 18 frequencies),
- * ascending, with qcom,level; and qcom,gmu@3d37000 qcom,gmu-freq-table. */
-static const struct { uint32_t hz, level; } gpu_opps[] = {
-	{ 160000000, 0x32 }, { 191000000, 0x33 }, { 222000000, 0x34 }, { 282000000, 0x36 },
-	{ 342000000, 0x38 }, { 382000000, 0x3c }, { 422000000, 0x40 }, { 461000000, 0x4c },
-	{ 500000000, 0x50 }, { 578000000, 0x80 }, { 646000000, 0x90 }, { 726000000, 0xc0 },
-	{ 826000000, 0xe0 }, { 902000000, 0x100 }, { 1000000000, 0x180 }, { 1050000000, 0x1a0 },
-	{ 1100000000, 0x1b0 }, { 1200000000, 0x1c0 },
-}, gmu_opps[] = {
+/*
+ * GPU levels, ascending, from the tablet DT qcom,gpu-pwrlevels-1 (speed bin 0xfc; bin 0x111 has the same levels plus 0x1c4):
+ * frequency, qcom,level (RPMh gfx corner), qcom,acd-level (0 = none), qcom,bus-freq and qcom,bus-min (indices into
+ * gpu_ddr_kbps). The GMU levels are qcom,gmu@3d37000 qcom,gmu-freq-table.
+ *
+ * wuji (gpu-hyper): two profiles, picked once per boot by gpu_table_pick() before the perf table is sent. The default build is
+ * legacy (WUJI_GPU_VARIANT 0): the full kgsl profile (variant 7) reset apfs-135 at a fixed 500 MHz; see the bisect note below.
+ *  - "kgsl" (variant 7): the table shaped as UniXNU's ios-hyper sends it on the same SoC (drivers/board/adreno_gen8.c gpu_speeds /
+ *    gmu_speeds, APSL-2.0; it runs Adreno 840 from 160 to 1050 MHz): at most 16 GX entries with "off" (KGSL's legacy gx_votes[16];
+ *    191, 282 and 461 MHz left out, as there) and two GMU levels, 475 MHz at 0x38 and 700 MHz at 0x80 (cx_votes[4] of
+ *    a6xx_hfi.h holds off + 3; official UniXNU-myron, same SoC, also sends off + 475 + 700). The ACV BCM votes perfmode only from
+ *    10687500 KBps up (ios-hyper bus_table_fill / upstream a8xx perfmode_bw), instead of on every level.
+ *  - "legacy" (wuji-f WUJI_F_GPU_LEGACY_TABLE): the 18 levels + off and the DT's four GMU levels + off, ACV perfmode on every
+ *    level, exactly as before (apfs-93..b11b), for rollback.
+ * pandora_gpu_perf (the fixed level) keeps its legacy meaning in both profiles (9 = 500 MHz): gpu_perf_from_legacy() takes the
+ * highest level of the active table at or under that frequency.
+ */
+struct gpu_opp { uint32_t hz, level, acd; uint8_t bw, bw_min; };
+static const struct gpu_opp gpu_opps_legacy[] __attribute__((section("__DATA_CONST,__const"))) = {
+	{ 160000000, 0x32, 0, 1, 1 }, { 191000000, 0x33, 0, 1, 1 }, { 222000000, 0x34, 0, 1, 1 },
+	{ 282000000, 0x36, 0xca2e5ffd, 2, 1 }, { 342000000, 0x38, 0xe22a5ffd, 2, 1 }, { 382000000, 0x3c, 0xa22c5ffd, 2, 1 },
+	{ 422000000, 0x40, 0xa22c5ffd, 3, 2 }, { 461000000, 0x4c, 0xe82e5ffd, 3, 2 }, { 500000000, 0x50, 0xe82c5ffd, 3, 2 },
+	{ 578000000, 0x80, 0xc02c5ffd, 3, 3 }, { 646000000, 0x90, 0xc02c5ffd, 5, 3 }, { 726000000, 0xc0, 0x882f5ffd, 5, 5 },
+	{ 826000000, 0xe0, 0xa82c5ffd, 7, 6 }, { 902000000, 0x100, 0xa82b5ffd, 7, 6 }, { 1000000000, 0x180, 0x882a5ffd, 9, 8 },
+	{ 1050000000, 0x1a0, 0x88295ffd, 9, 8 }, { 1100000000, 0x1b0, 0x88295ffd, 11, 10 }, { 1200000000, 0x1c0, 0xa02e5ffd, 11, 11 },
+};
+/* gpu-hyper: adapted from ios-hyper drivers/board/adreno_gen8.c gpu_speeds[] (APSL-2.0, from dada's hakios Adreno driver):
+ * bin 0xfc's levels without 191, 282 and 461 MHz, so 15 levels + off fit KGSL's 16. Indices: 1 160, 2 222, 3 342, 4 382,
+ * 5 422, 6 500, 7 578, 8 646, 9 726, 10 826, 11 902, 12 1000, 13 1050, 14 1100, 15 1200 MHz. */
+static const struct gpu_opp gpu_opps_kgsl[] __attribute__((section("__DATA_CONST,__const"))) = {
+	{ 160000000, 0x32, 0, 1, 1 }, { 222000000, 0x34, 0, 1, 1 }, { 342000000, 0x38, 0xe22a5ffd, 2, 1 },
+	{ 382000000, 0x3c, 0xa22c5ffd, 2, 1 }, { 422000000, 0x40, 0xa22c5ffd, 3, 2 }, { 500000000, 0x50, 0xe82c5ffd, 3, 2 },
+	{ 578000000, 0x80, 0xc02c5ffd, 3, 3 }, { 646000000, 0x90, 0xc02c5ffd, 5, 3 }, { 726000000, 0xc0, 0x882f5ffd, 5, 5 },
+	{ 826000000, 0xe0, 0xa82c5ffd, 7, 6 }, { 902000000, 0x100, 0xa82b5ffd, 7, 6 }, { 1000000000, 0x180, 0x882a5ffd, 9, 8 },
+	{ 1050000000, 0x1a0, 0x88295ffd, 9, 8 }, { 1100000000, 0x1b0, 0x88295ffd, 11, 10 }, { 1200000000, 0x1c0, 0xa02e5ffd, 11, 11 },
+};
+struct gmu_opp { uint32_t hz, level; };
+static const struct gmu_opp gmu_opps_legacy[] __attribute__((section("__DATA_CONST,__const"))) = {
 	{ 475000000, 0x38 }, { 575000000, 0x40 }, { 700000000, 0x80 }, { 750000000, 0x100 },
 };
-#define NGPU (1 + sizeof(gpu_opps) / sizeof(gpu_opps[0]))      /* with the "off" level */
-#define NGMU (1 + sizeof(gmu_opps) / sizeof(gmu_opps[0]))
+/* gpu-hyper: ios-hyper gmu_speeds[] (APSL-2.0) and UniXNU-myron mhf_gmu_levels: off + 475 + 700 MHz. */
+static const struct gmu_opp gmu_opps_kgsl[] __attribute__((section("__DATA_CONST,__const"))) = {
+	{ 475000000, 0x38 }, { 700000000, 0x80 },
+};
+#define GPU_NLEGACY ((uint32_t)(sizeof(gpu_opps_legacy) / sizeof(gpu_opps_legacy[0])))
+#define GPU_NKGSL   ((uint32_t)(sizeof(gpu_opps_kgsl) / sizeof(gpu_opps_kgsl[0])))
+#define NGPU_MAX    (1 + GPU_NLEGACY)     /* with the "off" level */
+#define NGMU_MAX    (1 + (uint32_t)(sizeof(gmu_opps_legacy) / sizeof(gmu_opps_legacy[0])))
+_Static_assert(GPU_NKGSL + 1 <= 16, "KGSL: at most 16 GX entries with off");
+_Static_assert(sizeof(gmu_opps_kgsl) / sizeof(gmu_opps_kgsl[0]) + 1 <= 4, "a6xx_hfi.h cx_votes[4]");
+#define WUJI_F_GPU_GOV          0x00000010u   /* gpu-hyper: the governor (no pandora_gpu_perf) or the step test (with it) */
+#define WUJI_F_GPU_LEGACY_TABLE 0x08000000u   /* gpu-hyper: the 18+off / 4+off table and the old behaviour (rollback) */
+static const char gpu_wuji_f_arg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-f";
+/*
+ * gpu-hyper bisect (apfs-135: the full kgsl profile reset at a fixed 500 MHz after ~165 s, the legacy control ran 600 s): the
+ * profile is built from three independent parts chosen at compile time, WUJI_GPU_VARIANT (default 0 = legacy, as before):
+ *   1  ACV perfmode only from 10687500 KBps (else every level)
+ *   2  GMU levels off + 475 + 700 (else the DT's four)
+ *   4  the 15-level GPU table (else the 18 levels)
+ * 7 is the apfs-135 kgsl profile. wuji-f 0x8000000 forces 0 whatever was built.
+ */
+#ifndef WUJI_GPU_VARIANT
+#define WUJI_GPU_VARIANT 0u
+#endif
+#define GPU_VAR_ACV  1u
+#define GPU_VAR_GMU2 2u
+#define GPU_VAR_GX15 4u
+static const struct gpu_opp *gpu_opps = (WUJI_GPU_VARIANT & GPU_VAR_GX15) ? gpu_opps_kgsl : gpu_opps_legacy;
+static const struct gmu_opp *gmu_opps = (WUJI_GPU_VARIANT & GPU_VAR_GMU2) ? gmu_opps_kgsl : gmu_opps_legacy;
+static uint32_t gpu_ngpu = (WUJI_GPU_VARIANT & GPU_VAR_GX15) ? 1 + GPU_NKGSL : NGPU_MAX;
+static uint32_t gpu_ngmu = (WUJI_GPU_VARIANT & GPU_VAR_GMU2) ? 3 : NGMU_MAX, gpu_wf;
+static uint32_t gpu_variant = WUJI_GPU_VARIANT;
+static bool gpu_legacy;     /* wuji-f 0x8000000: everything as before, the governor bit ignored */
+#define NGPU gpu_ngpu      /* with the "off" level */
+#define NGMU gpu_ngmu
+
+static void
+gpu_table_pick(void)
+{
+	static bool picked;
+	if (picked) return;
+	picked = true;
+	(void)PE_parse_boot_argn(gpu_wuji_f_arg, &gpu_wf, sizeof(gpu_wf));
+	gpu_legacy = (gpu_wf & WUJI_F_GPU_LEGACY_TABLE) != 0;
+	if (gpu_legacy) {
+		gpu_variant = 0;
+		gpu_opps = gpu_opps_legacy;
+		gmu_opps = gmu_opps_legacy;
+		gpu_ngpu = NGPU_MAX;
+		gpu_ngmu = NGMU_MAX;
+	}
+	GPU_LOG("[PUGPU] table: variant %u (built %u)%s, %u GX levels + off (%u..%u MHz), %u GMU levels + off, ACV perfmode %s "
+	    "(wuji-f %#x)\n", gpu_variant, (unsigned)WUJI_GPU_VARIANT, gpu_legacy ? " forced legacy by wuji-f 0x8000000" : "", gpu_ngpu - 1,
+	    gpu_opps[0].hz / 1000000, gpu_opps[gpu_ngpu - 2].hz / 1000000, gpu_ngmu - 1,
+	    (gpu_variant & GPU_VAR_ACV) ? ">= 10687500 KBps" : "every level", gpu_wf);
+}
+
+/* The highest level of the active table at or under legacy level L's frequency (pandora_gpu_perf keeps the legacy indices). */
+static uint32_t
+gpu_perf_from_legacy(uint32_t l)
+{
+	l = MAX(1u, MIN(l, GPU_NLEGACY));
+	const uint32_t hz = gpu_opps_legacy[l - 1].hz;
+	uint32_t p = 1;
+	for (uint32_t i = 1; i < NGPU; i++) {
+		if (gpu_opps[i - 1].hz <= hz) p = i;
+	}
+	return p;
+}
 
 static uint32_t hfi_seq;
 
@@ -1326,10 +1422,6 @@ hfi_inval(const void *va, size_t len)
 #define HFI_FEATURE_ACD      12u
 #define WUJI_AOSS_PA 0xc300000u
 #define WUJI_IPCC_PA 0x1106000u
-static const uint32_t gpu_opp_acd[] = {     /* gpu_opps order, 0 = none */
-	0, 0, 0, 0xca2e5ffd, 0xe22a5ffd, 0xa22c5ffd, 0xa22c5ffd, 0xe82e5ffd, 0xe82c5ffd, 0xc02c5ffd, 0xc02c5ffd,
-	0x882f5ffd, 0xa82c5ffd, 0xa82b5ffd, 0x882a5ffd, 0x88295ffd, 0x88295ffd, 0xa02e5ffd,
-};
 static vm_offset_t gpu_ipcc_va;
 static uint32_t gpu_acd_on;
 static void gpu_kick_aop(void *ctx) { (void)ctx; *(volatile uint32_t *)(gpu_ipcc_va + 0x0c) = 0; }
@@ -1364,7 +1456,6 @@ gpu_acd_enable(void)
 {
 	uint32_t on = 1;
 	(void)PE_parse_boot_argn("wuji-gpu-acd", &on, sizeof(on));
-	_Static_assert(sizeof(gpu_opp_acd) / 4 == NGPU - 1, "an ACD value per level");
 	if (!on) {
 		printf("[PUGPU]: ACD off (wuji-gpu-acd=0)\n");
 		return;
@@ -1377,10 +1468,10 @@ gpu_acd_enable(void)
 	bzero(table, sizeof(table));
 	table[1] = 1;   /* version */
 	table[3] = 1;   /* stride */
-	for (uint32_t i = 1; i < NGPU; i++) {
-		if (!gpu_opp_acd[i - 1]) continue;
+	for (uint32_t i = 1; i < NGPU; i++) {   /* gpu-hyper: per level of the active table (struct gpu_opp .acd) */
+		if (!gpu_opps[i - 1].acd) continue;
 		mask |= 1u << i;
-		table[5 + n++] = gpu_opp_acd[i - 1];
+		table[5 + n++] = gpu_opps[i - 1].acd;
 	}
 	table[2] = mask; table[4] = n;
 	bool ok2 = ok && hfi_send(HFI_H2F_MSG_ACD, table, 5 + 32);
@@ -1546,8 +1637,10 @@ gpu_level6(void)
 	if (!ngfx || !nmx || !ncx || !nsec) {
 		return false;
 	}
-	static uint32_t msg[7 + 3 * NGPU + 2 * NGMU];
+	static uint32_t msg[7 + 3 * NGPU_MAX + 2 * NGMU_MAX];
 	uint32_t *g = msg + 5, *c;
+	gpu_table_pick();
+	const uint32_t words = 7 + 3 * NGPU + 2 * NGMU;     /* gpu-hyper: the active table's size */
 	bzero(msg, sizeof(msg));
 	msg[1] = 0;                     /* version */
 	msg[2] = HFI_TABLE_GPU_PERF;
@@ -1586,11 +1679,11 @@ gpu_level6(void)
 		c[3 + 2 * i] = i ? gmu_opps[i - 1].hz / 1000 : 0;
 	}
 	printf("[PUGPU]: perf table %u dwords: gx[1] %08x %08x %u, gx[%u] %08x %08x %u, cx[1] %08x %u, cx[%u] %08x %u\n",
-	    (unsigned)(sizeof(msg) / 4), g[3], g[4], g[5], (unsigned)NGPU - 1, g[3 * (NGPU - 1)],
+	    (unsigned)words, g[3], g[4], g[5], (unsigned)NGPU - 1, g[3 * (NGPU - 1)],
 	    g[3 * (NGPU - 1) + 1], g[3 * (NGPU - 1) + 2], c[4], c[5], (unsigned)NGMU - 1, c[2 + 2 * (NGMU - 1)],
 	    c[3 + 2 * (NGMU - 1)]);
 	gpu_step("HFI: perf table (MSG_TABLE)");
-	bool ok = hfi_send(HFI_H2F_MSG_TABLE, msg, (uint32_t)(sizeof(msg) / 4));
+	bool ok = hfi_send(HFI_H2F_MSG_TABLE, msg, words);
 	printf("[PUGPU]: HFI perf table %s\n", ok ? "ACKED" : "NOT ACKED");
 	const uint32_t *log = (const uint32_t *)gmu_bufs[2].va;
 	flush_dcache64((addr64_t)gmu_bufs[2].pa, 64, TRUE);
@@ -1619,6 +1712,7 @@ static const struct { const char *name; uint32_t buswidth; bool fixed; uint32_t 
 	{ "SH0", 16, false, 0 }, { "MC0", 4, false, 0 }, { "ACV", 0, true, 1u << 2 },
 };
 #define NBCM (sizeof(a840_bcms) / sizeof(a840_bcms[0]))
+#define GPU_ACV_PERFMODE_KBPS 10687500u   /* gpu-hyper: bus level 6 */
 
 static bool
 gpu_level7(void)
@@ -1626,6 +1720,7 @@ gpu_level7(void)
 	/* a6xx_hfi_msg_bw_table: header, bw_level_num, cnoc_cmds_num, ddr_cmds_num, cnoc_wait_bitmask,
 	 * ddr_wait_bitmask, cnoc_cmds_addrs[6], cnoc_cmds_data[2][6], ddr_cmds_addrs[8], ddr_cmds_data[16][8] */
 	static uint32_t bw[160];
+	gpu_table_pick();
 	uint32_t *cnoc_addrs = bw + 6, *cnoc_data = bw + 12, *ddr_addrs = bw + 24, *ddr_data = bw + 32;
 	uint32_t unit[NBCM], width[NBCM], vcd[NBCM];
 	bzero(bw, sizeof(bw));
@@ -1648,7 +1743,10 @@ gpu_level7(void)
 			if (!gpu_ddr_kbps[i]) {
 				v = BCM_CMD(commit, 0, 0, 0);
 			} else if (a840_bcms[j].fixed) {
-				v = BCM_CMD(commit, 1, 0, a840_bcms[j].perfmode);   /* a8xx: perfmode on every level */
+				/* legacy: perfmode on every level; gpu-hyper (kgsl profile): only from GPU_ACV_PERFMODE_KBPS up, as ios-hyper
+				 * bus_table_fill (APSL-2.0) and upstream a7xx/a8xx perfmode_bw */
+				const bool pm = !(gpu_variant & GPU_VAR_ACV) || gpu_ddr_kbps[i] >= GPU_ACV_PERFMODE_KBPS;
+				v = BCM_CMD(commit, 1, 0, pm ? a840_bcms[j].perfmode : 0);
 			} else {
 				uint64_t peak = (uint64_t)gpu_ddr_kbps[i] * width[j] / a840_bcms[j].buswidth;
 				peak = peak * 1000 / unit[j];
@@ -1716,8 +1814,6 @@ gpu_level7(void)
  * pandora_gpu_bw still overrides; wuji-f 0x80000000 (WUJI_F_GPU_BW_LOW) goes back to index 1.
  */
 #define WUJI_F_GPU_BW_LOW 0x80000000u
-static const uint8_t gpu_opp_bw_min[] __attribute__((section("__DATA_CONST,__const"))) = { 1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 5, 6, 6, 8, 8, 10, 11 };
-static const char gpu_wuji_f_arg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-f";
 static uint32_t gpu_fixed_perf, gpu_fixed_bw;   /* the level-8 vote, for P11's row */
 
 static bool
@@ -1739,13 +1835,12 @@ gpu_level8(void)
 	/* 0196: boot-args pandora_gpu_perf (perf index 1..18 into gpu_opps, default 1 = 160 MHz) and
 	 * pandora_gpu_bw (bw index 1..11 into gpu_ddr_kbps, default 1). bb22: frames of ~100 draws took
 	 * 10-15 ms at the lowest level; there is no DCVS yet, the vote holds for the whole boot. */
-	uint32_t perf = 1, bwi = 1, wf = 0;
+	uint32_t perf = 1, bwi = 1;
+	gpu_table_pick();
 	(void)PE_parse_boot_argn("pandora_gpu_perf", &perf, sizeof(perf));
-	perf = MAX(1u, MIN(perf, (uint32_t)NGPU - 1));
-	_Static_assert(sizeof(gpu_opp_bw_min) == NGPU - 1, "a bus-min index per level");
-	(void)PE_parse_boot_argn(gpu_wuji_f_arg, &wf, sizeof(wf));
+	perf = gpu_perf_from_legacy(perf);     /* gpu-hyper: legacy index (9 = 500 MHz) -> the active table */
 	if (!PE_parse_boot_argn("pandora_gpu_bw", &bwi, sizeof(bwi))) {
-		bwi = (wf & WUJI_F_GPU_BW_LOW) ? 1u : gpu_opp_bw_min[perf - 1];   /* b10 P8 */
+		bwi = (gpu_wf & WUJI_F_GPU_BW_LOW) ? 1u : gpu_opps[perf - 1].bw_min;   /* b10 P8 */
 	}
 	bwi = MAX(1u, MIN(bwi, (uint32_t)NBW - 1));
 	gpu_fixed_perf = perf;
@@ -2728,6 +2823,19 @@ struct gpu_hist {
 };
 static struct gpu_hist *gpu_hist;   /* wuji: allocated by pandora_gpu_init */
 
+/*
+ * gpu-hyper: the frame-time rule of the governor (ios-hyper gov_thread's "longest submission", APSL-2.0) without CP timestamps:
+ * pandora_gpu_submit notes each fence's submit time; the fence interrupt takes the retired fence's time on the GPU as the
+ * stretch from the later of its submission and the previous retirement to now, and keeps the longest one until the governor's
+ * next look. Interrupts that retire several fences give the whole stretch to the last one (an over-estimate: the GPU speeds
+ * up a little more). Only while gpu_gov_frames is set; without the interrupt the rule has no data and load alone decides.
+ */
+static uint64_t gpu_sub_abs[GPU_HIST];
+static uint32_t gpu_sub_seq[GPU_HIST];
+static uint64_t gpu_frame_retire_abs, gpu_frame_longest_abs;
+static uint32_t gpu_frame_retire_seq;
+static bool gpu_gov_frames;
+
 static void
 ring_put_n(uint32_t op, const uint32_t *p, uint32_t n)
 {
@@ -3093,6 +3201,28 @@ static void (*gpu_irq_enable)(void);             /* PandoraAdrenoGpu.cpp: enable
 static uint64_t gpu_irq_count, gpu_irq_fences, gpu_irq_empty, gpu_wait_sleeps, gpu_wait_missed;
 static uint32_t gpu_irq_other, gpu_irq_empty_run;
 
+/* gpu-hyper: in the fence interrupt, the time on the GPU of the fence that just retired (see gpu_sub_abs). */
+static void
+gpu_frame_note(void)
+{
+	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
+	flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
+	const uint32_t r = mem[1];
+	if (r == gpu_frame_retire_seq) {
+		return;
+	}
+	const uint64_t now = mach_absolute_time();
+	const uint32_t k = r % GPU_HIST;
+	if (__atomic_load_n(&gpu_sub_seq[k], __ATOMIC_ACQUIRE) == r) {
+		const uint64_t start = MAX(gpu_sub_abs[k], gpu_frame_retire_abs);
+		if (now > start && now - start > __atomic_load_n(&gpu_frame_longest_abs, __ATOMIC_RELAXED)) {
+			__atomic_store_n(&gpu_frame_longest_abs, now - start, __ATOMIC_RELAXED);
+		}
+	}
+	gpu_frame_retire_seq = r;
+	gpu_frame_retire_abs = now;
+}
+
 /* In the GPU's interrupt filter (primary interrupt context): 0, or 1 to turn the line off. */
 int pandora_gpu_irq(void);
 int
@@ -3114,6 +3244,9 @@ pandora_gpu_irq(void)
 	gw(RBBM_INT_CLEAR_CMD, st);
 	if (st & RBBM_INT_CP_CACHE_FLUSH_TS) {
 		gpu_irq_fences++;
+		if (__atomic_load_n(&gpu_gov_frames, __ATOMIC_RELAXED)) {
+			gpu_frame_note();       /* gpu-hyper */
+		}
 		thread_wakeup((event_t)&gpu_fence_chan);
 	}
 	gpu_irq_other |= st & ~RBBM_INT_CP_CACHE_FLUSH_TS;
@@ -3865,6 +3998,8 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		last = client;
 		*fence = gpu_submit(ib, dw, n, thread, reset);
 		__atomic_store_n(&gpu_submitted_seqno, (uint32_t)*fence, __ATOMIC_RELEASE);
+		gpu_sub_abs[(uint32_t)*fence % GPU_HIST] = mach_absolute_time();     /* gpu-hyper: the frame-time rule */
+		__atomic_store_n(&gpu_sub_seq[(uint32_t)*fence % GPU_HIST], (uint32_t)*fence, __ATOMIC_RELEASE);
 		struct gpu_hist *h = &gpu_hist[(uint32_t)*fence % GPU_HIST];
 		*h = (struct gpu_hist){ .seq = (uint32_t)*fence, .client = client, .thread = thread, .n = n,
 			                .first = first, .ib0 = ib[0], .dw0 = dw[0], .ibn = ib[n - 1], .dwn = dw[n - 1] };
@@ -4545,21 +4680,19 @@ gpu_watch(void)
  */
 uint32_t pandora_gpu_thermal_top;           /* 0213: highest level allowed, 0 = no temperature cap */
 uint32_t pandora_gpu_body_top;              /* 0257: the same from the body temperature (pandora_therm.c) */
-const uint32_t pandora_gpu_level_count = NGPU - 1;   /* levels 1 .. this */
+const uint32_t pandora_gpu_level_count = (WUJI_GPU_VARIANT & GPU_VAR_GX15) ? GPU_NKGSL : GPU_NLEGACY;   /* levels 1 .. this */
 #define GMU_AO_GPU_CX_BUSY_MASK       0x23b0eu
 #define GMU_POWER_COUNTER_ENABLE_A8   0x1fc10u
 #define GMU_POWER_COUNTER_SELECT_XO0  0x1fc40u
 #define GMU_POWER_COUNTER_XO0_L       0x1fca0u
 #define GMU_POWER_COUNTER_XO0_H       0x1fca1u
 #define DCVS_TICK_MS        16u
-#define DCVS_INITIAL        3u          /* qcom,initial-pwrlevel 15 of 18 (descending) = 222 MHz */
+#define DCVS_INITIAL_HZ     222000000u  /* qcom,initial-pwrlevel 15 of 18 (descending) = 222 MHz */
 #define DCVS_BOOST_MIN_HZ   578000000u
 #define DCVS_BOOST_NS       (50ull * NSEC_PER_MSEC)
 #define DCVS_IDLE_NS        (80ull * NSEC_PER_MSEC)
 #define DCVS_CEILING_NS     (50ull * NSEC_PER_MSEC)
 
-/* qcom,gpu-pwrlevels-1 qcom,bus-freq per level, in gpu_opps order (160 .. 1200 MHz). */
-static const uint8_t gpu_opp_bw[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11 };
 
 /*
  * 0324: a context fault as it happens. The DCVS thread wakes every 16 ms; the watch looks every 5 s, when the job
@@ -4623,7 +4756,7 @@ gpu_vote(uint32_t perf)
 	static uint32_t vote[4];
 	vote[1] = 1;            /* ack_type: blocking */
 	vote[2] = perf;
-	vote[3] = gpu_opp_bw[perf - 1];
+	vote[3] = gpu_opps[perf - 1].bw;      /* the level's qcom,bus-freq */
 	return hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4);
 }
 
@@ -4689,9 +4822,8 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	(void)arg;
 	(void)result;
 	uint32_t top = NGPU - 1, cur = 1;
-	(void)PE_parse_boot_argn("pandora_gpu_perf_max", &top, sizeof(top));
+	if (PE_parse_boot_argn("pandora_gpu_perf_max", &top, sizeof(top))) top = gpu_perf_from_legacy(top);
 	top = MAX(1u, MIN(top, (uint32_t)NGPU - 1));
-	_Static_assert(sizeof(gpu_opp_bw) == NGPU - 1, "a bus-freq index per level");
 	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
 	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
 	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
@@ -4699,9 +4831,10 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	 * the tablet (apfs-71..84) while a fixed 578 MHz (apfs-85) and DCVS up to 500 MHz (apfs-75/76/81) ran; with N = 10
 	 * DCVS stays within 578..1200 MHz. */
 	uint32_t lmin = 1;
-	(void)PE_parse_boot_argn("wuji-gpu-perf-min", &lmin, sizeof(lmin));
+	if (PE_parse_boot_argn("wuji-gpu-perf-min", &lmin, sizeof(lmin))) lmin = gpu_perf_from_legacy(lmin);
 	lmin = MAX(1u, MIN(lmin, top));
-	const uint32_t initial = MAX(MIN(DCVS_INITIAL, top), lmin);
+	const uint32_t initial = MAX(gpu_level_for(DCVS_INITIAL_HZ, top), lmin);
+	const uint32_t nom = gpu_level_for(578000000u, NGPU - 1);   /* gpu-hyper: 10 in the legacy table, 7 in the kgsl one */
 	if (gpu_vote(initial)) {
 		cur = initial;
 	}
@@ -4709,7 +4842,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	    gpu_opps[0].hz / 1000000, gpu_opps[top - 1].hz / 1000000, DCVS_TICK_MS, gpu_opps[cur - 1].hz / 1000000);
 	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), idle_since = last_t;
 	uint64_t run_ns = 0, boost_until = 0, boost_hz = 0;
-	uint64_t win_busy = 0, win_ns = 0, at_level[NGPU] = {};
+	uint64_t win_busy = 0, win_ns = 0, at_level[NGPU_MAX] = {};
 	uint32_t down = 0, hold = 0, changes = 0, failed = 0, boosts = 0, dcvs_logs = 0, step = 0, nom_logs = 0, gmu_ticks = 0;
 	(void)PE_parse_boot_argn("wuji-gpu-dcvs-step", &step, sizeof(step));
 	/* wuji: idle at the initial level: a look a second (the fault check), until pandora_gpu_submit's kick wakes us. */
@@ -4796,7 +4929,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			if (step && want > cur + step) want = cur + step;
 			if (step && cur > want + step) want = cur - step;
 			/* wuji: every crossing of the NOM boundary (level 10, 578 MHz), to see the last one before a reset. */
-			if ((want >= 10) != (cur >= 10) && nom_logs < 4000) {
+			if ((want >= nom) != (cur >= nom) && nom_logs < 4000) {
 				nom_logs++;
 				printf("[PUGPU] DCVS %u -> %u MHz (busy %llu%%, floor %u)\n", gpu_opps[cur - 1].hz / 1000000,
 				    gpu_opps[want - 1].hz / 1000000, (unsigned long long)(busy_ns * 100 / ns), floor);
@@ -4835,6 +4968,307 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			changes = failed = boosts = 0;
 		}
 	}
+}
+
+/*
+ * ---- gpu-hyper: the governor and the step test (wuji-f WUJI_F_GPU_GOV, kgsl table only) -------------------------------------
+ *
+ * The governor is adapted from UniXNU ios-hyper drivers/board/adreno_gen8.c gov_thread / gov_to / gov_wake_index
+ * (SPDX-License-Identifier: APSL-2.0; ios-hyper's file is itself from dada's Adreno 830 driver, superboyyy/hakios-arm64e-dada,
+ * APSL 2.0; Portions Copyright (c) the ios-hyper and HakiOS authors, under the Apple Public Source License 2.0,
+ * https://opensource.apple.com/apsl/). Its rules, unchanged: a look every 16 ms; the lowest level that would have done the look's
+ * work in 50 % of the time, up at once, the ceiling at once from 85 % busy, down after 200 ms to the most any look wanted; the
+ * frame rule (the level at which the longest submission since the last look would have taken 4 ms); at least 422 MHz while
+ * anything is drawn; nothing submitted and all done for 300 ms: rest at 222 MHz and sleep until the next submission, which wakes
+ * at about 900 MHz (902); work in hand with nothing retired for 5 s: the resting level; a vote the GMU does not ack ends the
+ * governor and the level stays. wuji's changes: the busy share comes from the GMU's XO busy counter (as the DCVS thread), the
+ * frame time from the fence interrupt (gpu_frame_note), the ceiling is 1050 MHz (ios-hyper's top) under wuji_cpu's GPU thermal
+ * and body caps, the bandwidth of each level is its DT bus-freq (as ios-hyper), and each crossing of 500 <-> 578 MHz is logged.
+ */
+#define GOV_LOOK_MS        16u
+#define GOV_IDLE_LOOKS     ((300u + GOV_LOOK_MS - 1) / GOV_LOOK_MS)
+#define GOV_DOWN_LOOKS     ((200u + GOV_LOOK_MS - 1) / GOV_LOOK_MS)
+#define GOV_STUCK_LOOKS    (5000u / GOV_LOOK_MS)
+#define GOV_LOAD           50u
+#define GOV_JUMP           85u
+#define GOV_FRAME_US       4000u
+#define GOV_REST_HZ        222000000u
+#define GOV_LEAST_HZ       422000000u
+#define GOV_WAKE_HZ        902000000u
+#define GOV_TOP_HZ         1050000000u
+#define GOV_SAY_MS         30000u
+#define GOV_CROSS_HZ       578000000u
+#define GOV_CROSS_LOGS     200u
+
+/* The GMU's side in one line, for the last line before a reset. */
+static void
+gpu_gmu_health(const char *who, uint32_t level)
+{
+	uint32_t *rq = hfi_q(1), *dq = hfi_q(2);
+	hfi_inval(rq, 48);
+	hfi_inval(dq, 48);
+	GPU_LOG("[PUGPU] %s: at %u MHz; GMU ao_irq %08x g2h %08x resp r/w %u/%u dbg r/w %u/%u init %08x pwr_clk %08x rpmh %08x\n", who,
+	    gpu_opps[level - 1].hz / 1000000, gmu_rd(GMU_AO_HOST_INTR_STATUS), gmu_rd(GMU_GMU2HOST_INTR_INFO), rq[10], rq[11], dq[10],
+	    dq[11], gmu_rd(GMU_CM3_FW_INIT_RESULT), gmu_rd(GMU_PWR_CLK_STATUS), gmu_rd(0x1f7e9));
+}
+
+/* GX_BW_PERF_VOTE for LEVEL with bandwidth index BW. */
+static bool
+gpu_vote_bw(uint32_t level, uint32_t bw)
+{
+	static uint32_t vote[4];
+	vote[1] = 1;            /* ack_type: blocking */
+	vote[2] = level;
+	vote[3] = MAX(1u, MIN(bw, (uint32_t)NBW - 1));
+	return hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4);
+}
+
+static uint32_t gov_crossings;
+
+/* ios-hyper gov_to: vote INDEX (its bus-freq with it) unless already there. */
+static bool
+gov_to(uint32_t *at, uint32_t index, uint32_t *votes)
+{
+	if (index == *at) {
+		return true;
+	}
+	const bool cross = (gpu_opps[index - 1].hz >= GOV_CROSS_HZ) != (gpu_opps[*at - 1].hz >= GOV_CROSS_HZ);
+	if (cross && gov_crossings < GOV_CROSS_LOGS) {
+		GPU_LOG("[PUGPU] gov: %u -> %u MHz (crossing %u)\n", gpu_opps[*at - 1].hz / 1000000, gpu_opps[index - 1].hz / 1000000,
+		    gov_crossings + 1);
+	}
+	if (!gpu_vote(index)) {
+		return false;
+	}
+	gov_crossings += cross;
+	*at = index;
+	(*votes)++;
+	return true;
+}
+
+static void
+gpu_gov_thread(void *arg, wait_result_t result)
+{
+	(void)arg;
+	(void)result;
+	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
+	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
+	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
+	const uint32_t top = gpu_level_for(GOV_TOP_HZ, NGPU - 1), rest = gpu_level_for(GOV_REST_HZ, top);
+	const uint32_t least = gpu_level_for(GOV_LEAST_HZ, top), wake = gpu_level_for(GOV_WAKE_HZ, top);
+	uint32_t at = gpu_fixed_perf ? gpu_fixed_perf : 1, votes = 0, quiet = 0, down = 0, down_most = 0, stuck = 0, frames = 0;
+	uint32_t submitted = gpu_seqno, done = gpu_retired(), says = 0;
+	uint64_t ms_at[NGPU_MAX] = {}, worked_ns = 0;
+	uint64_t last_busy = gpu_busy_ticks(), then = mach_absolute_time(), said = then;
+	__atomic_store_n(&gpu_frame_longest_abs, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&gpu_gov_frames, true, __ATOMIC_RELEASE);
+	GPU_LOG("[PUGPU] gov: on (gpu-hyper, ios-hyper rules): rest %u MHz, at least %u while drawing, wake %u, to %u; look %u ms, "
+	    "frame %u us; from %u MHz\n", gpu_opps[rest - 1].hz / 1000000, gpu_opps[least - 1].hz / 1000000, gpu_opps[wake - 1].hz / 1000000,
+	    gpu_opps[top - 1].hz / 1000000, GOV_LOOK_MS, GOV_FRAME_US, gpu_opps[at - 1].hz / 1000000);
+	for (;;) {
+		bool rested = false;
+		uint64_t deadline;
+		if (quiet >= GOV_IDLE_LOOKS) {
+			if (!gov_to(&at, rest, &votes)) {
+				break;
+			}
+			clock_interval_to_deadline(GOV_SAY_MS, NSEC_PER_MSEC, &deadline);
+			(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
+			if (__atomic_load_n(&gpu_seqno, __ATOMIC_RELAXED) != submitted) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			}
+			thread_block(THREAD_CONTINUE_NULL);
+			(void)__atomic_exchange_n(&gpu_dcvs_kick, 0, __ATOMIC_RELAXED);
+			rested = true;
+		} else {
+			clock_interval_to_deadline(GOV_LOOK_MS, NSEC_PER_MSEC, &deadline);
+			(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+		gpu_fault_check();   /* 0324 */
+		const uint64_t now = mach_absolute_time(), busy = gpu_busy_ticks();
+		uint64_t ns = 0, longest_ns = 0;
+		absolutetime_to_nanoseconds(now - then, &ns);
+		then = now;
+		const uint64_t took_ns = MIN(ns, (busy - last_busy) * 625 / 12);   /* 52.083 ns per XO tick */
+		last_busy = busy;
+		ms_at[at] += ns / NSEC_PER_MSEC;
+		worked_ns += took_ns;
+		absolutetime_to_nanoseconds(__atomic_exchange_n(&gpu_frame_longest_abs, 0, __ATOMIC_RELAXED), &longest_ns);
+		const uint32_t submitted_now = __atomic_load_n(&gpu_seqno, __ATOMIC_RELAXED), done_now = gpu_retired();
+		const bool all_done = (int32_t)(submitted_now - done_now) <= 0;
+		uint32_t cap = top;
+		const uint32_t tcap = __atomic_load_n(&pandora_gpu_thermal_top, __ATOMIC_RELAXED);
+		const uint32_t bcap = __atomic_load_n(&pandora_gpu_body_top, __ATOMIC_RELAXED);
+		if (tcap != 0 && tcap < cap) cap = tcap;     /* 0213 */
+		if (bcap != 0 && bcap < cap) cap = bcap;     /* 0257 */
+		cap = MAX(cap, MIN(top, least));
+		if (done_now != done || took_ns != 0 || all_done) {
+			done = done_now;
+			stuck = 0;
+		} else if (++stuck == GOV_STUCK_LOOKS) {
+			GPU_LOG("[PUGPU] gov: work in hand for %u s and none of it done: the resting level until it is\n",
+			    GOV_STUCK_LOOKS * GOV_LOOK_MS / 1000);
+		}
+		bool ok = true;
+		if (stuck >= GOV_STUCK_LOOKS) {
+			quiet = down = down_most = 0;
+			ok = gov_to(&at, MIN(cap, rest), &votes);
+		} else if (submitted_now == submitted && took_ns == 0) {
+			/* nothing new; what was given may still be at work: a long submission counts only once it is over */
+			if (all_done) {
+				quiet++;
+			} else {
+				quiet = 0;
+				ok = gov_to(&at, cap, &votes);
+			}
+		} else if (rested || quiet >= GOV_IDLE_LOOKS) {
+			quiet = down = down_most = 0;
+			ok = gov_to(&at, MIN(cap, wake), &votes);
+		} else {
+			quiet = 0;
+			const uint64_t load = ns ? MIN(100ull, took_ns * 100 / ns) : 0;
+			const uint64_t mhz = gpu_opps[at - 1].hz / 1000000;
+			uint64_t need = mhz * load / GOV_LOAD;
+			if (longest_ns > GOV_FRAME_US * 1000ull) {
+				const uint64_t frame_need = MIN(mhz * longest_ns / (GOV_FRAME_US * 1000ull), 100000ull);
+				if (frame_need > need) {
+					need = frame_need;
+					frames++;
+				}
+			}
+			uint32_t want = MIN(cap, least);
+			while (want < cap && gpu_opps[want - 1].hz / 1000000 < need) {
+				want++;
+			}
+			if (load >= GOV_JUMP) {
+				want = cap;
+			}
+			if (want >= at || at > cap) {
+				down = down_most = 0;
+			} else {
+				down_most = MAX(down_most, want);
+				if (++down < GOV_DOWN_LOOKS) {
+					want = at;
+				} else {
+					want = down_most;
+					down = down_most = 0;
+				}
+			}
+			ok = gov_to(&at, want, &votes);
+		}
+		if (!ok) {
+			break;
+		}
+		submitted = submitted_now;
+		uint64_t since = 0;
+		absolutetime_to_nanoseconds(now - said, &since);
+		if (since >= GOV_SAY_MS * 1000000ull) {
+			char line[200];
+			int n = 0;
+			line[0] = 0;
+			for (uint32_t l = 1; l < NGPU && n >= 0 && n < (int)sizeof(line); l++) {
+				if (ms_at[l]) {
+					n += snprintf(line + n, sizeof(line) - n, " %u:%llu", gpu_opps[l - 1].hz / 1000000, ms_at[l]);
+				}
+				ms_at[l] = 0;
+			}
+			GPU_LOG("[PUGPU] gov: %llu s, worked %llu ms, %u votes, %u crossings in all, %u looks raised for a frame, caps %u/%u; "
+			    "MHz:ms%s\n", since / NSEC_PER_SEC, worked_ns / 1000000, votes, gov_crossings, frames, tcap, bcap, line);
+			if (++says % 2 == 0) gpu_gmu_health("gov", at);
+			worked_ns = 0;
+			votes = frames = 0;
+			said = now;
+		}
+	}
+	__atomic_store_n(&gpu_gov_frames, false, __ATOMIC_RELEASE);
+	GPU_LOG("[PUGPU] gov: the GMU did not take a level: the governor ends (last %u MHz)\n", gpu_opps[at - 1].hz / 1000000);
+	gpu_gmu_health("gov end", at);
+}
+
+/*
+ * gpu-hyper step test (wuji-f WUJI_F_GPU_GOV with pandora_gpu_perf): from the fixed level (500 MHz), at fixed uptimes, one
+ * logged vote at a time, each line written before the vote and the GMU's state after it, a heartbeat every 10 s, so the last
+ * line on disk names the step a reset follows. Phase A moves only GX (the bandwidth stays the fixed level's): 578 at 120 s,
+ * 646 at 180 s, 726 at 240 s, back at 300 s. Phase B: 500 <-> 578 MHz every second from 330 to 390 s (GX only). Phase C:
+ * 500 <-> 646 MHz every second from 420 to 480 s with each level's DT bus-freq (GX and DDR). Then the fixed level for good.
+ * A GPU thermal or body cap under a step's level holds the step back. A vote not acked ends the test.
+ */
+#define STEP_HEARTBEAT_S 10u
+static const struct { uint16_t from_s, to_s; uint32_t a_hz, b_hz; uint8_t ddr; } gpu_steps[]
+__attribute__((section("__DATA_CONST,__const"))) = {
+	{ 120, 180, 578000000u, 0, 0 }, { 180, 240, 646000000u, 0, 0 }, { 240, 300, 726000000u, 0, 0 },
+	{ 300, 330, 0, 0, 0 }, { 330, 390, 500000000u, 578000000u, 0 }, { 390, 420, 0, 0, 0 },
+	{ 420, 480, 500000000u, 646000000u, 1 }, { 480, 0xffff, 0, 0, 0 },
+};
+
+static void
+gpu_step_thread(void *arg, wait_result_t result)
+{
+	(void)arg;
+	(void)result;
+	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
+	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
+	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
+	const uint32_t base = gpu_fixed_perf ? gpu_fixed_perf : 1, base_bw = gpu_fixed_bw;
+	uint32_t at = base, at_bw = base_bw, votes = 0;
+	GPU_LOG("[PUGPU] STEP: test on (wuji-f 0x10 with pandora_gpu_perf): from %u MHz (bw %u); A 578/646/726 at 120/180/240 s (GX "
+	    "only), back at 300 s; B 500<->578 every 1 s 330-390 s; C 500<->646 with DDR 420-480 s; then %u MHz\n",
+	    gpu_opps[base - 1].hz / 1000000, base_bw, gpu_opps[base - 1].hz / 1000000);
+	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), beat_busy = 0, beat_ns = 0;
+	uint32_t last_beat = 0, last_seq = gpu_seqno;
+	for (;;) {
+		gpu_sleep(1000);
+		uint64_t up_ns = 0, ns = 0;
+		const uint64_t t = mach_absolute_time(), busy = gpu_busy_ticks();
+		absolutetime_to_nanoseconds(t, &up_ns);
+		absolutetime_to_nanoseconds(t - last_t, &ns);
+		beat_busy += MIN(ns, (busy - last_busy) * 625 / 12);
+		beat_ns += ns;
+		last_busy = busy;
+		last_t = t;
+		gpu_fault_check();
+		const uint32_t up = (uint32_t)(up_ns / NSEC_PER_SEC);
+		unsigned k = 0;
+		while (k + 1 < sizeof(gpu_steps) / sizeof(gpu_steps[0]) && up >= gpu_steps[k].to_s) k++;
+		uint32_t want = base, want_bw = base_bw;
+		if (up >= gpu_steps[k].from_s && gpu_steps[k].a_hz) {
+			const uint32_t hz = (gpu_steps[k].b_hz && (up & 1u)) ? gpu_steps[k].b_hz : gpu_steps[k].a_hz;
+			want = gpu_level_for(hz, NGPU - 1);
+			want_bw = gpu_steps[k].ddr ? gpu_opps[want - 1].bw : base_bw;
+		}
+		const uint32_t tcap = __atomic_load_n(&pandora_gpu_thermal_top, __ATOMIC_RELAXED);
+		const uint32_t bcap = __atomic_load_n(&pandora_gpu_body_top, __ATOMIC_RELAXED);
+		if (want > base && ((tcap && want > tcap) || (bcap && want > bcap))) {
+			want = base;
+			want_bw = base_bw;
+		}
+		if (want != at || want_bw != at_bw) {
+			/* the line first: if the vote is what resets, it is the last one on disk */
+			GPU_LOG("[PUGPU] STEP: %u s: %u -> %u MHz, bw %u -> %u (vote %u, caps %u/%u)\n", up, gpu_opps[at - 1].hz / 1000000,
+			    gpu_opps[want - 1].hz / 1000000, at_bw, want_bw, votes + 1, tcap, bcap);
+			if (!gpu_vote_bw(want, want_bw)) {
+				GPU_LOG("[PUGPU] STEP: the GMU did not ack: the test ends at %u MHz\n", gpu_opps[at - 1].hz / 1000000);
+				gpu_gmu_health("STEP end", at);
+				break;
+			}
+			votes++;
+			at = want;
+			at_bw = want_bw;
+			if (gpu_steps[k].b_hz == 0) gpu_gmu_health("STEP voted", at);   /* the toggles get the heartbeat only */
+		}
+		if (up >= last_beat + STEP_HEARTBEAT_S) {
+			const uint32_t seq = gpu_seqno;
+			GPU_LOG("[PUGPU] STEP: %u s: at %u MHz bw %u, busy %llu%%, %u submissions, %u votes\n", up, gpu_opps[at - 1].hz / 1000000,
+			    at_bw, beat_ns ? beat_busy * 100 / beat_ns : 0, seq - last_seq, votes);
+			gpu_gmu_health("STEP", at);
+			last_beat = up;
+			last_seq = seq;
+			beat_busy = beat_ns = 0;
+		}
+	}
+	/* the busy row instead, read-only */
+	gpu_busy_thread(NULL, THREAD_AWAKENED);
 }
 
 static int
@@ -4914,7 +5348,14 @@ gpu_thread(void *arg, wait_result_t result)
 															int metal = 0;
 															(void)PE_parse_boot_argn("pandora_gpu_metal", &metal, sizeof(metal));
 															uint32_t fixed = 0;
-															if (u && !PE_parse_boot_argn("pandora_gpu_perf", &fixed, sizeof(fixed))) {
+															const bool has_fixed = PE_parse_boot_argn("pandora_gpu_perf", &fixed, sizeof(fixed));
+															if (u && !gpu_legacy && (gpu_wf & WUJI_F_GPU_GOV)) {
+																/* gpu-hyper: the governor, or with a fixed level the step test */
+																thread_t gov;
+																if (kernel_thread_start(has_fixed ? gpu_step_thread : gpu_gov_thread, NULL, &gov) == KERN_SUCCESS) {
+																	thread_deallocate(gov);
+																}
+															} else if (u && !has_fixed) {
 																thread_t dcvs;   /* 0197 */
 																if (kernel_thread_start(gpu_dcvs_thread, NULL, &dcvs) == KERN_SUCCESS) {
 																	thread_deallocate(dcvs);
