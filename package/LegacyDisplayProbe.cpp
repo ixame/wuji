@@ -543,6 +543,7 @@ extern "C" void wuji_audio_publish(void);         // WujiAudio.cpp (wuji-f 0x4):
 extern "C" void wuji_sensors_start(void);         // WujiSensors.c (wuji-f 0x40)
 extern "C" void wuji_bt_start(void);              // WujiBt.cpp (wuji-f 0x80)
 extern "C" void wuji_bt_early(void);              // WujiBt.cpp (wuji-f 0x80): address, service, UART.SK transport; no hardware
+extern "C" void wuji_thermal_level_publish(void); // WujiThermalLevel.cpp (wuji-f 0x800000): thermalmonitord's mTPL service; no hardware
 extern "C" void wuji_ui_probe_start(void);        // WujiUiProbe.c ("/" fsid check; read-only census with wuji-f 0x8000)
 // New features start late and one at a time, each named first (WUJI_LOG): apfs-103 and apfs-105 hung within a second of the
 // late probe, before the disk log or the USB serial console (wuji-f 0x1) could show which one. By 40 s the console is live, so the
@@ -668,6 +669,8 @@ void native_legacy_display_late_probe(void) {
     // Bluetooth the same way (sheng publishes and registers the UART.SK transport before launchd): bluetoothd matches the service
     // and BlueTool's kern.qbt_power_on queues its request (not EBUSY); the controller itself waits for the bluetooth step.
     wuji_bt_early();
+    // The thermal pressure level the same way (b11): thermalmonitord looks for AppleSMCSensorDispatcher once, at its start.
+    wuji_thermal_level_publish();
     {thread_t t = nullptr; if (kernel_thread_start(wujiFeatureThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);}
     if (&pudding_gpu_init) pudding_gpu_init();
     wuji_wifi_reserve_early();   // right after the GPU pool, before launchd fragments memory (b7; sheng reserves at storage start)

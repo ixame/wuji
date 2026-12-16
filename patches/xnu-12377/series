@@ -67,3 +67,5 @@ arm64-sleep-hook.patch
 0071-sheng-bluetooth-runtime.patch
 0072-sheng-vmwait-dyld-pager-source-release.patch
 0073-unixnu-realtime-computation-clamp.patch
+0074-wuji-cpu-core-retention.patch
+0077-wuji-cpu-thermal-cache.patch

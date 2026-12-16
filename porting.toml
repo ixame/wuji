@@ -44,7 +44,7 @@ findings = [
   "board.toml no longer sets [adt.chosen.u32] ephemeral-storage (shared-iPad storage paths; see storage, 0031).",
   "board.toml kernel_args set wuji-ufs-dma=3 (map the 128 KiB UFS buffer into the firmware SMMU context, see storage); earlier wuji-ufs-dma=1 (128 KiB UFS data only where the firmware SMMU context maps it one to one, see storage).",
   "board.toml kernel_args add smp=1, armcpu-spi-ipi=1, armcpu-ipi-clearpend=1 and wuji-clear-sigp=1, without armcpu-self-ipi (see cpu); the payload changes without a kernel rebuild.",
-  "Feature gates: the kernel command line is full and wuji's XNU does not read PE_builtin_boot_args, so board features are bits of one argument, wuji-f (defines in package/*.h and the device patches; a bit freed by a removed out-of-tree set is reused only after a grep shows no reader), instead of the official per-feature arguments. Mapping to the official names: 0x1 USB serial console (QcomXnuUsbDebug-style CDC ACM), 0x100 XDCI with Apple's USB stack (usb=), 0x2 Wi-Fi milestones (wifi=), 0x10000/0x20000 Wi-Fi survey-only/own SMMU context and SBL, 0x4 audio (audio=), 0x400 tone, 0x40000 audio look mode, 0x8 display survey and 0x80000 DPU scanout (dpu=, dpu-scanout=), 0x20 panel standby (disp-standby=2), 0x40 sensors, 0x80 Bluetooth (bluetooth=1), 0x8000 read-only UI census, 0x2000000 WUJI_F_CPU_STATIC_FLOOR (0056, perf B1: turns the activity-following CPU floors off and restores the static floors 11 / 8 with no touch boost; unset by default; the former sleep sub-bit WUJI_F_SLEEP_NO_SLEEP_IN, which left the tree with the sleep test, and no other code reads it), 0x1000000 WUJI_F_AUDIO_SPEAKERS (b10: the audio service with the speakers and no boot tone; clear = dry; the sleep test's former dry-run bit), 0x40000000 WUJI_F_WIFI_POLL_1MS (b10 P7 off switch, unset) and 0x80000000 WUJI_F_GPU_BW_LOW (b10 P8 off switch, unset); both were GPU experiment bits of another worktree and nothing in this tree read them. backlight and disp-standby default on in code. The f4c38b8 test set is wuji-f=0x000a1 (USB console, standby, Bluetooth).",
+  "Feature gates: the kernel command line is full and wuji's XNU does not read PE_builtin_boot_args, so board features are bits of one argument, wuji-f (defines in package/*.h and the device patches; a bit freed by a removed out-of-tree set is reused only after a grep shows no reader), instead of the official per-feature arguments. Mapping to the official names: 0x1 USB serial console (QcomXnuUsbDebug-style CDC ACM), 0x100 XDCI with Apple's USB stack (usb=), 0x2 Wi-Fi milestones (wifi=), 0x10000/0x20000 Wi-Fi survey-only/own SMMU context and SBL, 0x4 audio (audio=), 0x400 tone, 0x40000 audio look mode, 0x8 display survey and 0x80000 DPU scanout (dpu=, dpu-scanout=), 0x20 panel standby (disp-standby=2), 0x40 sensors, 0x80 Bluetooth (bluetooth=1), 0x8000 read-only UI census, 0x2000000 WUJI_F_CPU_STATIC_FLOOR (0056, perf B1: turns the activity-following CPU floors off and restores the static floors 11 / 8 with no touch boost; unset by default; the former sleep sub-bit WUJI_F_SLEEP_NO_SLEEP_IN, which left the tree with the sleep test, and no other code reads it), 0x1000000 WUJI_F_AUDIO_SPEAKERS (b10: the audio service with the speakers and no boot tone; clear = dry; the sleep test's former dry-run bit), 0x40000000 WUJI_F_WIFI_POLL_1MS (b10 P7 off switch, unset) and 0x80000000 WUJI_F_GPU_BW_LOW (b10 P8 off switch, unset); both were GPU experiment bits of another worktree and nothing in this tree read them. b11 (bit map checked by grep over package/*.h, every wuji-f reader and the device patches): 0x400000 WUJI_F_CPU_RETENTION (0074, P6 core retention on cpus 1-5; unset = WFI as before), 0x800000 WUJI_F_THERMAL_LEVEL (package/WujiThermalLevel.h, the thermal pressure level for thermalmonitord), 0x20000000 reserved for AppSync (replaces sheng's appsync=1) and 0x10000000 reserved for the microphone; 0x8000000 stays free (the low-battery guard needs no bit) and 0x10 is kept back. Like b10's, these were bits of the out-of-tree realign-gpu DCVS set (wuji-wifi WujiGpuPerf.h: 0x400000 GPU_NO_SERIAL, 0x800000 GPU_NO_FAST, 0x8000000 GPU_NO_IRQ, 0x10000000 GPU_DCVS), which must move to other bits if it is ever revived. With them the word is nearly full: the next feature needs a reclaimed investigation bit (0x200, 0x1000, 0x10000, 0x8000) or a second word. Patch numbers: 0074 P6 core retention, 0075 and 0076 reserved for sheng's AppSync runtime and user trust, 0077 the thermal look's cache. A fallback value is the current word OR the bit (0x52200af | 0x40000000 = 0x452200af, | 0x80000000 = 0x852200af). backlight and disp-standby default on in code. The f4c38b8 test set is wuji-f=0x000a1 (USB console, standby, Bluetooth).",
 ]
 completion = [
   "unixnu fetch resolves every source pin and scripts/package.sh --check passes for ipados-27.0.1-24A446.",
@@ -108,7 +108,7 @@ evidence = [
 id = "cpu"
 status = "implemented"
 components = ["ArmCpu"]
-paths = ["patches/xnu*/0002-*", "patches/xnu*/0003-*", "patches/xnu-12377/0005-*", "patches/xnu-12377/0011-*", "patches/xnu-12377/0014-*", "patches/xnu-12377/0015-*", "patches/xnu-12377/0040-*", "patches/xnu-12377/0041-*", "patches/xnu-12377/0042-*", "patches/xnu-12377/0043-*", "patches/ArmCpu/*", "scripts/build-wuji-armcpu.py"]
+paths = ["patches/xnu*/0002-*", "patches/xnu*/0003-*", "patches/xnu-12377/0005-*", "patches/xnu-12377/0011-*", "patches/xnu-12377/0014-*", "patches/xnu-12377/0015-*", "patches/xnu-12377/0040-*", "patches/xnu-12377/0041-*", "patches/xnu-12377/0042-*", "patches/xnu-12377/0043-*", "patches/xnu-12377/0074-*", "patches/xnu-12377/0077-*", "patches/ArmCpu/*", "scripts/build-wuji-armcpu.py"]
 inputs = [
   "8 Oryon cores: cpu0..cpu5 with Aff2 = 0 (MPIDR 0x0..0x500) and cpu6..cpu7 Prime with Aff2 = 1 (0x10000, 0x10100).",
   "PAC (paca, pacg) is active, which permits the arm64e iPadOS 27 profile.",
@@ -120,6 +120,7 @@ configuration = [
   "Kernel arguments include pandora_cpu=2, smp=1, armcpu-spi-ipi=1, armcpu-ipi-clearpend=1, wuji-clear-sigp=1 and armcpu-idle-latency-us=50 (no armcpu-self-ipi).",
   "Patches 0041 (UniXNU-sheng zzzzzzzzzz-sheng-sigp-reinit-assert, unchanged) and 0042 (Gunyah watchdog armed before PE_init_iokit).",
   "Patches 0002 (DT interrupt null guards), 0003 (Aff2 MPIDR mask 0xFFFFFF), 0005 (virtual timer only) and 0011 (SM8850 CPUFreq: bsd/dev/wuji_cpu.c and osfmk/arm/wuji_cpu_idle.c).",
+  "Patch 0074 (b11 P6): cpu_idle calls pandora_idle_wfi in place of WFI; with wuji-f 0x400000, cpus 1-5 enter the DT core state \"ret\" (PSCI CPU_SUSPEND 0x4, standby) when their next timer is at least 560 us away. Patch 0077 keeps the temperatures of each wuji_cpu thermal look in wuji_cpu_thermal_now for the thermal level service.",
 ]
 procedure = [
   "Boot and read the PANDORA CPU frequency report and per-CPU entry lines on the console.",
@@ -136,15 +137,19 @@ findings = [
   "On the 6938096 boot the governor ran (both domains set) and logged busy, frequency and temperature lines every 2 s, which pushed every other line off the console. 0015 sets the interval from boot argument pandora_cpu_log (seconds, default 60).",
   "Expected frequency domains: domain 0 (cpu0-5) 384 MHz to 3.63 GHz, domain 1 (cpu6-7) 768 MHz to 4.61 GHz.",
   "armcpu-idle-latency-us=50 registers a 50 us power-gate latency with ArmCpu, so short deadlines spin instead of arming timers; UniXNU-pudding on SM8850 measured inter-processor interrupts falling from 4746 to 2407 with it.",
+  "Idle before b11: 0011 carried data-a-live 0215's osfmk/arm/wuji_cpu_idle.c but not its cpu.c hunk, so cpu_idle ran plain WFI, every PANDORA IDLE line read zero and the start line \"core retention on\" was false (apfs-130 to apfs-132). The firmware answers PSCI 1.1, CPU_SUSPEND features 0x3 (OS-initiated mode and the extended state id format; 0215 printed the two bits swapped), SET_SUSPEND_MODE 0 and no STAT_RESIDENCY, as on data-a-live's SM8850 phone, where 0215's CPU_SUSPEND(0x4) idle ran on all 8 cores with no refusal (little cores 10-20 ms an entry, big cores 0.1 ms). UniXNU-pudding (SM8850) stays WFI only; UniXNU-aston's SM8550 PSCI idle made no request on its boot 9.",
+  "0074 (b11 P6 step 1, not booted yet) adds the cpu.c hunk with UniXNU-aston's safety rules: opt-in by wuji-f 0x400000, cpus 1-5 only (cpu0 takes the device SPIs, the logging and the Gunyah watchdog ping, so it stays WFI as the safety net; the mask never includes it without new evidence), state ret only (bit 30 clear: no entry point or context loss under Gunyah), per-CPU counters on their own cache lines, and WFI for good after 8 refusals or 3 retention wake-ups more than 50 ms after their timer. Its formats live in __DATA_CONST (wuji_cpu_idle.o __cstring 652 to 236 bytes). Known blind spot: IPIs are software-pended SPIs here, not data-a-live's SGIs, so a lost IPI to a core in ret would show as a stall with ret=1 in 0039's report.",
 ]
 completion = [
   "Every enabled CPU reaches its entry checkpoint, timer and IPI handling work on each CPU, and both frequency domains report their tables.",
 ]
 limits = [
   "CPU frequency scaling (0011) is built into cb97792 but its device output has not been read yet.",
+  "Core retention (0074) is host-checked only: compiled with the kernel's recipe and applied on a fresh tree; no boot has run it. Cluster (ret-pll-off) and APSS (apps-pc) states are not used: they need OS-initiated mode and, for apps-pc, the HLOS RPMh sleep/wake flush.",
 ]
 next_action = [
   "Read the PANDORA CPU report on the screen of the cb97792 image and record both domain tables.",
+  "B11a: boot A wuji-f 0x5e200af (retention and thermal level) and control B 0x5a200af (thermal level only) from one image; record the PANDORA IDLE ret/near/short/late counters and late stops per CPU.",
 ]
 evidence = [
   { kind = "source", reference = "patches/xnu-12377/0003-wuji-smp-oryon-aff2.patch", result = "Aff2 SMP support." },
@@ -578,7 +583,7 @@ evidence = [
 id = "power"
 status = "implemented"
 components = []
-paths = ["patches/xnu*/arm64-sleep-hook.patch", "patches/xnu-12377/platform-power-hook.patch", "package/WujiBattery.cpp", "package/WujiSoccp*", "package/ShengBattmgr.*", "package/QcomGlink.*", "package/QcomSmem.*", "package/QcomSmp2p.*", "package/QcomScm.h", "package/ShengAdsp.h"]
+paths = ["patches/xnu*/arm64-sleep-hook.patch", "patches/xnu-12377/platform-power-hook.patch", "package/WujiBattery.cpp", "package/WujiThermalLevel.*", "package/tests/wuji_thermallevel_host.c", "patches/xnu-12377/0077-*", "package/WujiSoccp*", "package/ShengBattmgr.*", "package/QcomGlink.*", "package/QcomSmem.*", "package/QcomSmp2p.*", "package/QcomScm.h", "package/ShengAdsp.h"]
 inputs = [
   "PMK8850 PON for the power key; volume-up on TLMM GPIO 101.",
   "Battery and charger behind the SOCCP (the PMIC router remote processor, SMEM pid 19) over GLINK channel PMIC_RTR_SOCCP_APPS with the qti battery-manager ids; IPCC client 13 on SPI 246.",
@@ -588,6 +593,8 @@ configuration = [
   "Kernel argument disable-watchdogd=1; 0009 also disables com.apple.watchdogd through disabled.plist.",
   "arm64-sleep-hook.patch and platform-power-hook.patch provide the hooks ArmCpu and the boot-progress patch link against.",
   "wuji-battery=2: package/WujiSoccp.cpp (sheng AdspProbe.cpp without the start, SOCCP numbers) attaches to the SOCCP the boot loaders started; WujiBattery.cpp (sheng ShengBattery shape) with ShengBattmgr.c publishes the battery. WujiSoccpStart.c (wuji-battery=3) would start the SOCCP itself and is unused.",
+  "wuji-f 0x800000: package/WujiThermalLevel.cpp publishes AppleSMCSensorDispatcher with the one key mTPL at the late probe, before launchd (UniXNU-sheng ThermalLevel.cpp with wuji's inputs and iOS units); package/tests/wuji_thermallevel_host.c is its host test.",
+  "The low-battery guard in WujiBattery.cpp has no switch; its thresholds (3 %, 3450 mV, 60 s grace, 10 s sync bound, 120 s minimum uptime) are constants there.",
 ]
 procedure = ["Boot and read the wuji soccp: and wuji battery: lines; the BootLog battery row follows the published values."]
 findings = [
@@ -596,11 +603,14 @@ findings = [
   "Observed on the device with f4c38b8 (apfs-112): wuji soccp: doorbells by interrupt (attach 0); slave-kernel 0x206; GLINK version agreed after 0 ms; channel PMIC_RTR_SOCCP_APPS up at 36.1 s; wuji battery: cycle 1 (ids qti) status=4 capacity=10000 (answers 21, errors 0, timeouts 0); published: 100%, 4502 mV, 40 mA, plugged in. The SOCCP channel came up the same way on apfs-106 to apfs-111, and apfs-111 kept answering (cycle 3: 57 answers, 0 errors).",
   "The SOCCP was always running at attach, so its start path (WujiSoccpStart.c) has never been needed; the SOCCP firmware is therefore not listed in proprietary-files.txt.",
   "CPU frequency (SCMI/CPUCP) and thermal caps live in patch 0011 (cpu area); the GPU votes one level (gpu area).",
+  "Thermal pressure for iPadOS (b11, not booted yet): the 24A446 thermalmonitord reads mTPL from AppleSMCSensorDispatcher (J820AP-Info.plist usesSMCSensorExchange) once a second and posts com.apple.system.thermalpressurelevel with the value unchanged, so it must be in iOS units (OSThermalNotification.h: 20 moderate, 30 heavy, 40 trapping), not sheng's macOS 1-4. Inputs are wuji_cpu's last thermal look (0077 cache; the service never reads the tsens registers) plus sheng's battery input; sheng's charger input (battmgr battery property 10) is logged but has no trips here, because with wuji's Qualcomm numbering it is BATT_CHG_CTRL_LIM (Linux qcom_battmgr.c), the charge limit level a host thermal service writes, which iPadOS never writes (it could only hold Android's leftover value, not yet read on wuji); trips 95/105/112 C (hysteresis 5/5/4) on the cores, 95/105 C on the GPU, i.e. wuji_cpu's step-down, the DT thermal-hal trip and wuji_cpu's pause. The value is capped at 30 for the first boot (Trapping may raise SpringBoard's thermal UI); mTLL (backlight, app termination, restart mitigations) is not published.",
+  "Low-battery guard (b11, not triggered yet): an orderly shutdown is not available on iPadOS here (launchd's halt, opt 0x8, is held by 0016 and warm-reset by 0035; reboot_kernel's unmount pass panics in vnode_rele_ext: wuji 6d639da, UniXNU-aston boot 5, UniXNU-sheng porting.toml). WujiBattery.cpp therefore ends a boot at an empty battery the way every boot ends: no external power, discharging, uptime >= 120 s and <= 3 % with the cell below 3800 mV (a gauge glitch at a healthy voltage never counts; a real 3 % cell is near 3.5 V) on two refreshes or <= 3450 mV on three (refresh every 10 s while <= 10 % or < 3600 mV on battery), a 60 s grace that external power cancels, kernel sync() on its own thread waited for at most 10 s, then 0035's reset request (wuji_autoreset_note_reboot: log flush and PSCI SYSTEM_RESET2 5 s later); Android then shuts down at its own empty point. AtCriticalLevel stays sheng's <= 2 %. On a USB-console boot the tablet is plugged in, so the guard only logs its row.",
 ]
 completion = ["Battery level is reported and sleep and wake work."]
 limits = [
   "No platform sleep: sleep-disabled = 1 and the power key only drives panel standby.",
-  "Charger control, battery health and low-battery shutdown are read-only through battmgr; nothing is written back.",
+  "Charger control and battery health are read-only through battmgr; nothing is written back.",
+  "There is no real power-off: the low-battery guard and Settings > Shut Down both end in 0035's warm reset to Android. A real shutdown waits for UniXNU-aston's read-only unmount patch to be proven on wuji in its own boot.",
 ]
 next_action = [
   "Implement platform sleep (the official platform-sleep path) after the buttons move to interrupts, and record the suspend and resume lines.",

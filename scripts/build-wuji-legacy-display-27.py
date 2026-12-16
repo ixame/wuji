@@ -772,6 +772,14 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      OUT / 'ShengAudioService.o', OUT / 'ShengAudioService.late.o'])
 data_const_strings(OUT / 'ShengAudioService.late.o')
 input_objects.append(OUT / 'ShengAudioService.late.o')
+# The thermal pressure level for iPadOS's thermalmonitord (kits/wuji/WujiThermalLevel.cpp, wuji-f 0x800000; UniXNU-sheng 639d6a0
+# package/ThermalLevel.cpp with wuji's inputs and iOS units). Its classes register late, as sheng's do: wuji_thermal_level_publish
+# runs the initializer taken out of __mod_init_func, and its literals move to __DATA_CONST like ShengAudioService's.
+compile_cpp(ROOT / 'kits/wuji/WujiThermalLevel.cpp', OUT / 'WujiThermalLevel.o')
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WujiThermalLevel.cpp',
+     OUT / 'WujiThermalLevel.o', OUT / 'WujiThermalLevel.late.o'])
+data_const_strings(OUT / 'WujiThermalLevel.late.o')
+input_objects.append(OUT / 'WujiThermalLevel.late.o')
 if not gpu_objects:
     for p in sorted((ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c')):
         compile_c(p, OUT / (p.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json',
@@ -915,6 +923,7 @@ sources = [
     ROOT / 'kits/wuji/WujiDisplayStandby.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
     ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',
     ROOT / 'kits/wuji/ShengAudioService.cpp', ROOT / 'kits/wuji/ShengAudioAbi.h', ROOT / 'kits/wuji/WujiAudio.cpp',
+    ROOT / 'kits/wuji/WujiThermalLevel.cpp', ROOT / 'kits/wuji/WujiThermalLevel.h',
     ROOT / 'kits/wuji/QcomRpmh.c', ROOT / 'kits/wuji/Sm8850Platform/Sm8850Rpmh.c', ROOT / 'kits/wuji/WujiWcnPower.c',
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]

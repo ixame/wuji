@@ -22,8 +22,18 @@
 // at a time; a 2 s timer gives up on an unanswered one. Battery notifications start a refresh at once, and a 30 s timer refreshes in any
 // case (the fields that hardly change, every 20th time, still every 10 min). wuji B1: from the fourth cycle on, a power row ("wuji power:")
 // at most every 25 s (powerRow).
+//
+// wuji b11: the low-battery guard (guardCheck, no wuji-f bit). iPadOS itself only warns (powerd, SpringBoard's low-power alerts); a real
+// device relies on its gauge cutting off, and an orderly shutdown is not available here: launchd's halt is held by 0016 and reset by
+// 0035, and reboot_kernel's unmount pass is the known vnode_rele_ext panic (wuji 6d639da, aston boot 5, sheng porting.toml). So the
+// guard ends the boot the way every wuji boot ends: at "critical" (no external power, discharging, uptime >= 120 s, and <= 3 % with the
+// cell below 3800 mV on two refreshes in a row or <= 3450 mV on three), a 60 s grace that external power cancels, then sync (kernel sync(), on its own thread,
+// waited for at most 10 s) and 0035's autoreset flag (wuji_autoreset_note_reboot: the autoreset thread flushes the log and does the PSCI
+// SYSTEM_RESET2 warm reset 5 s later). Android then shuts down at its own empty point. AtCriticalLevel stays sheng's <= 2 % (publish).
+// While the battery is low on battery power the refresh runs every 10 s instead of 30 s. Plugged in, the guard only logs its row.
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include "WujiLog.h"
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -68,6 +78,75 @@ constexpr uint32_t kLoggedCycles = 3;
 // wuji B1: the last power row (mach time) and the charge counter then; outside the class as gRing (its kalloc_type signature is __TEXT).
 uint64_t gRowAt;
 int32_t gRowUah;
+// wuji b11 low-battery guard (guardCheck); outside the class for the same reason as gRing.
+constexpr uint32_t kLowRefreshMs = 10000, kGuardPercent = 3, kGuardMv = 3450, kGuardPercentHits = 2, kGuardMvHits = 3;
+// A gauge reading of <= 3 % counts only while the cell voltage agrees (below this, or unread): a cell that is really at 3 % and
+// discharging sits near 3.5 V (Android healthd here: 4456 mV at 100 %), so this never holds back a real trigger, only a gauge glitch.
+constexpr int kGuardPercentAgreeMv = 3800;
+constexpr uint32_t kGuardGraceS = 60, kGuardSyncMs = 10000, kGuardMinUptimeS = 120, kGuardRowS = 300;
+constexpr uint64_t kGuardSameRefreshNs = 8000000000ull;   // cycles closer than this (a notification burst) count as one refresh
+enum GuardState : uint32_t {GuardIdle = 0, GuardGrace = 1, GuardSyncing = 2, GuardDone = 3};
+volatile uint32_t gGuardState, gGuardCancel, gGuardSyncDone;
+bool gGuardFast, gGuardDryShown;
+uint32_t gGuardPercentHits, gGuardMvHits;
+uint64_t gGuardLastNs, gGuardRowNs;
+}
+extern "C" void wuji_autoreset_note_reboot(void) __attribute__((weak_import));   // 0035 (bsd/kern/kern_xxx.c): reset 5 s later
+extern "C" int sync(void *p, void *uap, int32_t *retval);                         // bsd/vfs/vfs_syscalls.c: every mount, MNT_NOWAIT
+
+namespace {
+// The guard's words, in __DATA_CONST as WUJI_LOG's formats (the kernel's __TEXT has to fit a hole of the original __PRELINK_TEXT).
+#define GUARD_TEXT(name, text) const char name[] __attribute__((section("__DATA_CONST,__const"))) = text
+GUARD_TEXT(kGuardIdle, "idle");
+GUARD_TEXT(kGuardGrace, "grace");
+GUARD_TEXT(kGuardSyncing, "syncing");
+GUARD_TEXT(kGuardDone, "done");
+GUARD_TEXT(kGuardFastText, " fast");
+GUARD_TEXT(kGuardNone, "");
+GUARD_TEXT(kGuardSyncLate, "still running, going on");
+GUARD_TEXT(kGuardAutoreset, "wuji-autoreset");
+#undef GUARD_TEXT
+uint64_t uptimeNs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+void guardSyncThread(void *, wait_result_t) {
+    (void)sync(nullptr, nullptr, nullptr);
+    __atomic_store_n(&gGuardSyncDone, 1u, __ATOMIC_RELEASE);
+    thread_terminate(current_thread());
+}
+// The grace, then the bounded sync and the reset request. Runs on its own thread so the work loop never waits.
+void guardThread(void *, wait_result_t) {
+    for (uint32_t i = 0; i < kGuardGraceS; ++i) {
+        IOSleep(1000);
+        if (__atomic_load_n(&gGuardCancel, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gGuardState, (uint32_t)GuardIdle, __ATOMIC_RELEASE);
+            WUJI_LOG("wuji battery guard: external power returned, reset cancelled after %u s\n", i + 1);
+            thread_terminate(current_thread());
+            return;
+        }
+    }
+    __atomic_store_n(&gGuardState, (uint32_t)GuardSyncing, __ATOMIC_RELEASE);
+    WUJI_LOG("wuji battery guard: grace over; sync (at most %u ms)\n", kGuardSyncMs);
+    const uint64_t from = uptimeNs();
+    thread_t syncer = nullptr;
+    if (kernel_thread_start(guardSyncThread, nullptr, &syncer) == KERN_SUCCESS) thread_deallocate(syncer);
+    else __atomic_store_n(&gGuardSyncDone, 1u, __ATOMIC_RELEASE);
+    for (uint32_t waited = 0; waited < kGuardSyncMs && !__atomic_load_n(&gGuardSyncDone, __ATOMIC_ACQUIRE); waited += 100) IOSleep(100);
+    const bool done = __atomic_load_n(&gGuardSyncDone, __ATOMIC_ACQUIRE) != 0;
+    WUJI_LOG("wuji battery guard: sync %s after %llu ms\n", done ? kGuardDone : kGuardSyncLate, (uptimeNs() - from) / 1000000ull);
+    int autoreset = 0;
+    PE_parse_boot_argn(kGuardAutoreset, &autoreset, sizeof autoreset);
+    __atomic_store_n(&gGuardState, (uint32_t)GuardDone, __ATOMIC_RELEASE);
+    if (autoreset > 0 && &wuji_autoreset_note_reboot) {
+        WUJI_LOG("wuji battery guard: low battery: resetting through wuji-autoreset (log flush, PSCI reset in 5 s)\n");
+        wuji_autoreset_note_reboot();
+    } else {
+        WUJI_LOG("wuji battery guard: low battery, but wuji-autoreset is off in this boot: no reset\n");
+    }
+    thread_terminate(current_thread());
+}
 }
 
 class WujiBattery : public IOPMPowerSource {
@@ -201,6 +280,53 @@ class WujiBattery : public IOPMPowerSource {
         gRowAt = now;
         if ((bm.valid >> BmCharge) & 1) gRowUah = (int32_t)uah;
     }
+    // wuji b11: the low-battery guard (file comment). Every finished refresh cycle; cycles within 8 s of the last one that counted are
+    // one refresh (a notification burst), except that external power cancels a running grace at once.
+    void guardCheck(const ShengBatterySnapshot &s) {
+        const uint64_t now = uptimeNs();
+        const bool external = !s.external_known || s.external;   // unknown counts as plugged: never trigger on a missing reading
+        const bool discharging = !external && s.current_ma < 0;  // snapshot current: positive while the cell takes charge
+        gGuardFast = !external && ((s.charge_known && s.percent <= 10) || (s.voltage_mv > 0 && s.voltage_mv < 3600));
+        const uint32_t state = __atomic_load_n(&gGuardState, __ATOMIC_ACQUIRE);
+        if (state == GuardGrace && external) __atomic_store_n(&gGuardCancel, 1u, __ATOMIC_RELEASE);
+        if (!gGuardRowNs || now - gGuardRowNs >= kGuardRowS * 1000000000ull) {
+            if (!gGuardRowNs)
+                WUJI_LOG("wuji battery guard: on (critical = no external power, discharging, uptime >= %u s, <= %u %% below %d mV on %u "
+                         "refreshes or <= %u mV on %u; grace %u s, then sync <= %u ms and wuji-autoreset; AtCriticalLevel stays <= 2 %%)\n",
+                         kGuardMinUptimeS, kGuardPercent, kGuardPercentAgreeMv, kGuardPercentHits, kGuardMv, kGuardMvHits, kGuardGraceS,
+                         kGuardSyncMs);
+            gGuardRowNs = now;
+            WUJI_LOG("wuji battery guard: %d%% %d mV %d mA ext %d%s -> %s (hits %u/%u)\n", s.percent, s.voltage_mv, s.current_ma,
+                     s.external_known ? s.external : -1, gGuardFast ? kGuardFastText : kGuardNone,
+                     state == GuardIdle ? kGuardIdle : state == GuardGrace ? kGuardGrace : state == GuardSyncing ? kGuardSyncing : kGuardDone,
+                     gGuardPercentHits, gGuardMvHits);
+        }
+        if (state != GuardIdle) return;
+        if (gGuardLastNs && now - gGuardLastNs < kGuardSameRefreshNs) return;
+        gGuardLastNs = now;
+        const bool low = discharging && s.charge_known && s.percent <= (int)kGuardPercent &&
+                         (s.voltage_mv <= 0 || s.voltage_mv < kGuardPercentAgreeMv);
+        const bool weak = discharging && s.voltage_mv > 0 && s.voltage_mv <= (int)kGuardMv;
+        gGuardPercentHits = low ? gGuardPercentHits + 1 : 0;
+        gGuardMvHits = weak ? gGuardMvHits + 1 : 0;
+        if (gGuardPercentHits < kGuardPercentHits && gGuardMvHits < kGuardMvHits) return;
+        if (now < kGuardMinUptimeS * 1000000000ull) {
+            if (!gGuardDryShown)
+                WUJI_LOG("wuji battery guard: critical (%d%%, %d mV, %d mA) at %llu s: would reset (dry, uptime < %u s)\n", s.percent,
+                         s.voltage_mv, s.current_ma, now / 1000000000ull, kGuardMinUptimeS);
+            gGuardDryShown = true;
+            return;
+        }
+        __atomic_store_n(&gGuardCancel, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGuardSyncDone, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGuardState, (uint32_t)GuardGrace, __ATOMIC_RELEASE);
+        gGuardPercentHits = gGuardMvHits = 0;
+        WUJI_LOG("wuji battery guard: critical (%d%%, %d mV, %d mA out) at %llu s: reset in %u s unless external power returns\n",
+                 s.percent, s.voltage_mv, -s.current_ma, now / 1000000000ull, kGuardGraceS);
+        thread_t thread = nullptr;
+        if (kernel_thread_start(guardThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+        else __atomic_store_n(&gGuardState, (uint32_t)GuardIdle, __ATOMIC_RELEASE);
+    }
     void publish() {
         ShengBatterySnapshot s;
         sheng_battmgr_snapshot(&bm, &s);
@@ -250,6 +376,7 @@ class WujiBattery : public IOPMPowerSource {
         recordRaw();
         logCycle();
         powerRow();
+        guardCheck(s);
         if (!published && !s.charge_known) {
             WUJI_LOG("wuji battery: not published yet (no charge reading, cycle %u)\n", bm.cycles_done);
             return;  // no charge reading yet: 0 % would read as an empty battery
@@ -335,7 +462,7 @@ class WujiBattery : public IOPMPowerSource {
         if (!self || !self->wasUp) return;
         sheng_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);
-        sender->setTimeoutMS(kRefreshMs);
+        sender->setTimeoutMS(gGuardFast ? kLowRefreshMs : kRefreshMs);   // wuji b11: every 10 s while low on battery power
     }
 
 public:
