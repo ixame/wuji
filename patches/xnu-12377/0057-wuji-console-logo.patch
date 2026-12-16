@@ -63,7 +63,7 @@ wuji-console-text=0: the -v console stops drawing text; kits/wuji/WujiBootLogo.c
  		return;
  	}
 +	if (__improbable(wuji_console_text < 0)) {
-+		int text = 1;
++		int text = 0;
 +		(void)PE_parse_boot_argn("wuji-console-text", &text, sizeof(text));
 +		wuji_console_text = text;
 +	}
