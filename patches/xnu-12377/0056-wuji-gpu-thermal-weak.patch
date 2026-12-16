@@ -1,21 +1,95 @@
 From 0786b772b105c9ef777c4f85e574bfba218c01ef Mon Sep 17 00:00:00 2001
 From: huhu <huhu@huhudeMac-mini.local>
 Date: Tue, 15 Dec 2026 16:17:34 +0800
-Subject: [PATCH] wuji: GPU thermal-cap placeholders in wuji_cpu.c are weak
+Subject: [PATCH] wuji: GPU thermal-cap placeholders in wuji_cpu.c are weak;
+ governor telemetry, activity floors, 95 C step-down
 
 The Adreno 840 driver (kits/wuji/WujiGpu.c, from UniXNU-pudding's pudding_gpu.c) defines
 pandora_gpu_thermal_top and pandora_gpu_level_count; wuji_cpu.c only kept placeholders.
+
+wuji B1 (scratchpad perf-plan.md P1, P4, P5):
+- P1: a governor line every tick from 10 s up (the round gate printed about one 60 s line in ten);
+  per domain the add chain's factor (1.36 / 1.14), "avg ... requested", "pdp-readback" for the
+  meaningless PERF_LIMITS_GET value, windows per level band, ramp misses, the firmware's level read
+  about once a second and how often it was under the request; pandora_idle_log() at each line; new
+  formats in __DATA_CONST (CPU_LOG).
+- P4: floors follow activity (UniXNU-sheng CpuFreqProbe.cpp): a touch report boosts domain 0 to
+  level 17+ and domain 1 to level 14+ for 600 ms; the old floors 11 / 8 only within 300 ms of a
+  touch or of GPU submissions in 2 of 4 windows; otherwise none. wuji-f 0x2000000 keeps the static
+  floors. wuji_touch_frames and pandora_gpu_issued are weak here (TouchProbe.cpp, WujiGpu.c).
+- P5: the step-down starts at 95 C (was 105 C, where the CPUCP firmware clamps), the pause step at
+  the DT's 112 C (was 118 C); cap-change lines at most about once a second.
 ---
- bsd/dev/wuji_cpu.c | 5 +++--
- 1 file changed, 3 insertions(+), 2 deletions(-)
+ bsd/dev/wuji_cpu.c | 194 ++++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 177 insertions(+), 17 deletions(-)
 
 diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
-index b0365bc..fb16a24 100644
+index b0365bc..cdab2a1 100644
 --- a/bsd/dev/wuji_cpu.c
 +++ b/bsd/dev/wuji_cpu.c
-@@ -527,8 +527,9 @@ cpu_temps(bool all)
+@@ -73,8 +73,14 @@ extern bool pandora_cpu_inited(int cpu);                   /* osfmk/arm/pandora_
+ static inline void pandora_perfctl_start(void) {}
+ static inline void pandora_perfctl_log(void) {}
+ extern void pandora_idle_start(void);                       /* osfmk/arm/pandora_cpu_idle.c (0215) */
++extern void pandora_idle_log(void);                         /* osfmk/arm/wuji_cpu_idle.c (0215), at each governor line */
+ static inline void pandora_prof_start(void) {}
+ static inline void pandora_autoswipe_start(void) {}
++/* wuji: printf with the format in __DATA_CONST (as package/WujiLog.h's WUJI_LOG): the kernel's __TEXT has no room left. */
++#define CPU_LOG(format, ...) do { \
++	static const char cpu_log_format[] __attribute__((section("__DATA_CONST,__const"))) = format; \
++	printf(cpu_log_format, ##__VA_ARGS__); \
++} while (0)
+ 
+ #define PDP_MBOX_TX_PA          0x19980000ull   /* qcom,pdp0 "tx" registers */
+ #define PDP_MBOX_TX_CMD(ch)     (0x100u + (ch) * 8u + 4u)
+@@ -302,10 +308,14 @@ struct cpu_domain {
+ 	uint32_t floor, quiet;           /* the active floor; windows in a row under 10 % busy */
+ 	vm_offset_t fast, fast_db;       /* fast channel (method 2) and its doorbell */
+ 	uint64_t fast_db_set, fast_db_keep;
++	/* wuji B1, per governor line: windows per level band (0-5, 6-11, 12-18, 19-22, 23+); windows with the busiest CPU at
++	 * 90 % or more below the cap (ramp misses); the firmware's level read about once a second, and how often it was under
++	 * the request (LMh or another firmware limit clipping it) and the lowest it read */
++	uint32_t band[5], ramp_miss, fw_samples, fw_below, fw_low;
+ };
+ static struct cpu_domain cpu_dom[2] = {
+-	{ cpu_khz0, sizeof(cpu_khz0) / 4, 0, 6, 0, 27, ~0u, 0, 0, 0, 0, 0, 0, 0, 0, 11, 0, 0, 0, 0, 0 },
+-	{ cpu_khz1, sizeof(cpu_khz1) / 4, 6, 2, 0, 26, ~0u, 0, 0, 0, 0, 0, 0, 0, -1, 8, 0, 0, 0, 0, 0 },
++	{ cpu_khz0, sizeof(cpu_khz0) / 4, 0, 6, 0, 27, ~0u, 0, 0, 0, 0, 0, 0, 0, 0, 11, 0, 0, 0, 0, 0, { 0 }, 0, 0, 0, 0 },
++	{ cpu_khz1, sizeof(cpu_khz1) / 4, 6, 2, 0, 26, ~0u, 0, 0, 0, 0, 0, 0, 0, -1, 8, 0, 0, 0, 0, 0, { 0 }, 0, 0, 0, 0 },
+ };
+ static uint64_t cpu_busy_sum[8];
+ 
+@@ -392,9 +402,10 @@ cpu_try(uint32_t d, uint32_t level, int method, const char *how)
+ 	const int r = cpu_set_level_via(d, level, method);
+ 	IOSleep(20);
+ 	const uint32_t fw = cpu_get(d, 0x8, 1);
+-	printf("PANDORA CPU: check: domain %u level %u (%u MHz) by %s: result %d, firmware level now %d, cpu %u about %u MHz "
+-	    "(this measure reads about 1.36 x the clock)\n", d, level, dm->khz[level] / 1000, how, r, (int)fw, dm->first,
+-	    cpu_clock_on((int)dm->first));
++	/* wuji: the add chain's factor is per core type (live127: domain 0 1.36, domain 1 1.14), not a clock error */
++	CPU_LOG("PANDORA CPU: check: domain %u level %u (%u MHz) by %s: result %d, firmware level now %d, cpu %u about %u MHz "
++	    "(this measure reads about %s x the clock)\n", d, level, dm->khz[level] / 1000, how, r, (int)fw, dm->first,
++	    cpu_clock_on((int)dm->first), d ? "1.14" : "1.36");
+ 	return r == 0 && fw == level;
+ }
+ 
+@@ -520,21 +531,28 @@ cpu_temps(bool all)
+  * Boot-arg pandora_thermal_test=N: every threshold N degrees lower, to exercise this at an ordinary load.
+  * Patch 0257: under these, the body temperature's caps (pandora_cpu_body_cap, from pandora_therm.c), which
+  * hold the clusters far below such junction temperatures, as Android's mi_thermald does.
++ * wuji B1 (P5): every boot spent about 30 s at 105.1-105.5 C on the little cores, where the CPUCP firmware clamps (LMh)
++ * and reads back levels under the request: the step-down now starts at 95 C, hysteresis 5 (UniXNU-pudding's
++ * pudding_cpu.c steps at 85/95/100 C), so the launch storm stays under the firmware's clamp. The pause step is wuji's own
++ * DT cpuN-emerg0-cfg 112 C (the 118 C above is the phone's); the 114 C hot-unplug stays. A cap change is logged at most
++ * about once a second; the governor line counts them.
+  */
+-#define T_HAL       1050    /* tenths of a degree */
++#define T_HAL       950     /* tenths of a degree */
+ #define T_HAL_HYST  50
+ #define T_PLUG      1140
  #define T_PLUG_HYST 60
- #define T_PAUSE     1180
+-#define T_PAUSE     1180
++#define T_PAUSE     1120
  #define T_GPU       950
 -uint32_t pandora_gpu_thermal_top = 0;
 -const uint32_t pandora_gpu_level_count = 0;
@@ -25,3 +99,239 @@ index b0365bc..fb16a24 100644
  extern void pandora_cpu_recommend(uint64_t cores);  /* osfmk/arm/pandora_cpu_idle.c */
  static uint32_t cpu_tcap[2] = { ~0u, ~0u };          /* level cap per domain, ~0u = none */
  static uint32_t cpu_bcap[2] = { ~0u, ~0u };          /* 0257: the body temperature's level cap, ~0u = none */
+ static uint64_t cpu_t_out;                           /* cores taken from the scheduler for heat */
+ static int32_t cpu_t_test;                           /* tenths added to readings (pandora_thermal_test) */
+ static uint32_t cpu_t_logged;
++static uint32_t cpu_t_changes;                       /* wuji B1: cap or core changes since the last governor line */
+ 
+ /* The highest valid reading of sensors FIRST .. FIRST + COUNT - 1 of group G, or INT32_MIN. */
+ static int32_t
+@@ -618,7 +636,8 @@ cpu_thermal(void)
+ 			changed = true;
+ 		}
+ 	}
+-	if (out != cpu_t_out) {
++	const bool cores = out != cpu_t_out;
++	if (cores) {
+ 		pandora_cpu_recommend(~out & 0xffull);
+ 		cpu_t_out = out;
+ 		changed = true;
+@@ -639,8 +658,18 @@ cpu_thermal(void)
+ 			changed = true;
+ 		}
+ 	}
+-	if (changed && cpu_t_logged < 400) {
++	/* wuji B1: at 95 C the caps move every 100 ms through the launch storm; a line at most every 10th look (about 1 s), and
++	 * at once when a core leaves or rejoins the scheduler; a change held back is shown once the second is up, so the last line
++	 * always has the caps in force */
++	static uint32_t looks, logged_at;
++	static bool held;
++	looks++;
++	cpu_t_changes += changed;
++	held = held || changed;
++	if (held && cpu_t_logged < 400 && (cores || !cpu_t_logged || looks - logged_at >= 10)) {
+ 		cpu_t_logged++;
++		logged_at = looks;
++		held = false;
+ 		printf("PANDORA THERMAL: hottest core little %d.%d big %d.%d C, gpu %d.%d C%s: level caps %d %d, cores off 0x%llx, "
+ 		    "gpu cap %u\n", hot[0] / 10, (hot[0] < 0 ? -hot[0] : hot[0]) % 10, hot[1] / 10, (hot[1] < 0 ? -hot[1] : hot[1]) % 10,
+ 		    g / 10, (g < 0 ? -g : g) % 10, cpu_t_test ? " (test offset)" : "", (int)cpu_tcap[0], (int)cpu_tcap[1], cpu_t_out,
+@@ -668,6 +697,93 @@ pandora_cpu_body_cap(uint32_t khz0, uint32_t khz6)
+ 	}
+ }
+ 
++/*
++ * wuji B1 (P4): floors that follow activity, UniXNU-sheng's model (package/CpuFreqProbe.cpp: a touch boost, a frame floor
++ * from GPU submissions in 2 of the last 4 windows, otherwise none). The static floors (level 11 = 1.67 GHz on cores 0-5,
++ * level 8 = 1.75 GHz on 6-7) held the little cores at about 1.6 GHz at 8 % busy, because "quiet" needs all six under 10 %
++ * for 12 windows in a row. Now:
++ *   - a touch report (package/TouchProbe.cpp publishes, wuji_touch_frames[5]) boosts for 600 ms: domain 0 at least level
++ *     17 (2.36 GHz), domain 1 at least level 14 (2.67 GHz); not pudding's top level, which heats the six-core domain;
++ *   - within 300 ms of a touch report or of a window that ends 2 of the last 4 with new GPU submissions
++ *     (pandora_gpu_issued, package/WujiGpu.c), the old floors with their quiet release;
++ *   - otherwise no floor: plain schedutil.
++ * Thermal and body caps still win over every floor. wuji-f bit 0x2000000 (WUJI_F_CPU_STATIC_FLOOR, free since the sleep
++ * test bits left the tree) keeps the static floors and no boost, as before. Counted per governor line.
++ */
++#define WUJI_F_CPU_STATIC_FLOOR 0x02000000u
++/* Weak: package/TouchProbe.cpp and package/WujiGpu.c define the real ones when they are linked in; without them nothing moves. */
++__attribute__((weak)) volatile int32_t wuji_touch_frames[8];
++__attribute__((weak)) uint32_t pandora_gpu_issued(void);
++__attribute__((weak)) uint32_t
++pandora_gpu_issued(void)
++{
++	return 0;
++}
++static const uint32_t cpu_boost_level[2] = { 17, 14 };
++static struct {
++	bool on, boosting, flooring;
++	int32_t touch_seen;
++	uint32_t gpu_seen, gpu_windows;   /* the last fence seen; bit N: new submissions N windows ago */
++	uint64_t touch_at, frame_at, keep, boost;
++	uint32_t boosts, floors, boost_windows, floor_windows, free_windows;
++} cpu_act;
++
++/* Once per window: 2 touch boost, 1 the floors (always with the static floors), 0 no floor. */
++static uint32_t
++cpu_activity(uint64_t now)
++{
++	if (!cpu_act.on) {
++		cpu_act.floor_windows++;
++		return 1;
++	}
++	const int32_t touch = wuji_touch_frames[5];
++	if (touch != cpu_act.touch_seen) {
++		cpu_act.touch_seen = touch;
++		cpu_act.touch_at = now;
++	}
++	const uint32_t gpu = pandora_gpu_issued(), w = (cpu_act.gpu_windows << 1 | (gpu != cpu_act.gpu_seen)) & 0xfu;
++	cpu_act.gpu_seen = gpu;
++	cpu_act.gpu_windows = w;
++	if ((w & 1) + (w >> 1 & 1) + (w >> 2 & 1) + (w >> 3 & 1) >= 2) {
++		cpu_act.frame_at = now;
++	}
++	const bool boost = cpu_act.touch_at && now - cpu_act.touch_at < cpu_act.boost;
++	const bool floor = boost || (cpu_act.touch_at && now - cpu_act.touch_at < cpu_act.keep) ||
++	    (cpu_act.frame_at && now - cpu_act.frame_at < cpu_act.keep);
++	cpu_act.boosts += boost && !cpu_act.boosting;
++	cpu_act.floors += floor && !boost && !cpu_act.flooring;
++	cpu_act.boosting = boost;
++	cpu_act.flooring = floor && !boost;
++	if (boost) {
++		cpu_act.boost_windows++;
++	} else if (floor) {
++		cpu_act.floor_windows++;
++	} else {
++		cpu_act.free_windows++;
++	}
++	return boost ? 2 : floor ? 1 : 0;
++}
++
++static void
++cpu_activity_start(void)
++{
++	uint32_t f = 0;
++	(void)PE_parse_boot_argn("wuji-f", &f, sizeof(f));
++	cpu_act.on = !(f & WUJI_F_CPU_STATIC_FLOOR);
++	nanoseconds_to_absolutetime(300 * NSEC_PER_MSEC, &cpu_act.keep);
++	nanoseconds_to_absolutetime(600 * NSEC_PER_MSEC, &cpu_act.boost);
++	cpu_act.touch_seen = wuji_touch_frames[5];
++	cpu_act.gpu_seen = pandora_gpu_issued();
++	if (cpu_act.on) {
++		CPU_LOG("PANDORA CPU: governor: floors follow activity: touch boost %u ms (domain 0 level %u+, domain 1 level %u+), "
++		    "floors %u / %u within %u ms of a touch or GPU submissions, else none (wuji-f 0x%x: static floors)\n", 600u,
++		    cpu_boost_level[0], cpu_boost_level[1], cpu_dom[0].floor, cpu_dom[1].floor, 300u, WUJI_F_CPU_STATIC_FLOOR);
++	} else {
++		CPU_LOG("PANDORA CPU: governor: static floors %u / %u, no touch boost (wuji-f 0x%x)\n", cpu_dom[0].floor,
++		    cpu_dom[1].floor, WUJI_F_CPU_STATIC_FLOOR);
++	}
++}
++
+ static void
+ cpu_governor(void)
+ {
+@@ -718,6 +834,10 @@ cpu_governor(void)
+ 		cpu_t_test = t_test * 10;
+ 		printf("PANDORA THERMAL: test: every threshold %d C lower\n", t_test);
+ 	}
++	cpu_activity_start();
++	for (uint32_t d = 0; d < 2; d++) {
++		cpu_dom[d].fw_low = ~0u;
++	}
+ 	for (uint64_t round = 0;; round++) {
+ 		IOSleep(16);
+ 		now = mach_absolute_time();
+@@ -733,6 +853,7 @@ cpu_governor(void)
+ 		if (round % 6 == 0) {
+ 			cpu_thermal();   /* 0213: every ~100 ms */
+ 		}
++		const uint32_t act = cpu_activity(now);   /* wuji B1 (P4) */
+ 		for (uint32_t d = 0; d < 2; d++) {
+ 			struct cpu_domain *dm = &cpu_dom[d];
+ 			uint32_t busy = 0;
+@@ -742,6 +863,15 @@ cpu_governor(void)
+ 			dm->busy_sum += busy;
+ 			dm->khz_sum += dm->khz[dm->level];
+ 			dm->windows++;
++			dm->band[dm->level <= 5 ? 0 : dm->level <= 11 ? 1 : dm->level <= 18 ? 2 : dm->level <= 22 ? 3 : 4]++;
++			if (round % 64 == 32) {   /* wuji B1: the firmware's level about once a second */
++				const uint32_t fw = cpu_get(d, 0x8, 1);
++				if (fw < dm->levels) {
++					dm->fw_samples++;
++					dm->fw_below += fw < dm->level;
++					dm->fw_low = fw < dm->fw_low ? fw : dm->fw_low;
++				}
++			}
+ 			if (dm->fixed != ~0u) {
+ 				continue;
+ 			}
+@@ -755,7 +885,12 @@ cpu_governor(void)
+ 			const uint32_t bcap = __atomic_load_n(&cpu_bcap[d], __ATOMIC_RELAXED);
+ 			uint32_t top = cpu_tcap[d] < dm->top ? cpu_tcap[d] : dm->top;   /* 0213: the temperature cap */
+ 			top = bcap < top ? bcap : top;                                  /* 0257: the body temperature's */
+-			const uint32_t floor = dm->quiet >= 12 ? 0 : (dm->floor < top ? dm->floor : top);
++			dm->ramp_miss += busy >= 900 && dm->level < top;
++			/* wuji B1 (P4): the touch boost's floor whatever the load; the old floor (with its quiet release) only
++			 * near activity; none otherwise */
++			uint32_t floor = act == 2 ? (cpu_boost_level[d] > dm->floor ? cpu_boost_level[d] : dm->floor) :
++			    act == 1 && dm->quiet < 12 ? dm->floor : 0;
++			floor = floor < top ? floor : top;
+ 			uint32_t want = floor;
+ 			while (want < top && dm->khz[want] < need) {
+ 				want++;
+@@ -805,7 +940,10 @@ cpu_governor(void)
+ 		}
+ 		if (now - last_log >= two) {
+ 			last_log = now;
+-			if (round < 4000 || (round % 1250) < 125) {
++			/* wuji B1: every line from 10 s up; the round gate was written for 2 s lines and at 60 s it printed about one
++			 * line in ten (live127: 99.9 s, then 399.9 s) */
++			const bool show = log_s >= 10 || round < 4000 || (round % 1250) < 125;
++			if (show) {
+ 				uint64_t w = cpu_dom[0].windows ? cpu_dom[0].windows : 1;
+ 				printf("PANDORA CPU: governor: busy per cpu %llu %llu %llu %llu %llu %llu | %llu %llu %%\n",
+ 				    cpu_busy_sum[0] / w / 10, cpu_busy_sum[1] / w / 10, cpu_busy_sum[2] / w / 10, cpu_busy_sum[3] / w / 10,
+@@ -819,17 +957,39 @@ cpu_governor(void)
+ 				struct cpu_domain *dm = &cpu_dom[d];
+ 				const uint32_t limit = cpu_get(d, 0x6, 1), fw = cpu_get(d, 0x8, 1);
+ 				const bool taken = fw != ~0u && fw < dm->levels && fw != dm->level;
+-				if (round < 4000 || (round % 1250) < 125) {
+-					printf("PANDORA CPU: governor: domain %u busy %llu%% avg %llu MHz, level %u (%u MHz), %u changes, limit %d, firmware %d%s\n",
+-					    d, dm->windows ? dm->busy_sum / dm->windows / 10 : 0, dm->windows ? dm->khz_sum / dm->windows / 1000 : 0,
+-					    dm->level, dm->khz[dm->level] / 1000, dm->changes, (int)limit, (int)fw, taken ? " (taken)" : "");
++				if (show) {
++					/* wuji B1: "avg" is the mean requested clock, not a measured one; "pdp-readback" is PERF_LIMITS_GET,
++					 * which reads 255 / 2 once the fast channels run and limits nothing (d1 ran levels 17-26 under "2") */
++					const uint64_t n = dm->windows ? dm->windows : 1;
++					CPU_LOG("PANDORA CPU: governor: domain %u busy %llu%% avg %llu MHz requested, level %u (%u MHz), %u changes, "
++					    "pdp-readback %d, firmware %d%s\n", d, dm->busy_sum / n / 10, dm->khz_sum / n / 1000, dm->level,
++					    dm->khz[dm->level] / 1000, dm->changes, (int)limit, (int)fw, taken ? " (taken)" : "");
++					CPU_LOG("PANDORA CPU: governor: domain %u windows %llu: levels 0-5 %llu%%, 6-11 %llu%%, 12-18 %llu%%, "
++					    "19-22 %llu%%, 23+ %llu%%; ramp misses %u; firmware under the request %u of %u reads (lowest %d); "
++					    "cap %d\n", d, dm->windows, dm->band[0] * 100ull / n, dm->band[1] * 100ull / n, dm->band[2] * 100ull / n,
++					    dm->band[3] * 100ull / n, dm->band[4] * 100ull / n, dm->ramp_miss, dm->fw_below, dm->fw_samples,
++					    (int)dm->fw_low, (int)cpu_tcap[d]);
+ 				}
+ 				if (taken) {
+ 					dm->level = fw;
+ 				}
+ 				dm->busy_sum = dm->khz_sum = dm->windows = 0;
+ 				dm->changes = 0;
++				dm->band[0] = dm->band[1] = dm->band[2] = dm->band[3] = dm->band[4] = 0;
++				dm->ramp_miss = dm->fw_below = dm->fw_samples = 0;
++				dm->fw_low = ~0u;
++			}
++			if (show) {
++				const uint64_t n = cpu_act.boost_windows + cpu_act.floor_windows + cpu_act.free_windows;
++				const uint64_t m = n ? n : 1;
++				CPU_LOG("PANDORA CPU: governor: %s: %u touch boosts (%llu%% of windows), %u floor starts (%llu%% at the floor), "
++				    "%llu%% no floor; thermal %u cap changes\n", cpu_act.on ? "activity floors" : "static floors",
++				    cpu_act.boosts, cpu_act.boost_windows * 100ull / m, cpu_act.floors, cpu_act.floor_windows * 100ull / m,
++				    cpu_act.free_windows * 100ull / m, cpu_t_changes);
++				pandora_idle_log();
+ 			}
++			cpu_act.boosts = cpu_act.floors = cpu_act.boost_windows = cpu_act.floor_windows = cpu_act.free_windows = 0;
++			cpu_t_changes = 0;
+ 		}
+ 		if (now - last_pctl >= ten) {
+ 			last_pctl = now;

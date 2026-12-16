@@ -7,10 +7,14 @@
  *
  * The bitmask boot argument "wuji-f" (uint32): nothing in these files runs unless WUJI_F_AUDIO is set. Sub-options follow the
  * convention "feature bit << 8, << 16, << 24" so that features with bits below 0x100 never collide:
- *   0x00000004 WUJI_F_AUDIO        ADSP start (or attach) + GLINK + "adsp_apps" + SPF ready + amplifier ids + graphs opened (silent)
+ *   0x00000004 WUJI_F_AUDIO        ADSP start (or attach) + GLINK + "adsp_apps" + SPF ready + amplifier ids, then the path up and the
+ *                                  audio service iOS's plug-in opens (ShengAudioService.cpp, ShengAudioAbi.h), served "dry": the DSP
+ *                                  plays the ring with the amplifiers never powered (same ladder timing); the lock-sound press at 260 s
  *   0x00000400 WUJI_F_AUDIO_TONE   also, once per boot and only with the battery at 30 % or more: the amplifiers loaded from their
  *                                  register scripts, the graphs started on the primary MI2S SD1, a 1 s 1 kHz tone at -24 dBFS (10 ms
- *                                  ramps) between zeros, the amplifiers unmuted 12 dB below the acf's volume (WujiAudioAmp.c)
+ *                                  ramps) between zeros, the amplifiers unmuted 12 dB below the acf's volume (WujiAudioAmp.c); then
+ *                                  the service with the speakers (the AW88480 ladder at each start, -6 dB clamp; dry while the battery
+ *                                  is under 30 %, after an amplifier fault, three DSP stalls or wuji_audio_quiesce), no lock press
  *   0x00040000 WUJI_F_AUDIO_LOOK   survey only: SMEM/SMP2P state, amplifier ids (resets low, amp rails L12B_E0 / L1G_E0 voted on
  *                                  (never off), resets high, ids read); never starts the DSP, never writes an amplifier register
  *   0x04000000 WUJI_F_AUDIO_32     32-bit I2S slots (3.072 MHz bit clock) instead of 16-bit (1.536 MHz): the board's format
@@ -32,6 +36,13 @@ extern "C" {
 /* WujiAudio.cpp: the start hook (LegacyDisplayProbe.cpp, after wuji_battery_start()). Returns at once; does nothing when the bit
  * is clear. */
 void wuji_audio_start(void);
+/* b8e: ShengAudio published early (LegacyDisplayProbe.cpp's feature thread, ~52 s, before audiomxd loads the plug-in): the shared page
+ * and the service only, no hardware; starts asked for before the DSP path is up are served once it is. Nothing when the bit is clear or
+ * in the look mode. */
+void wuji_audio_publish(void);
+/* The reboot and panic paths (patch 0069): both amplifiers' reset pins low, one TLMM write each through windows mapped at start; no
+ * lock, mapping or I2C, so it is safe in panic context. Nothing when the bit is clear. */
+void wuji_audio_quiesce(void);
 
 /* ---- WujiAudioPas.c ---- */
 /* Waits (up to wait_s seconds) for the Data volume with the GPU addon's files (native_gpu_addon_stage >= 1). 0 or EAGAIN. */
@@ -90,6 +101,7 @@ extern char native_adsp_text[96];
 extern volatile int32_t native_audio_stats[16];
 extern volatile uint32_t native_audio_amps[6][4];
 extern volatile int32_t native_adsp_audio[8];
+extern volatile int32_t native_audio_serve[8];
 
 #ifdef __cplusplus
 }

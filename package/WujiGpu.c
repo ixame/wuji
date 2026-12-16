@@ -3597,6 +3597,10 @@ gpu_flush_all(void)
 
 /* 0195: time in pandora_gpu_submit (lookups, ring room, flush, framing), a line per 500 submissions. */
 static uint64_t gpu_stat_submits, gpu_stat_ns, gpu_stat_max_ns, gpu_stat_flushed, gpu_stat_ibs;
+/* wuji B1 (P3): the SUBMIT time split, mach time summed over the 500: waiting for gpu_lock (fence-check traps, the IRQ path and
+ * other clients hold it), the IB lookups, waiting for ring room, the flush walk; and how many BOs and 4 KiB entries the walk
+ * looked at, and how many pmap_is_modified() calls it made. The rest (allocation, framing, ring writes) is avg minus these. */
+static uint64_t gpu_stat_lock, gpu_stat_lookup, gpu_stat_ring, gpu_stat_flush, gpu_stat_bos, gpu_stat_entries, gpu_stat_looks;
 
 /* 0198: the frequency governor's wait channel; a submission after 50 ms without one sets the kick and
  * wakes it (gpu_dcvs_thread boosts, as msm_devfreq_active does). */
@@ -3728,7 +3732,9 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		return ENOMEM;
 	}
 	int err = 0;
+	const uint64_t t_alloc = mach_absolute_time();
 	lck_mtx_lock(&gpu_lock);
+	const uint64_t t_locked = mach_absolute_time();
 	unsigned hint = 0;   /* wuji: the previous IB's buffer, looked at first (IBs mostly share one) */
 	for (unsigned i = 0; i < n && !err; i++) {
 		err = EINVAL;
@@ -3755,6 +3761,7 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		}
 	}
 	/* Room in the ring for the frame (at most ~110 dwords) and the IB packets. */
+	const uint64_t t_looked = mach_absolute_time();
 	const uint32_t size = (uint32_t)(gpu_bufs[0].bytes / 4), need = 128 + 4 * n;
 	for (unsigned t = 0; !err; t++) {
 		uint32_t rptr = gr(CP_RB_RPTR);
@@ -3766,6 +3773,7 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		}
 		delay(100);
 	}
+	const uint64_t t_room = mach_absolute_time();
 	if (!err && gpu_flush_all()) {
 		/* The client's imported buffers out of the CPU caches: their pages are the caller's
 		 * cacheable memory, the GPU reads and writes them non-cacheably. 0195: only with
@@ -3777,6 +3785,8 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 			struct gpu_bo *b = &gpu_bos[j];
 			if (b->used && b->client == client && b->pages && b->iova) {
 				ppnum_t seen = 0;   /* the last kernel page looked at (dirty-only mode) */
+				gpu_stat_bos++;
+				gpu_stat_entries += b->bytes >> 12;
 				for (uint64_t k = 0; k < b->bytes >> 12; k++) {
 					/* wuji: only RAM: the display's scanout (a no-map carve-out, gpu_nc_lo..hi) has no physmap
 					 * address, and flushing it stopped the system (apfs-63). */
@@ -3803,6 +3813,7 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 							continue;   /* flushed (or found clean) just before */
 						}
 						seen = pn;
+						gpu_stat_looks++;
 						if (!pmap_is_modified(pn)) {
 							continue;
 						}
@@ -3817,6 +3828,7 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 			}
 		}
 	}
+	const uint64_t t_flushed = mach_absolute_time();
 	if (!err) {
 		gpu_reuse_check(client, ib, dw, n);   /* 0326 */
 		uint32_t thread = first == 0x70970001u ? 3 : 1;
@@ -3857,12 +3869,25 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		gpu_stat_ns += ns;
 		gpu_stat_max_ns = MAX(gpu_stat_max_ns, ns);
 		gpu_stat_ibs += n;
+		gpu_stat_lock += t_locked - t_alloc;
+		gpu_stat_lookup += t_looked - t_locked;
+		gpu_stat_ring += t_room - t_looked;
+		gpu_stat_flush += t_flushed - t_room;
 		if (++gpu_stat_submits % 500 == 0) {
-			printf("[PUGPU] SUBMIT: %llu submissions, avg %llu us, max %llu us, %llu IBs each, "
-			    "flushed %llu MiB each (flushall %d)\n", gpu_stat_submits, gpu_stat_ns / 500 / 1000,
-			    gpu_stat_max_ns / 1000, gpu_stat_ibs / 500, gpu_stat_flushed / 500 >> 20, gpu_flush_all());
+			/* wuji B1 (P3): "flushed" in KiB (MiB rounded every frame's few dirty pages down to 0) and the split above */
+			uint64_t lock, lookup, ring, flush;
+			absolutetime_to_nanoseconds(gpu_stat_lock, &lock);
+			absolutetime_to_nanoseconds(gpu_stat_lookup, &lookup);
+			absolutetime_to_nanoseconds(gpu_stat_ring, &ring);
+			absolutetime_to_nanoseconds(gpu_stat_flush, &flush);
+			GPU_LOG("[PUGPU] SUBMIT: %llu submissions, avg %llu us (lock wait %llu, lookup %llu, ring wait %llu, flush %llu), max %llu us, "
+			    "%llu IBs each, flushed %llu KiB each; flush walk %llu BOs, %llu entries, %llu page looks each (flushall %d)\n",
+			    gpu_stat_submits, gpu_stat_ns / 500 / 1000, lock / 500 / 1000, lookup / 500 / 1000, ring / 500 / 1000,
+			    flush / 500 / 1000, gpu_stat_max_ns / 1000, gpu_stat_ibs / 500, gpu_stat_flushed / 500 >> 10, gpu_stat_bos / 500,
+			    gpu_stat_entries / 500, gpu_stat_looks / 500, gpu_flush_all());
 			wuji_gpu_irq_report(gpu_stat_submits);
 			gpu_stat_ns = gpu_stat_max_ns = gpu_stat_flushed = gpu_stat_ibs = 0;
+			gpu_stat_lock = gpu_stat_lookup = gpu_stat_ring = gpu_stat_flush = gpu_stat_bos = gpu_stat_entries = gpu_stat_looks = 0;
 		}
 	}
 	lck_mtx_unlock(&gpu_lock);

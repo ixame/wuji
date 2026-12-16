@@ -300,6 +300,11 @@ extern volatile int32_t native_mic_capture[8] __attribute__((weak_import));
 #include "ShengAudioAbi.h"
 extern const ShengAudioDiag *sheng_audio_diag(void) __attribute__((weak_import));
 extern volatile uint64_t native_audio_pa __attribute__((weak_import));
+// wuji's service ladder (WujiAudio.cpp native_audio_serve): last start dry, its ladder ms, loud periods lost to ladders, starts, dry
+// starts, aborted runs, status checks, the largest gap between two checks (ms).
+extern volatile int32_t native_audio_serve[8] __attribute__((weak_import));
+static const char boot_log_audio_serve_format[] __attribute__((section("__DATA_CONST,__const"))) =
+    "[audio-serve] dry=%d warm_ms=%d lost=%d starts=%d dry_starts=%d faults=%d checks=%d maxgap=%d";
 extern char native_adsp_text[96] __attribute__((weak_import));
 extern char native_iokit_busy_text[4][192] __attribute__((weak_import));
 extern volatile int sheng_software_aes_state __attribute__((weak_import));
@@ -2343,6 +2348,11 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     }
     if (&native_audio_pa) {
       snprintf(row, sizeof row, "[audio-buffer] pa=%llx", (unsigned long long)native_audio_pa);
+      at = put(out, at, cap, row, sizeof row);
+    }
+    if (&native_audio_serve && native_audio_serve[3]) {
+      snprintf(row, sizeof row, boot_log_audio_serve_format, native_audio_serve[0], native_audio_serve[1], native_audio_serve[2],
+               native_audio_serve[3], native_audio_serve[4], native_audio_serve[5], native_audio_serve[6], native_audio_serve[7]);
       at = put(out, at, cap, row, sizeof row);
     }
   }

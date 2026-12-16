@@ -168,6 +168,61 @@ uc_log(const char *fmt, ...)
 	}
 }
 
+/* wuji: uc_log with the format in __DATA_CONST (as WujiLog.h's WUJI_LOG): the kernel's __TEXT hole is full. */
+#define UC_LOG(format, ...) do { \
+	static const char uc_log_format[] __attribute__((section("__DATA_CONST,__const"))) = format; \
+	uc_log(uc_log_format, ##__VA_ARGS__); \
+} while (0)
+
+/*
+ * wuji B1 (P3): WaitFence per client, split by the caller's timeout: [0] 0 (Turnip's retire sweep asks "done yet?", darwin_collect_retired
+ * -> dw_wait_fence_raw(fence, 0)), [1] up to 2 ms, [2] longer; calls and how many returned kIOReturnTimeout. The old counter mixed [0] and
+ * [1] for all clients and printed every 1000th (about one line a second while animating). Now a line per client at most every 30 s, with
+ * the counts since its last line. Outside the class: its kalloc_type signature is __TEXT.
+ */
+#define UC_FENCE_CLIENTS 16u
+static uint32_t uc_fence_calls[UC_FENCE_CLIENTS][3], uc_fence_timeouts[UC_FENCE_CLIENTS][3];
+static uint64_t uc_fence_since[UC_FENCE_CLIENTS], uc_fence_span;
+
+static void
+uc_fence_count(int client, uint64_t timeout_ns, bool timed_out)
+{
+	if (client < 0 || (unsigned)client >= UC_FENCE_CLIENTS) {
+		return;
+	}
+	const unsigned c = (unsigned)client, k = timeout_ns == 0 ? 0u : timeout_ns <= 2000000ull ? 1u : 2u;
+	__atomic_add_fetch(&uc_fence_calls[c][k], 1u, __ATOMIC_RELAXED);
+	if (timed_out) {
+		__atomic_add_fetch(&uc_fence_timeouts[c][k], 1u, __ATOMIC_RELAXED);
+	}
+	if (!__atomic_load_n(&uc_fence_span, __ATOMIC_RELAXED)) {
+		uint64_t span = 0;
+		nanoseconds_to_absolutetime(30ull * NSEC_PER_SEC, &span);
+		__atomic_store_n(&uc_fence_span, span, __ATOMIC_RELAXED);
+	}
+	const uint64_t now = mach_absolute_time();
+	uint64_t since = __atomic_load_n(&uc_fence_since[c], __ATOMIC_RELAXED);
+	if (!since) {
+		(void)__atomic_compare_exchange_n(&uc_fence_since[c], &since, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+		return;
+	}
+	if (now - since < uc_fence_span ||
+	    !__atomic_compare_exchange_n(&uc_fence_since[c], &since, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		return;
+	}
+	uint32_t n[3], t[3];
+	for (unsigned i = 0; i < 3; i++) {
+		n[i] = __atomic_exchange_n(&uc_fence_calls[c][i], 0u, __ATOMIC_RELAXED);
+		t[i] = __atomic_exchange_n(&uc_fence_timeouts[c][i], 0u, __ATOMIC_RELAXED);
+	}
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(now - since, &ns);
+	char who[20];
+	proc_selfname(who, sizeof(who));
+	UC_LOG("[PUGPU-UC] client %d (%s) fence waits in %llu s: timeout 0: %u (%u not done), up to 2 ms: %u (%u timed out), longer: %u "
+	    "(%u timed out)", client, who, ns / NSEC_PER_SEC, n[0], t[0], n[1], t[1], n[2], t[2]);
+}
+
 static IOReturn
 pudding_gpu_ret(int err)
 {
@@ -640,17 +695,16 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	if (ret == kIOReturnSuccess && out_len) {
 		memcpy(args->structureOutput, out, out_len);
 	}
-	if (ret == kIOReturnTimeout && m == NativeAdrenoMethodWaitFence) {
-		NativeAdrenoAbiWaitFence w = { 0, 0 };
+	NativeAdrenoAbiWaitFence w = { 0, 0 };
+	if (m == NativeAdrenoMethodWaitFence) {
 		if (in_len >= sizeof(w)) {
 			memcpy(&w, in, sizeof(w));
 		}
-		static uint32_t polls, waits;
-		if (w.timeout_ns <= 2000000ull) {
-			if ((++polls % 1000) == 1) {
-				uc_log("[PUGPU-UC] client %d short fence polls timed out %u times", client_, polls);
-			}
-		} else if (++waits <= 20 || (waits % 100) == 0) {
+		uc_fence_count(client_, w.timeout_ns, ret == kIOReturnTimeout);
+	}
+	if (ret == kIOReturnTimeout && m == NativeAdrenoMethodWaitFence) {
+		static uint32_t waits;
+		if (w.timeout_ns > 2000000ull && (++waits <= 20 || (waits % 100) == 0)) {
 			uc_log("[PUGPU-UC] client %d fence %llu timeout %llu ms (%u long waits)",
 			    client_, (unsigned long long)w.fence, (unsigned long long)(w.timeout_ns / 1000000ull), waits);
 		}

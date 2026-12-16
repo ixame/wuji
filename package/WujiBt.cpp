@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// wuji Bluetooth, milestone 3 (wuji-f bit 0x80): the official QcaBluetooth core brings the controller up (qbt_create and
-// qbt_boot_variant: Linux btqca.c qca_read_soc_version, the peripheral and 0xfc48 switch to 3.2 Mbaud, rampatch and NVM download,
-// HCI_Reset, BD address) over this board's UART, then reads the local version and BD_ADDR through qbt's host path.
+// wuji Bluetooth (wuji-f bit 0x80): the official QcaBluetooth core brings the controller up (qbt_create and qbt_boot_variant:
+// Linux btqca.c qca_read_soc_version, the peripheral and 0xfc48 switch to 3.2 Mbaud, rampatch and NVM download, HCI_Reset, BD
+// address) over this board's UART, reads the local version and BD_ADDR through qbt's host path, then serves iOS's bluetoothd
+// through QcaBluetooth's UART.SK transport (src/qbt_transport.c: kern.qbt_power_on, kern.qbt_boot, the com.apple.uart.sk.bluetooth
+// kernel control and pipe), as UniXNU-sheng BluetoothProbe.cpp (639d6a0) :440-480 does:
+// - wuji_bt_early (late probe, before launchd): the address on /chosen and the bluetooth node, the IOService named bluetooth,
+//   qbt_create and qbt_transport_init; the worker thread starts and waits. No hardware.
+// - wuji_bt_start (the feature thread's bluetooth step, after Wi-Fi's): the worker may touch the hardware; it brings the controller
+//   up, reports the power result to the transport, then loops: power requests, the UART polled into qbt and on to bluetoothd,
+//   bluetoothd's bytes into qbt_transmit, qbt_step, power off 0.5 s after bluetoothd closes or when the controller fails.
 // Nothing here runs while the bit is clear. Wi-Fi (wuji-f 0x2) may run alongside: the WCN rails and RF clock both radios need
 // have one owner (WujiWcnPower.c, sheng WcnPower.h shape) on the one apps RSC DRV 2 owner (Sm8850Platform/Sm8850Rpmh.c), and
 // this file never votes a rail itself; BT_EN stays this file's, WLAN_EN WujiWifi.c's. One kernel thread, polled FIFO mode, no interrupts, no DMA, no SMMU: QcaBluetooth's qbt_geni (DMA, IRQ 619, wake TLMM 27, the QUP 3
@@ -48,6 +55,8 @@
 //   bus's first APID), 0247-therm-read.patch pandora_spmi_read (:69-87, observer 0x0c4c0000 + 0x20 * APID) and
 //   0252-therm-tm-setup.patch pandora_spmi_write (:117-175, chnls 0x0c900000 + 0x200 * APID).
 #include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -61,10 +70,23 @@
 #include "Sm8850Platform/Sm8850GeniUart.h"
 #include "WujiWcnPower.h"
 #include "qbt.h"
+#include "qbt_transport.h"
 
 extern "C" {
 volatile int32_t wuji_bt_stats[8];
+// BootLog.c's [bluetooth] and [bluetooth uart] rows (sheng's layout, read weak): [0] 1 started, 2 on, 3 failed, 0 off; [1] last
+// power result; [2] baud; [3]/[4] qbt tx/rx bytes; [6] timeouts; [7] clock sleeps; [11] SE5 firmware revision; [12] QUP version;
+// [14] wuji_bt_stats[0] (100 + N: step N failed); [15] RX error bits; [17] product; [18] SoC; [19] rom << 16 | patch; [20] powered |
+// service << 1; [21] WCN owners; [26] malformed; [27] unmatched events; [28] bluetoothd bytes qbt refused.
+volatile uint64_t native_bluetooth_stats[32];
+// BootLog.c's [bluetooth proc] row (sheng): live pid and starts seen of bluetoothd, then of BlueTool.
+volatile uint32_t native_bluetooth_processes[4];
 extern volatile int32_t wuji_touch_stats[8];   // TouchProbe.cpp: [0] 1..3 while its thread runs, 4 or <0 when done; [4] detect tries
+}
+struct proc;
+extern "C" {   // the process watcher's (sheng BluetoothProbe.cpp processSeen)
+void proc_iterate(unsigned, int (*)(struct proc *, void *), void *, int (*)(struct proc *, void *), void *);
+int proc_pid(struct proc *);
 }
 
 namespace {
@@ -130,9 +152,16 @@ struct Bt {
     uint16_t hciWant;       // opcode hci() waits for; qReceive keeps its Command Complete/Status in hciEvent (H4 type first)
     uint8_t hciEvent[16];
     unsigned hciLength;
+    uint8_t bd[6];          // the BD address (publish(), from /chosen unique-chip-id); never logged
+    bool resources, broken, powered, service;   // broken: resources() failed once (nothing is retried on a later request)
+    IOService *radio;       // the bluetooth IOService bluetoothd matches
+    uint64_t refusedHost;   // bluetoothd bytes qbt_transmit did not take
+    uint8_t tx[2048];       // bluetoothd -> qbt_transmit (sheng's worker stack buffer, here on the heap)
 };
 Bt *gBt;
 uint32_t gStarted;
+// sheng wake()/waitUntil() event, the queued power request (1 on, 2 off) and the feature step's hardware gate.
+uint32_t gWake, gPowerRequest, gHardware;
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
@@ -154,8 +183,9 @@ void wr(const Window &w, uint32_t off, uint32_t v) {
 uint32_t se(uint32_t off) {return rd(gBt->se, off);}
 void seW(uint32_t off, uint32_t v) {wr(gBt->se, off, v);}
 // Before the first access to each region, as TouchProbe.cpp next(): a bus hang leaves the name as the last line.
-// 1.2 s, so the line reaches the USB console before a hang (apfs-107's live log dropped lines written 50 ms apart).
-#define NEXT(what, pa) do {WUJI_LOG("wuji bt: next: first access to " what " at %#llx\n", (unsigned long long)(pa)); IOSleep(1200);} \
+// 20 ms, Wi-Fi's pacing: the 1.2 s of apfs-107..127 (USB console lines written 50 ms apart were dropped then) put the controller
+// 17 s after the step, past bluetoothd's 30 s power wait; every one of these accesses passed on apfs-118 and apfs-127.
+#define NEXT(what, pa) do {WUJI_LOG("wuji bt: next: first access to " what " at %#llx\n", (unsigned long long)(pa)); IOSleep(20);} \
     while (0)
 int fail(int step) {wuji_bt_stats[0] = -step; WUJI_LOG("wuji bt: step %d failed\n", step); return -step;}
 uint64_t nowNs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns;}
@@ -563,19 +593,22 @@ void qWait(void *, uint64_t deadline) {
     if (left >= 1000000ull) IOSleep(1);
     else IODelay((uint32_t)(left / 1000) + 1);
 }
-// Host side: no UART.SK transport in this milestone (qbt_transport.c comes with bluetoothd); packets after start-up are counted,
-// and the event hci() waits for is kept. qbt delivers an event whole: 04, then Command Complete (0e len ncmd opcode status ..)
-// or Command Status (0f len status ncmd opcode).
+// Host side (sheng nativeRx): every packet goes to the UART.SK transport, which keeps what its FIFO takes for bluetoothd and drops
+// the rest while no channel is open; a partial take is qbt's backpressure. The reply hci() waits for is kept instead. qbt delivers
+// an event whole: 04, then Command Complete (0e len ncmd opcode status ..) or Command Status (0f len status ncmd opcode).
 size_t qReceive(void *, const uint8_t *p, size_t n) {
     Bt &b = *gBt;
-    b.hostBytes += n;
     if (b.hciWant && n >= 7 && p[0] == 4 &&
         ((p[1] == 0x0e && (p[4] | p[5] << 8) == b.hciWant) || (p[1] == 0x0f && (p[5] | p[6] << 8) == b.hciWant))) {
+        b.hostBytes += n;
         b.hciLength = n < sizeof(b.hciEvent) ? (unsigned)n : (unsigned)sizeof(b.hciEvent);
         memcpy(b.hciEvent, p, b.hciLength);
         b.hciWant = 0;
+        return n;
     }
-    return n;
+    const size_t used = qbt_transport_receive(p, (uint32_t)n);
+    b.hostBytes += used;
+    return used;
 }
 int qFirmware(void *, const char *name, const uint8_t **data, size_t *size) {
     uint8_t *bytes = nullptr;
@@ -587,17 +620,78 @@ int qFirmware(void *, const char *name, const uint8_t **data, size_t *size) {
 void qFirmwarePut(void *, const uint8_t *data, size_t size) {wuji_qcabt_firmware_release(const_cast<uint8_t *>(data), size);}
 void qLog(void *, int level, const char *line) {WUJI_LOG("wuji bt: qca<%d> %s\n", level, line);}
 
-// sheng address(): the BD address from /chosen unique-chip-id (WujiBtCore.c). Publishing it (local-mac-address, the bluetooth
-// IOService) needs the bluetooth DT node, which wuji does not have yet.
-bool address(uint8_t out[6]) {
-    static const char kChosen[] __attribute__((section("__DATA_CONST,__const"))) = "/chosen";
-    static const char kChipId[] __attribute__((section("__DATA_CONST,__const"))) = "unique-chip-id";
+// ---- before launchd: the address and the service bluetoothd matches (sheng BluetoothProbe.cpp address(), :241-276) ----
+
+#define DC __attribute__((section("__DATA_CONST,__const")))
+// The BD address from /chosen unique-chip-id (WujiBtCore.c wuji_bt_address: sheng's FNV-1a over "unixnu-bluetooth", locally
+// administered unicast) on /chosen (mac-address-bluetooth0) and the bluetooth node (local-mac-address), then an IOService named
+// bluetooth with the node's transport properties, when the node is sheng's (dts/wuji.dts: transport-encoding 1, transport-speed
+// 3200000, four-byte little-endian in the ADT). bluetoothd matches that service and reads the address before it asks for power,
+// and MobileGestalt caches the address at its rebuild (~61 s). No hardware. 1 address | 2 /chosen | 4 node | 8 service.
+unsigned publish() {
+    Bt &b = *gBt;
+    static const char kChosen[] DC = "/chosen", kChipId[] DC = "unique-chip-id", kNode[] DC = "/arm-io/bluetooth",
+                      kEncoding[] DC = "transport-encoding", kSpeed[] DC = "transport-speed", kChosenMac[] DC = "mac-address-bluetooth0",
+                      kLocalMac[] DC = "local-mac-address", kName[] DC = "bluetooth", kType[] DC = "device_type";
+    unsigned done = 0;
     IORegistryEntry *chosen = IORegistryEntry::fromPath(kChosen, gIODTPlane);
     OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty(kChipId)) : nullptr;
-    const bool ok = id && id->getLength() >= 8 &&
-        !wuji_bt_address(static_cast<const uint8_t *>(id->getBytesNoCopy()), id->getLength(), out);
+    if (id && id->getLength() >= 8 && !wuji_bt_address(static_cast<const uint8_t *>(id->getBytesNoCopy()), id->getLength(), b.bd))
+        done |= 1;
+    IORegistryEntry *node = (done & 1) ? IORegistryEntry::fromPath(kNode, gIODTPlane) : nullptr;
+    OSData *encoding = node ? OSDynamicCast(OSData, node->getProperty(kEncoding)) : nullptr;
+    OSData *speed = node ? OSDynamicCast(OSData, node->getProperty(kSpeed)) : nullptr;
+    uint32_t wire = 0, baud = 0;
+    if (encoding && encoding->getLength() == 4) memcpy(&wire, encoding->getBytesNoCopy(), 4);
+    if (speed && speed->getLength() == 4) memcpy(&baud, speed->getBytesNoCopy(), 4);
+    if (node && wire == 1 && baud == kOperBaud) {
+        if (chosen->setProperty(kChosenMac, b.bd, 6)) done |= 2;
+        if (node->setProperty(kLocalMac, b.bd, 6)) done |= 4;
+        if ((done & 6) == 6 && !b.radio) {
+            IOService *radio = new IOService;
+            bool ok = radio && radio->init();
+            if (ok) {
+                radio->setName(kName);
+                ok = radio->setProperty(kType, kName) && radio->setProperty(kEncoding, encoding) && radio->setProperty(kSpeed, speed) &&
+                     radio->setProperty(kLocalMac, b.bd, 6);
+            }
+            IOService *provider = IOService::getPlatform();
+            if (ok && provider && radio->attach(provider)) {
+                b.radio = radio;
+                radio->registerService();
+                done |= 8;
+            } else if (radio) {
+                radio->release();
+            }
+        }
+    }
+    if (node) node->release();
     if (chosen) chosen->release();
-    return ok;
+    return done;
+}
+
+// sheng wake()/waitUntil(): the worker sleeps until its deadline, a queued power request, the feature step, or the transport's
+// kick (bluetoothd's bytes, a connect, a channel).
+void wake(void *) {__atomic_store_n(&gWake, 1u, __ATOMIC_RELEASE); thread_wakeup((event_t)&gWake);}
+void idle(uint64_t deadline) {
+    if (__atomic_exchange_n(&gWake, 0u, __ATOMIC_ACQ_REL)) return;
+    if (deadline == UINT64_MAX) {
+        assert_wait((event_t)&gWake, THREAD_UNINT);
+    } else {
+        uint64_t absolute;
+        nanoseconds_to_absolutetime(deadline, &absolute);
+        assert_wait_deadline((event_t)&gWake, THREAD_UNINT, absolute);
+    }
+    if (__atomic_exchange_n(&gWake, 0u, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
+    else thread_block(THREAD_CONTINUE_NULL);
+}
+// sheng requestPower (qbt_transport_ops.power): queued for the worker, never served inline; EBUSY while one is pending.
+int requestPower(void *, bool enabled) {
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&gPowerRequest, &expected, enabled ? 1u : 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return EBUSY;
+    wake(nullptr);
+    return 0;
 }
 
 // ---- controller ----
@@ -697,8 +791,7 @@ int hciReads(const uint8_t bd[6]) {
     if (!e2) {
         bool match = true;
         for (unsigned i = 0; i < 6; i++) match &= r[5 - i] == bd[i];
-        WUJI_LOG("wuji bt: HCI BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x, matches the address set %d\n", r[5], r[4], r[3], r[2], r[1], r[0],
-                 match);
+        WUJI_LOG("wuji bt: HCI BD_ADDR read back, matches the address set %d\n", match);   // never the bytes (the console is kept)
         if (!match) e2 = -EIO;
     }
     qbt_set_service(b.core, false);
@@ -711,30 +804,26 @@ int hciReads(const uint8_t bd[6]) {
 
 int controller() {
     Bt &b = *gBt;
-    uint8_t bd[6];
-    if (!address(bd)) {WUJI_LOG("wuji bt: no /chosen unique-chip-id: no BD address\n"); return -ENOENT;}
-    WUJI_LOG("wuji bt: BD address %02x:%02x:%02x:%02x:%02x:%02x\n", bd[0], bd[1], bd[2], bd[3], bd[4], bd[5]);
-    static const struct qbt_platform ops __attribute__((section("__DATA_CONST,__const"))) = {nullptr, qAllocate, qRelease, qNow, qWrite, qDrained, qSpeed, qFlow, qClock, qPump, qWait,
-                                                                                     qReceive, qFirmware, qFirmwarePut, qLog, nullptr};
-    b.core = qbt_create(&ops);
-    if (!b.core) return -ENOMEM;
     // The firmware is read during qca_uart_setup. Without the old 60 s start delay this thread can get here sooner after the Data
     // addon mounts, so the bounded wait is WujiWifiProbe.cpp's findFirmware bound (120 s), not 30 s.
     if (wuji_qcabt_firmware_wait(120)) WUJI_LOG("wuji bt: Data addon not mounted: the firmware reads will fail (EAGAIN)\n");
-    int e = boot(kOperBaud, bd);
+    int e = boot(kOperBaud, b.bd);
     if (e) {
         WUJI_LOG("wuji bt: %u baud boot failed (%d): power cycle, then %u baud\n", kOperBaud, e, kInitBaud);
         const int r = restart();
         if (r) {WUJI_LOG("wuji bt: restart -> %d\n", r); return e;}
-        e = boot(kInitBaud, bd);
+        e = boot(kInitBaud, b.bd);
     }
     if (e) return e;
     wuji_bt_stats[0] = 10;
-    return hciReads(bd);
+    return hciReads(b.bd);
 }
 
-int run() {
+// Once, before anything is powered: every region mapped (each named first), the wrapper 3 votes, the SE5 checks, the start-up
+// clock, FIFO mode, the loopback at both rates, BT_EN's SPMI channel. 0, or the failed step (fail()).
+int resources() {
     Bt &b = *gBt;
+    if (b.resources) return 0;
     wuji_bt_stats[0] = 1;
     NEXT("GCC (wrapper 3 votes)", kGcc + kGccVote);
     if (!mapWindow(b.gcc, kGcc, kGccSize)) return fail(1);
@@ -773,21 +862,36 @@ int run() {
     if (const int e = spmiSetup()) {WUJI_LOG("wuji bt: SPMI bus 1 set-up for BT_EN -> %d\n", e); return fail(7);}
     if (const int e = btEnDump(0)) {WUJI_LOG("wuji bt: BT_EN not readable or not an LV/MV PMIC GPIO (%d); not written\n", e); return fail(7);}
     if (!b.spmiChnl.va) {WUJI_LOG("wuji bt: BT_EN is not EE 0's to write; nothing powered\n"); return fail(7);}
+    b.resources = true;
+    return 0;
+}
+
+// sheng powerOn(): the supplies, BT_EN cycled with the UART pins as GPIOs, the host at the start-up rate with flow control, then
+// the controller booted (3.2 Mbaud, 115200 after a power cycle) and checked through the host path. RX keeps running afterwards:
+// the worker polls it for bluetoothd. 0 or a negative errno; a failure leaves the rest to powerOff().
+int powerOn() {
+    Bt &b = *gBt;
+    if (b.powered) return 0;
+    if (b.broken || resources()) {b.broken = true; return -EIO;}
     // Power: the WCN supplies and RF clock through their one owner (voted now unless Wi-Fi already holds them), then BT_EN (rails,
     // then enable, as apfs-112/115/118). Every RPMh voter shares Sm8850Rpmh.c's lock, so no start delay keeps the TCSs apart.
     const int votes = wuji_wcn_power_get(WUJI_WCN_BLUETOOTH);
     WUJI_LOG("wuji bt: supply and clock votes -> %d (WCN owners %#x)\n", votes, wuji_wcn_power_owners());
-    if (votes) return fail(7);
+    if (votes) {(void)fail(7); return -votes;}
+    b.powered = true;
+    b.rxLength = 0; b.rxTotal = 0; b.sErrors = 0; b.refused = 0;
     wuji_bt_stats[0] = 7;
-    // sheng powerOn: UART pins as GPIOs with Android's default pulls, BT_EN low 100 ms, high, settle, then the UART function with
-    // the active pulls.
+    // sheng powerOn: UART pins as GPIOs with Android's default pulls, BT_EN low 100 ms, the host at the start-up rate (a power-on
+    // after a 3.2 Mbaud run comes here too), BT_EN high, settle, then the UART function with the active pulls.
+    if (stopEngine()) {(void)fail(8); return -EIO;}
     NEXT("UART pins as GPIOs", kTlmm + 0x1000ull * kCts);
     pinsGpio();
     NEXT("BT_EN low (SPMI writes)", kBtEnPpid);
-    if (btEnable(false)) return fail(8);
+    if (btEnable(false)) {(void)fail(8); return -EIO;}
     IOSleep(100);
+    if (setClock(kInitBaud) || qFlow(nullptr, true)) {(void)fail(8); return -EIO;}
     NEXT("BT_EN high (SPMI write)", kBtEnPpid);
-    if (btEnable(true)) return fail(8);
+    if (btEnable(true)) {(void)fail(8); return -EIO;}
     (void)btEnDump(1);
     IOSleep(100);
     wuji_bt_stats[0] = 8;
@@ -804,38 +908,198 @@ int run() {
     const int err = controller();
     seDump(2);
     pinsDump(3);
-    rxStop();
-    WUJI_LOG("wuji bt: milestone 3 -> %d at %u baud (rx %u bytes, host %llu bytes, s_errors %#x); controller left powered\n", err,
+    WUJI_LOG("wuji bt: milestone 3 -> %d at %u baud (rx %u bytes, host %llu bytes, s_errors %#x); serving bluetoothd\n", err,
              b.baud, b.rxTotal, b.hostBytes, b.sErrors);
-    if (err) return wuji_bt_stats[0] == 10 ? fail(10) : fail(9);
+    if (err) {(void)(wuji_bt_stats[0] == 10 ? fail(10) : fail(9)); return err;}
     wuji_bt_stats[0] = 11;
     return 0;
 }
+// sheng powerOff(): qbt's pre-shutdown command while the controller still runs, RX and the engine stopped, the pins back to GPIOs,
+// BT_EN low, the supplies released (Wi-Fi keeps its own vote). The regions stay mapped. 0 or the first negative errno.
+int powerOff() {
+    Bt &b = *gBt;
+    if (!b.powered) return 0;
+    qbt_set_service(b.core, false);
+    b.service = false;
+    int e = qbt_shutdown(b.core);
+    rxStop();
+    if (stopEngine() && !e) e = -EIO;
+    pinsGpio();
+    if (btEnable(false) && !e) e = -EIO;
+    IOSleep(100);
+    const int put = wuji_wcn_power_put(WUJI_WCN_BLUETOOTH);
+    if (put && !e) e = -put;
+    b.powered = false;
+    b.rxLength = 0;
+    WUJI_LOG("wuji bt: powered off -> %d (WCN owners %#x)\n", e, wuji_wcn_power_owners());
+    return e;
+}
 
-void btThread(void *, wait_result_t) {
-    // No RPMh reason to wait any more (one owner, Sm8850Rpmh.c). One shared register still is: TouchProbe.cpp read-modify-writes the
-    // GCC vote word 0x52018 (apfs-118: 0 -> 0x7c00000 at 56 s) outside sm8850_gcc_update32's lock, and run() writes the same word
-    // (0x7c00000 -> 0x7c20f00). So wait, as WujiWifiProbe.cpp does, until touch's step 2 is past its votes (bounded).
-    static const char kTouchArg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-touch";
+void stats() {
+    Bt &b = *gBt;
+    volatile uint64_t *s = native_bluetooth_stats;
+    struct qbt_stats st;
+    struct qbt_info info;
+    qbt_get_stats(b.core, &st);
+    qbt_get_info(b.core, &info);
+    const int32_t step = wuji_bt_stats[0];
+    s[2] = b.baud; s[3] = st.tx_bytes; s[4] = st.rx_bytes; s[6] = st.timeouts; s[7] = st.clock_sleeps;
+    s[11] = (uint32_t)wuji_bt_stats[1]; s[12] = (uint32_t)wuji_bt_stats[3]; s[14] = step < 0 ? 100u + (uint32_t)-step : (uint32_t)step;
+    s[15] = b.sErrors; s[17] = info.product; s[18] = info.soc; s[19] = ((uint32_t)info.rom << 16) | info.patch;
+    s[20] = (unsigned)b.powered | ((unsigned)b.service << 1); s[21] = wuji_wcn_power_owners();
+    s[26] = st.malformed; s[27] = st.unmatched_events; s[28] = b.refusedHost;
+}
+// sheng powerResult(): the transport learns the result (the first success registers com.apple.uart.sk.bluetooth and answers
+// kern.qbt_boot / kern.qbt_power_on), BootLog's rows the state.
+void powerResult(bool enabled, int error) {
+    Bt &b = *gBt;
+    struct qbt_info info;
+    qbt_get_info(b.core, &info);
+    qbt_transport_power_result(enabled, error < 0 ? -error : error, info.firmware, info.baud);
+    native_bluetooth_stats[0] = error ? 3 : enabled ? 2 : 0;
+    native_bluetooth_stats[1] = (uint64_t)(int64_t)error;
+    stats();
+    WUJI_LOG("[bluetooth] power=%u result=%d baud=%u\n", enabled, error, info.baud);
+}
+
+// sheng worker() (:440-480), polled: no UART interrupt here, so RX is read at most 1 ms apart while bluetoothd has the transport
+// (10 ms otherwise; RFR holds the controller once the FIFO reaches its watermark) and as soon as a TX chunk's wire time is over.
+void worker(void *, wait_result_t) {
+    Bt &b = *gBt;
+    // The proven hardware order (apfs-118..127): Wi-Fi's step first, then this one, one WCN owner. Power requests that arrive
+    // before the step stay queued (kern.qbt_power_on waits up to 30 s for the result).
+    while (!__atomic_load_n(&gHardware, __ATOMIC_ACQUIRE)) idle(UINT64_MAX);
+    // One shared register: TouchProbe.cpp read-modify-writes the GCC vote word 0x52018 (apfs-118: 0 -> 0x7c00000 at 56 s) outside
+    // sm8850_gcc_update32's lock, and clocks() writes the same word (0x7c00000 -> 0x7c20f00). So wait, as WujiWifiProbe.cpp does,
+    // until touch's step 2 is past its votes (bounded).
+    static const char kTouchArg[] DC = "wuji-touch";
     unsigned touch = 0;
     PE_parse_boot_argn(kTouchArg, &touch, sizeof touch);
     for (unsigned s = 0; touch == 2 && wuji_touch_stats[0] >= 0 && wuji_touch_stats[0] < 4 && !wuji_touch_stats[4] && s < kTouchWaitS; s++)
         IOSleep(1000);
-    gBt = static_cast<Bt *>(IOMallocZeroData(sizeof(Bt)));
-    if (!gBt) {(void)fail(1); return;}
-    (void)run();
-    // Windows stay mapped (boot lifetime), as TouchProbe's; the controller stays on for the next milestone's transport.
+    WUJI_LOG("wuji bt: hardware step (power request %u queued)\n", __atomic_load_n(&gPowerRequest, __ATOMIC_ACQUIRE));
+    int e = powerOn();
+    if (e) (void)powerOff();
+    powerResult(true, e);
+    uint64_t health = nowNs() + 1000000000ull, closeAt = 0;
+    for (;;) {
+        const uint32_t command = __atomic_exchange_n(&gPowerRequest, 0u, __ATOMIC_ACQ_REL);
+        if (command) {
+            e = command == 1 ? powerOn() : powerOff();
+            if (e && command == 1) (void)powerOff();
+            powerResult(command == 1, e);
+        }
+        if (b.powered) {
+            qPump(nullptr);
+            const bool active = qbt_transport_active();
+            if (active != b.service) {
+                qbt_set_service(b.core, active);
+                b.service = active;
+                closeAt = active ? 0 : nowNs() + 500000000ull;
+                if (active) WUJI_LOG("wuji bt: bluetoothd has the transport\n");
+                else WUJI_LOG("wuji bt: bluetoothd closed the transport; power off in 0.5 s unless it returns\n");
+            }
+            size_t room = qbt_transmit_capacity(b.core);
+            if (room > sizeof(b.tx)) room = sizeof(b.tx);
+            if (room) {
+                const uint32_t n = qbt_transport_tx_take(b.tx, (uint32_t)room);
+                if (n && qbt_transmit(b.core, b.tx, n)) b.refusedHost += n;
+            }
+            qbt_step(b.core);
+            struct qbt_info info;
+            qbt_get_info(b.core, &info);
+            if (info.state == 3 || (closeAt && nowNs() >= closeAt)) {
+                const int error = info.state == 3 ? info.error : 0;
+                (void)powerOff();
+                powerResult(false, error);
+                closeAt = 0;
+            }
+        }
+        if (!b.powered) closeAt = 0;
+        const uint64_t t = nowNs();
+        if (t >= health) {stats(); health = t + 1000000000ull;}
+        uint64_t deadline = b.powered ? qbt_deadline(b.core) : UINT64_MAX;
+        if (b.powered) {
+            uint64_t poll = t + (b.service ? 1000000ull : 10000000ull);
+            if (b.baud && !txDrained()) {   // qWait's wire time stands in for qbt_geni's TX-done interrupt
+                const uint64_t wire = t + ((se(TX_FIFO_STATUS) & 0xfffffffu) + 1) * 40ull * 1000000000ull / b.baud;
+                if (wire < poll) poll = wire;
+            }
+            if (poll < deadline) deadline = poll;
+        }
+        if (health < deadline) deadline = health;
+        if (closeAt && closeAt < deadline) deadline = closeAt;
+        if (deadline <= t) continue;   // qbt asks for another step at once only while the UART takes bytes
+        idle(deadline);
+    }
+}
+
+// sheng processSeen/processWatch: bluetoothd's and BlueTool's pids and starts for BootLog.c's [bluetooth proc] row.
+int processSeen(struct proc *process, void *found) {
+    static const char kDaemon[] DC = "bluetoothd", kTool[] DC = "BlueTool";
+    const char *name = proc_best_name(process);
+    if (name && !strcmp(name, kDaemon)) static_cast<int *>(found)[0] = proc_pid(process);
+    if (name && !strcmp(name, kTool)) static_cast<int *>(found)[1] = proc_pid(process);
+    return 0;
+}
+void processWatch(void *, wait_result_t) {
+    for (;;) {
+        int found[2] = {0, 0};
+        proc_iterate(1u | 4u, processSeen, found, nullptr, nullptr);   // PROC_ALLPROCLIST | PROC_NOWAITTRANS
+        for (unsigned i = 0; i < 2; i++) {
+            if (found[i] && (uint32_t)found[i] != native_bluetooth_processes[i * 2])
+                native_bluetooth_processes[i * 2 + 1] = native_bluetooth_processes[i * 2 + 1] + 1;
+            native_bluetooth_processes[i * 2] = (uint32_t)found[i];
+        }
+        IOSleep(2000);
+    }
 }
 }
 
-extern "C" void wuji_bt_start(void) {
+// Late probe (LegacyDisplayProbe.cpp), before launchd: sheng_bluetooth_probe's order (address, then the worker, which creates the
+// core and registers the transport first), with the core and the transport set up here so both exist before launchd starts
+// BlueTool. Touches no hardware: the worker waits for wuji_bt_start.
+extern "C" void wuji_bt_early(void) {
     uint32_t features = 0;
-    static const char kArg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-f";
+    static const char kArg[] DC = "wuji-f";
     if (!PE_parse_boot_argn(kArg, &features, sizeof features) || !(features & WUJI_F_BLUETOOTH)) return;
-    // Wi-Fi (wuji-f 0x2) may run too: the shared WCN supplies have one owner (WujiWcnPower.c).
     uint32_t expected = 0;
     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    native_bluetooth_stats[0] = 1;
+    gBt = static_cast<Bt *>(IOMallocZeroData(sizeof(Bt)));
+    if (!gBt) {(void)fail(1); native_bluetooth_stats[0] = 3; return;}
+    const unsigned published = publish();
+    static const struct qbt_platform ops DC = {nullptr, qAllocate, qRelease, qNow, qWrite, qDrained, qSpeed, qFlow, qClock, qPump, qWait,
+                                               qReceive, qFirmware, qFirmwarePut, qLog, nullptr};
+    static const struct qbt_transport_ops transport DC = {nullptr, wake, requestPower};
+    // No address, no transport (sheng returns before its worker): a registered transport without the worker would leave
+    // kern.qbt_power_on waiting 30 s and then EBUSY for good; unregistered it answers EBUSY at once.
+    int t = ENOENT;
+    if (published & 1u) {
+        gBt->core = qbt_create(&ops);
+        t = gBt->core ? qbt_transport_init(&transport) : ENOMEM;
+    }
+    // The address itself is never logged (the console is kept on userdata).
+    WUJI_LOG("wuji bt: before launchd: address %u, chosen %u, node %u, service %u; transport %d\n", published & 1u,
+             (published >> 1) & 1u, (published >> 2) & 1u, (published >> 3) & 1u, t);
+    if (!(published & 1u) || t) {
+        native_bluetooth_stats[0] = 3;
+        native_bluetooth_stats[1] = (uint64_t)(int64_t)(t ? -t : -ENOENT);
+        return;
+    }
     thread_t thread = nullptr;
-    if (kernel_thread_start(btThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-    else (void)fail(1);
+    if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    else {(void)fail(1); native_bluetooth_stats[0] = 3; return;}
+    thread = nullptr;
+    if (kernel_thread_start(processWatch, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+
+// The feature thread's bluetooth step: the worker may now touch the hardware.
+extern "C" void wuji_bt_start(void) {
+    uint32_t features = 0;
+    static const char kArg[] DC = "wuji-f";
+    if (!PE_parse_boot_argn(kArg, &features, sizeof features) || !(features & WUJI_F_BLUETOOTH)) return;
+    wuji_bt_early();   // nothing when the late probe already ran it
+    __atomic_store_n(&gHardware, 1u, __ATOMIC_RELEASE);
+    wake(nullptr);
 }

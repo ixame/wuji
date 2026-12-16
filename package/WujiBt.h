@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// wuji Bluetooth (WCN7860 "peach" BT on QUPv3 wrapper 3 SE5 HS-UART), milestone 3: the official QcaBluetooth core (qbt_create,
-// qbt_boot_variant at 3.2 Mbaud, 115200 as the fallback: Linux btqca.c version read, peripheral baud switch, rampatch and NVM
-// download, HCI_Reset, BD address; then HCI Read Local Version / Read BD_ADDR through qbt's host path) over a polled-FIFO board
-// UART, with the SE5 clock from Sm8850Platform/Sm8850GeniUart.c. Gated on wuji-f bit 0x80 (WUJI_F_BLUETOOTH); nothing runs while
-// the bit is clear. Wi-Fi (wuji-f 0x2) may run too: both take the WCN supplies from WujiWcnPower.c. See WujiBt.cpp for the facts.
+// wuji Bluetooth (WCN7860 "peach" BT on QUPv3 wrapper 3 SE5 HS-UART): the official QcaBluetooth core (qbt_create, qbt_boot_variant
+// at 3.2 Mbaud, 115200 as the fallback: Linux btqca.c version read, peripheral baud switch, rampatch and NVM download, HCI_Reset, BD
+// address; HCI Read Local Version / Read BD_ADDR through qbt's host path) over a polled-FIFO board UART, with the SE5 clock from
+// Sm8850Platform/Sm8850GeniUart.c, serving iOS's bluetoothd through QcaBluetooth's UART.SK transport (src/qbt_transport.c) as
+// UniXNU-sheng BluetoothProbe.cpp does. Gated on wuji-f bit 0x80 (WUJI_F_BLUETOOTH); nothing runs while the bit is clear. Wi-Fi
+// (wuji-f 0x2) may run too: both take the WCN supplies from WujiWcnPower.c. See WujiBt.cpp for the facts.
 #ifndef WUJI_BT_H
 #define WUJI_BT_H
 #include <stddef.h>
@@ -19,8 +20,12 @@ extern "C" {
 // 1 = not run yet), [6] QCA SoC id, [7] QCA product id. For BootLog/diagnostic pages (weak import, as native_buttons_stats).
 extern volatile int32_t wuji_bt_stats[8];
 
-// Started from native_legacy_display_late_probe (LegacyDisplayProbe.cpp), after wuji_battery_start(). Returns at once unless
-// wuji-f has bit 0x80 and not Wi-Fi's 0x2; the work runs on its own kernel thread.
+// From native_legacy_display_late_probe (LegacyDisplayProbe.cpp), before launchd: the BD address on /chosen and /arm-io/bluetooth,
+// the bluetooth IOService, qbt_create and qbt_transport_init (kern.qbt_power_on then queues instead of EBUSY), the worker and
+// process-watch threads. No hardware. Returns at once unless wuji-f has bit 0x80.
+void wuji_bt_early(void);
+// The feature thread's bluetooth step (after Wi-Fi's): lets the worker touch the hardware (it brings the controller up, reports the
+// power result to the transport and serves bluetoothd). Runs wuji_bt_early first if the late probe did not.
 void wuji_bt_start(void);
 
 // ---- WujiBtCore.c: pure computations, host-testable ----

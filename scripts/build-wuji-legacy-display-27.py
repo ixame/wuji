@@ -682,7 +682,7 @@ input_objects += [OUT / 'WujiSensorsCore.o', OUT / 'WujiSensors.o']
 # Read-only census for the home indicator / Dock folder crash (kits/wuji/WujiUiProbe.c, wuji-f 0x8000).
 compile_c(ROOT / 'kits/wuji/WujiUiProbe.c', OUT / 'WujiUiProbe.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
 input_objects.append(OUT / 'WujiUiProbe.o')
-# Bluetooth milestone 2 (wuji-f 0x80): UniXNU/QcaBluetooth's qbt core (+ patches/QcaBluetooth) over WujiBt.cpp's polled UART,
+# Bluetooth (wuji-f 0x80): UniXNU/QcaBluetooth's qbt core and UART.SK transport (+ patches/QcaBluetooth) over WujiBt.cpp's polled UART,
 # the SE5 clock from kits/wuji/Sm8850Platform (UniXNU's Sm8550GeniUart.c for wrapper 3 SE5), Peach firmware via QcaBtFirmware.c.
 # The QcaBluetooth checkout, in sheng's lookup order: QCA_BLUETOOTH_DIR (e.g. QCA_BLUETOOTH_DIR=~/code/unixnu/refs/QcaBluetooth on the
 # build command line), else the tree's drivers/QcaBluetooth, else the device repository's drivers/QcaBluetooth (a submodule of
@@ -720,7 +720,11 @@ def data_const_strings(obj):
 
 qbt_flags = ['-I', str(bt_src / 'include'), '-I', str(bt_src / 'src'), '-I', str(bt_src / 'shim'), '-I', str(bt_src / 'out/linux'),
              '-Wno-sign-compare', '-Wno-unused-parameter', '-Wno-shadow']
-for src in ('src/qbt_core.c', 'src/qbt_linux.c', 'out/linux/btqca.c'):
+# src/qbt_transport.c is the iPadOS front end sheng's build-qca-bluetooth.py selects (UART.SK kernel control and pipe,
+# kern.qbt_boot / kern.qbt_power_on): WujiBt.cpp serves bluetoothd through it. qbt_geni.c stays out (WujiBt.cpp polls the FIFO).
+# It needs the bsd flags (skywalk, kern_control); its literals move to __DATA_CONST like the others, and its 16 KiB of FIFOs are
+# __DATA,__data (the native __DATA had 96 KiB of room before it: scratchpad sw-bt.md).
+for src in ('src/qbt_core.c', 'src/qbt_linux.c', 'src/qbt_transport.c', 'out/linux/btqca.c'):
     obj = BT_OUT / (Path(src).stem + '.o')
     compile_c(bt_src / src, obj, 'bsd/DEVELOPMENT/wuji_ufs.o.json', qbt_flags)
     data_const_strings(obj)
@@ -759,6 +763,15 @@ wifi_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(
     text=True).splitlines() if line.startswith('OBJ ')]
 require(len(wifi_objects) > 100, 'Ath12kWifi objects')
 input_objects += [OUT / 'WujiWifi.o', OUT / 'WujiWifiProbe.o', OUT / 'WifiNet.late.o', *wifi_objects]
+# The audio service iOS's audio server plug-in opens (UniXNU-sheng 639d6a0 package/ShengAudioService.cpp verbatim, interface
+# ShengAudioAbi.h; the plug-in is sheng's hal/ShengAudioPlugIn.c in the addon). Its classes register late, as WifiNet.cpp's:
+# kits/wuji/WujiAudio.cpp publishService runs the initializer taken out of __mod_init_func. Its literals (class and property names)
+# move to __DATA_CONST like btqca.o's: the kernel's __TEXT has to fit a hole of the original __PRELINK_TEXT.
+compile_cpp(ROOT / 'kits/wuji/ShengAudioService.cpp', OUT / 'ShengAudioService.o')
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp',
+     OUT / 'ShengAudioService.o', OUT / 'ShengAudioService.late.o'])
+data_const_strings(OUT / 'ShengAudioService.late.o')
+input_objects.append(OUT / 'ShengAudioService.late.o')
 if not gpu_objects:
     for p in sorted((ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c')):
         compile_c(p, OUT / (p.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json',
@@ -901,6 +914,7 @@ sources = [
     hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', ROOT / 'kits/wuji/WujiTouchCore.c', ROOT / 'kits/wuji/WujiBacklight.cpp',
     ROOT / 'kits/wuji/WujiDisplayStandby.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
     ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',
+    ROOT / 'kits/wuji/ShengAudioService.cpp', ROOT / 'kits/wuji/ShengAudioAbi.h', ROOT / 'kits/wuji/WujiAudio.cpp',
     ROOT / 'kits/wuji/QcomRpmh.c', ROOT / 'kits/wuji/Sm8850Platform/Sm8850Rpmh.c', ROOT / 'kits/wuji/WujiWcnPower.c',
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]

@@ -34,6 +34,18 @@
         unixnu,adt-name = "wlan";
         status = "okay";
     };
+
+    // As UniXNU-sheng dts/sheng.dts:17-24: the controller as /arm-io/bluetooth (H4 over UART.SK, 3.2 Mbaud) before launchd, so
+    // bluetoothd matches it. WujiBt.cpp (wuji-f 0x80) fills local-mac-address (and /chosen mac-address-bluetooth0) and registers
+    // the matching IOService named bluetooth at the late probe. The BT side of the WCN7860 Peach combo chip (Android bt_peach).
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "qcom,peach-bt";
+        unixnu,adt-name = "bluetooth";
+        transport-encoding = <1>;
+        transport-speed = <3200000>;
+        status = "okay";
+    };
 };
 
 // All 8 SM8850-AC Oryon cores (6x Performance Aff2=0 + 2x Prime 4.74 GHz Aff2=1)

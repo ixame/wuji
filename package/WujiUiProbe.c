@@ -46,7 +46,14 @@
 #include <sys/dirent.h>
 #include <sys/persona.h>
 #include <sys/mount_internal.h>
+#include <sys/proc_internal.h>
 #include <kern/thread.h>
+#include <kern/task.h>
+#include <kern/recount.h>
+#include <kern/clock.h>
+#include <mach/task.h>
+#include <mach/task_info.h>
+#include <vm/vm_map_xnu.h>
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 #include "WujiLog.h"
@@ -321,11 +328,153 @@ static void uip_worker(void *arg, wait_result_t wr __unused) {
     thread_terminate(current_thread());
 }
 
+/*
+ * audiomxd growth curve (scratchpad amxd-root.md "exact next measurement" row 1; amxd-measure.md): with the audio bit (wuji-f 0x4),
+ * every 10 s, one row per live audiomxd of the first two instances (pids) seen, at most 30 rows and 1200 s: phys_footprint, the
+ * resident private pages of VM tag 2 (MALLOC_SMALL) and all anonymous ones (0067's vm_map_internal_by_tag walker, the same numbers
+ * the memlimit-tags line gives at the kill), threads, task_events_info (faults, COW faults, Mach messages sent/received, Mach/Unix
+ * syscalls, context switches) and user/system CPU. The values are cumulative since exec: a launchd activation storm shows as
+ * messages and Mach syscalls rising by thousands a second, an internal loop as CPU with few messages. Read-only: proc_iterate keeps a
+ * proc reference for the callout (the name filter runs under proc_list_lock, a mutex), the map walk takes a map reference
+ * (get_task_map_reference: task lock, NULL once the task is inactive) and the shared range lock (as at the kill), task_info takes
+ * the task lock, recount_task_times reads the per-CPU lifetime tracks lock-free (as TASK_ABSOLUTETIME_INFO); the only allocation is
+ * proc_iterate's pid list per poll. Formats and the name live in __DATA_CONST (WUJI_LOG).
+ */
+#define WUJI_F_AUDIO 0x00000004u
+#define AMX_PERIOD_S 10u
+#define AMX_INSTANCES 2u
+#define AMX_ROWS 30u
+#define AMX_UNTIL_S 1200u
+#define AMX_VISITS (256u * 1024u)   /* as 0067's MEMLIMIT_LEDGER_TAG_VISITS */
+
+static const char kAmxName[] UIP_CONST = "audiomxd";
+/* After the KB values: the walk ran, hit its visit cap, or found no map (task ending). */
+static const char kAmxWalk[3][2] UIP_CONST = {"", "+", "?"};
+
+/* 0067's walker (osfmk/vm/vm_map.c), declared in vm_map_xnu.h's MACH_KERNEL_PRIVATE part, which BSD code does not see: the same
+ * declarations, kept in step with patches/xnu-12377/0067-wuji-jetsam-footprint-ledger.patch. */
+#ifndef VM_MAP_INTERNAL_TAGS
+#define VM_MAP_INTERNAL_TAGS 256
+struct vm_map_internal_by_tag {
+    uint64_t anon;          /* internal top object shadowing nothing */
+    uint64_t cow;           /* internal top object shadowing another object */
+    uint64_t needs_copy;    /* of those, in needs_copy entries (still shared) */
+    bool truncated;         /* page visit limit reached */
+};
+extern void vm_map_internal_by_tag(vm_map_t map, uint64_t max_visits, uint32_t *pages, struct vm_map_internal_by_tag *info);
+#endif
+
+struct amx_state {
+    uint32_t tags[VM_MAP_INTERNAL_TAGS];   /* 1 KB: heap, not stack or __DATA */
+    struct vm_map_internal_by_tag info;
+    int pid[AMX_INSTANCES];
+    uint32_t first[AMX_INSTANCES];         /* uptime (s) of the first row */
+    uint32_t last[AMX_INSTANCES];          /* uptime (s) of the last row */
+    uint8_t live[AMX_INSTANCES], seen[AMX_INSTANCES];
+    uint32_t used, rows, now;
+};
+
+static int amx_filter(proc_t p, void *arg __unused) {
+    /* called under proc_list_lock: no blocking, a name compare only */
+    return strncmp(proc_best_name(p), kAmxName, sizeof(kAmxName)) == 0;
+}
+
+static int amx_row(proc_t p, void *arg) {
+    struct amx_state *s = (struct amx_state *)arg;
+    int pid = proc_pid(p);
+    uint32_t i = 0;
+    while (i < s->used && s->pid[i] != pid) i++;
+    if (i == s->used) {
+        if (s->used == AMX_INSTANCES) return PROC_RETURNED;   /* only the first two instances */
+        s->pid[i] = pid;
+        s->first[i] = s->now;
+        s->live[i] = 1;
+        s->used++;
+    }
+    s->seen[i] = 1;
+    if (s->rows >= AMX_ROWS) return PROC_RETURNED;
+
+    task_t task = proc_task(p);
+    if (task == TASK_NULL) return PROC_RETURNED;
+    struct timeval start = {0, 0}, wall = {0, 0};
+    proc_starttime(p, &start);
+    microtime(&wall);
+    long age = wall.tv_sec - start.tv_sec;
+
+    uint64_t fp = get_task_phys_footprint(task) >> 10;
+    int threads = get_task_numacts(task);
+    task_events_info_data_t ev;
+    bzero(&ev, sizeof(ev));
+    mach_msg_type_number_t count = TASK_EVENTS_INFO_COUNT;
+    if (task_info(task, TASK_EVENTS_INFO, (task_info_t)&ev, &count) != KERN_SUCCESS) bzero(&ev, sizeof(ev));
+    struct recount_times_mach times = recount_task_times(task);
+    uint64_t user_ns = 0, sys_ns = 0;
+    absolutetime_to_nanoseconds(times.rtm_user, &user_ns);
+    absolutetime_to_nanoseconds(times.rtm_system, &sys_ns);
+
+    uint64_t tag2 = 0, anon = 0;
+    int walked = 2;
+    vm_map_t map = get_task_map_reference(task);
+    if (map != VM_MAP_NULL) {
+        bzero(s->tags, sizeof(s->tags));
+        vm_map_internal_by_tag(map, AMX_VISITS, s->tags, &s->info);
+        vm_map_deallocate(map);
+        tag2 = ptoa_64(s->tags[2]) >> 10;
+        anon = ptoa_64(s->info.anon) >> 10;
+        walked = s->info.truncated ? 1 : 0;
+    }
+
+    s->rows++;
+    s->last[i] = s->now;
+    WUJI_LOG("wuji-amxd: audiomxd[%d] #%u r%u up %u age %ld fp %llu tag2 %llu anon %llu KB%s thr %d flt %d cow %d msg %d/%d"
+        " sys %d/%d csw %d cpu %llu/%llu ms\n",
+        pid, i + 1, s->rows, s->now, age, fp, tag2, anon, kAmxWalk[walked], threads, ev.faults,
+        ev.cow_faults, ev.messages_sent, ev.messages_received, ev.syscalls_mach, ev.syscalls_unix, ev.csw,
+        user_ns / 1000000ull, sys_ns / 1000000ull);
+    return PROC_RETURNED;
+}
+
+static void amx_worker(void *arg __unused, wait_result_t wr __unused) {
+    struct amx_state *s = (struct amx_state *)IOMallocZeroData(sizeof(*s));
+    if (!s) {
+        WUJI_LOG("wuji-amxd: no state\n");
+        thread_terminate(current_thread());
+        return;
+    }
+    for (;;) {
+        struct timeval up = {0, 0};
+        microuptime(&up);
+        s->now = (uint32_t)up.tv_sec;
+        bzero(s->seen, sizeof(s->seen));
+        proc_iterate(PROC_ALLPROCLIST, amx_row, s, amx_filter, NULL);
+        uint32_t live = 0;
+        for (uint32_t i = 0; i < s->used; i++) {
+            if (s->live[i] && !s->seen[i]) {
+                s->live[i] = 0;
+                WUJI_LOG("wuji-amxd: audiomxd[%d] #%u gone by %u s (rows %u..%u s)\n", s->pid[i], i + 1, s->now, s->first[i],
+                    s->last[i]);
+            }
+            live += s->live[i];
+        }
+        if (s->rows >= AMX_ROWS || s->now >= AMX_UNTIL_S || (s->used == AMX_INSTANCES && !live)) break;
+        IOSleep(AMX_PERIOD_S * 1000u);
+    }
+    WUJI_LOG("wuji-amxd: done at %u s: %u rows, %u instances\n", s->now, s->rows, s->used);
+    IOFreeData(s, sizeof(*s));
+    thread_terminate(current_thread());
+}
+
 void wuji_ui_probe_start(void);
 void wuji_ui_probe_start(void) {
     uint32_t flags = 0;
-    int full = PE_parse_boot_argn(kArg, &flags, sizeof(flags)) && (flags & WUJI_F_UIPROBE);
+    int parsed = PE_parse_boot_argn(kArg, &flags, sizeof(flags));
+    int full = parsed && (flags & WUJI_F_UIPROBE);
     thread_t thread = THREAD_NULL;
     if (kernel_thread_start(uip_worker, full ? (void *)1 : NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else WUJI_LOG("wuji-ui: worker not started\n");
+    if (parsed && (flags & WUJI_F_AUDIO)) {
+        thread = THREAD_NULL;
+        if (kernel_thread_start(amx_worker, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+        else WUJI_LOG("wuji-amxd: worker not started\n");
+    }
 }

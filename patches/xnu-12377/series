@@ -61,3 +61,7 @@ arm64-sleep-hook.patch
 0065-wuji-getfsstat-real-union-fsid.patch
 0066-wuji-dataprotect-create-class.patch
 0067-wuji-jetsam-footprint-ledger.patch
+0068-sheng-audio-addon-mount.patch
+0069-wuji-audio-quiesce.patch
+0070-wuji-audio-stale-bundle.patch
+0071-sheng-bluetooth-runtime.patch

@@ -20,8 +20,8 @@
 //    arrives (docs network.md step 6: confirm the interrupt, then rely on it; msiTrusted). With none in the first 10 s after the attach
 //    the receiver goes off, logging once what the receiver and the MSI page saw; polling just goes on.
 //  - Firmware: Android's Peach v2 files under /private/var/ngpu/firmware/qcom/peach (WifiFirmware.h), with the ath12k names mapped
-//    onto them (fwAlias). wlan_mac.bin is the factory file when the Data addon has it, else sheng's generated address; publishMac
-//    publishes exactly the address the stack takes from it (Ath12kWifi nw_board_mac's parser), so wifid and the firmware agree.
+//    onto them (fwAlias). wlan_mac.bin is sheng's generated address (unique-chip-id), the one publishMac puts in the device tree
+//    from the late probe (wuji_wifi_publish_mac, before launchd), so MobileGestalt, wifid and the firmware agree.
 //  - Health: Ath12kWifi reads and writes BAR0 directly, past WujiWifi.c's gate. The poll runs the board's health check every 100 ms
 //    (own context fault-free, link up, BAR0/command restored after an endpoint core reset as sheng linkRecover); a failure stops the
 //    worker before its next register access (wuji's rule: no BAR access after a fault; a dead link otherwise ends in an SError).
@@ -449,19 +449,12 @@ const char *fwAlias(const char *base) {
     if (!strcmp(base, K("board-2.bin")) || !strcmp(base, K("firmware-2.bin"))) return nullptr;
     return base;
 }
-// The radio's address. sheng's board has no factory file, so it makes a locally administered address from /chosen/unique-chip-id (FNV-1a, the same
-// at every boot). wuji has Android's factory wlan_mac.bin (peach_v2, one "Intf0MacAddress=" line): when the Data addon carries it, that file is what
-// the stack gets and its address (parsed as Ath12kWifi nw_board_mac parses it) is the one published; else sheng's generated file and address.
-// The address is the device's identity: it is never logged here.
-struct Mac {uint8_t a[6]; bool decided, have; const uint8_t *file; size_t fileSize; char text[40]; size_t textLen;} gMac;
-int hexval(uint8_t c) {return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;}
-bool parseMac(const uint8_t *d, size_t n, uint8_t m[6]) {   // Ath12kWifi src/nw_wifi.c nw_board_mac, with is_valid_ether_addr
-    size_t s = 0; for (size_t i = 0; i < n; i++) if (d[i] == '=') s = i + 1;
-    size_t k = 0;
-    for (size_t i = s; i < n && k < 12; i++) {const int v = hexval(d[i]); if (v < 0) {if (k) break; continue;} m[k / 2] = (uint8_t)(k & 1 ? m[k / 2] << 4 | v : v); k++;}
-    return k == 12 && !(m[0] & 1) && (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]);
-}
-bool chipMac(uint8_t m[6]) {
+// The radio's address, as sheng's boardMac (package/WifiProbe.cpp:959) exactly: a locally administered unicast address made from
+// /chosen/unique-chip-id (FNV-1a), the same at every boot, and the same for the device tree (publishMac), MobileGestalt (WifiAddressData)
+// and the firmware (wlan_mac.bin, macFile). Android's factory wlan_mac.bin is the device identity and is never staged (porting.toml), so
+// it is not looked for: a Data file read here could not be there yet at the late probe (wuji_wifi_publish_mac) and would split the
+// address the device tree got from the one the firmware gets. The address is never logged.
+bool boardMac(uint8_t m[6]) {
     IORegistryEntry *chosen = IORegistryEntry::fromPath(K("/chosen"), gIODTPlane);
     OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty(K("unique-chip-id"))) : nullptr;
     uint64_t seed = 0;
@@ -474,44 +467,32 @@ bool chipMac(uint8_t m[6]) {
     m[0] = (uint8_t)((m[0] & 0xfe) | 0x02);
     return true;
 }
-// Decided once, after the Data addon is there (the factory file is in it).
-void macDecide() {
-    if (gMac.decided) return;
-    gMac.decided = true;
-    uint8_t *data = nullptr; size_t size = 0;
-    if (!sheng_wifi_firmware_read(K("wlan_mac.bin"), &data, &size) && parseMac(data, size, gMac.a)) {
-        gMac.file = data; gMac.fileSize = size; gMac.have = true;
-        native_wifi_logf(6, K("wifi: address: the factory wlan_mac.bin"));
-        return;
-    }
-    if (data) IOFreeData(data, size);
-    if (chipMac(gMac.a)) {
-        gMac.textLen = (size_t)snprintf(gMac.text, sizeof gMac.text, K("address=%02x%02x%02x%02x%02x%02x\n"), gMac.a[0], gMac.a[1], gMac.a[2], gMac.a[3], gMac.a[4], gMac.a[5]);
-        gMac.have = true;
-        native_wifi_logf(6, K("wifi: address: made from unique-chip-id (no factory wlan_mac.bin)"));
-    }
-}
-bool boardMac(uint8_t m[6]) {macDecide(); if (gMac.have) memcpy(m, gMac.a, 6); return gMac.have;}
 int macFile(const uint8_t **data, size_t *size) {
-    macDecide();
-    if (gMac.file) {*data = gMac.file; *size = gMac.fileSize; return 0;}
-    if (!gMac.textLen) return -1;
-    *data = (const uint8_t *)gMac.text; *size = gMac.textLen;
+    static char text[40]; static size_t len;
+    if (!len) {
+        uint8_t m[6];
+        if (!boardMac(m)) return -1;
+        len = (size_t)snprintf(text, sizeof text, K("address=%02x%02x%02x%02x%02x%02x\n"), m[0], m[1], m[2], m[3], m[4], m[5]);
+    }
+    *data = (const uint8_t *)text; *size = len;
     return 0;
 }
 // The system's own record of the Wi-Fi address, as a boot loader leaves it in the device tree: the wireless daemon derives every network's
 // private address from it (MobileGestalt WifiAddressData) and aborts a join without it. /arm-io/wlan exists once the board DTS has the wlan node.
-void publishMac() {
+// Returns a bit per property that holds the address afterwards (1 /chosen, 2 /arm-io/wlan); 0 without a unique-chip-id.
+unsigned publishMac() {
     uint8_t m[6];
-    if (!boardMac(m)) return;
+    if (!boardMac(m)) return 0;
+    unsigned have = 0;
     if (IORegistryEntry *chosen = IORegistryEntry::fromPath(K("/chosen"), gIODTPlane)) {
-        if (!chosen->getProperty(K("mac-address-wifi0"))) chosen->setProperty(K("mac-address-wifi0"), m, sizeof m);
+        if (chosen->getProperty(K("mac-address-wifi0")) || chosen->setProperty(K("mac-address-wifi0"), m, sizeof m)) have |= 1;
         chosen->release();
     }
     if (IORegistryEntry *wlan = IORegistryEntry::fromPath(K("/arm-io/wlan"), gIODTPlane)) {
-        if (!wlan->getProperty(K("local-mac-address"))) wlan->setProperty(K("local-mac-address"), m, sizeof m);
+        if (wlan->getProperty(K("local-mac-address")) || wlan->setProperty(K("local-mac-address"), m, sizeof m)) have |= 2;
         wlan->release();
     } else native_wifi_logf(4, K("wifi: no /arm-io/wlan in the device tree (board DTS wlan node): wifid's condition fails"));
+    return have;
 }
 int pFwGet(const char *path, const uint8_t **data, size_t *size) {
     const char *base = path;
@@ -842,7 +823,8 @@ void wifiThread(void *, wait_result_t) {
     if (stack) {
         native_wifi_text = static_cast<char (*)[kLine]>(IOMallocZeroData(kTextLines * kLine));
         native_wifi_note = static_cast<char (*)[kLine]>(IOMallocZeroData(kNoteLines * kLine));
-        // The firmware before power-up (pudding_wifi.c:1690-1709: PBL waits for BHI only so long), and the address from the Data addon.
+        // The firmware before power-up (pudding_wifi.c:1690-1709: PBL waits for BHI only so long). The address is normally in the
+        // device tree since the late probe (wuji_wifi_publish_mac); publishMac here leaves set properties alone.
         Fw fw{};
         if (!findFirmware(fw)) {
             WUJI_LOG("wuji wifi: Data firmware (amss.bin -> amss20.bin) not found under the peach firmware root in 120 s\n");
@@ -883,6 +865,17 @@ extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *s
 // iPadOS has no AWDL interface: sheng's WifiAwdl.cpp non-macOS stub (package/WifiAwdl.cpp:592). Not weak: a weak definition becomes
 // a coalesced chained-fixup bind in the native kernel, which XnuPrelink refuses ("Chained fixup imports are not supported").
 extern "C" void sheng_wifi_awdl_radio_power(int) {}
+
+// The Wi-Fi address in the device tree before launchd, as sheng's wifiThread publishes it first thing from the late probe
+// (WifiProbe.cpp:1671): MobileGestaltHelper rebuilds its dropped cache at about 61 s (gestalt-cache=0) and, under vmm-present, answers
+// the capability "wifi" (Settings' Wi-Fi row) from /chosen mac-address-wifi0 (official device record evb10.toml). Published from the
+// stack's thread at about 94 s it came too late (apfs-126: "Could not get wifi address" until en0, the row missing all boot).
+// No hardware: /chosen unique-chip-id and two device tree properties. Called from native_legacy_display_late_probe (wuji-f 0x2).
+extern "C" void wuji_wifi_publish_mac(void) {
+    if (!(wuji_wifi_board_flags() & WUJI_F_WIFI)) return;
+    const unsigned have = publishMac();
+    WUJI_LOG("wuji wifi: address published before launchd (chosen %u, wlan %u)\n", have & 1, (have >> 1) & 1);
+}
 
 // Called once from LegacyDisplayProbe.cpp's feature thread (wujiFeatureStep "wifi"). Returns at once.
 extern "C" void wuji_wifi_probe(void) {

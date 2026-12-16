@@ -19,9 +19,11 @@
 //
 // Design (sheng's): everything runs on the service's work loop. The SOCCP thread's callbacks only copy a message into a small ring and
 // signal an IOInterruptEventSource (no provider: a software event), so that thread never waits for this driver. One request is in flight
-// at a time; a 2 s timer gives up on an unanswered one. Battery notifications start a refresh at once, and a 60 s timer refreshes in any
-// case (the fields that hardly change, every tenth time).
+// at a time; a 2 s timer gives up on an unanswered one. Battery notifications start a refresh at once, and a 30 s timer refreshes in any
+// case (the fields that hardly change, every 20th time, still every 10 min). wuji B1: from the fourth cycle on, a power row ("wuji power:")
+// at most every 25 s (powerRow).
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
 #include "WujiLog.h"
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -56,13 +58,16 @@ extern "C" {volatile int32_t native_battery_raw[10];}
 extern "C" {volatile int32_t native_charger_stats[16];}
 
 namespace {
-constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+constexpr uint32_t kRequestMs = 2000, kRefreshMs = 30000, kSlowEvery = 20, kRing = 16, kMessage = 560;
 // wuji: the message ring lives outside the class (one service), allocated at start: inside the class, its kalloc_type signature took
 // 1.2 KB of the kernel's __TEXT, and as a static array its 9 KB did not fit the kernel's __DATA (apfs-90 builds).
 struct RingSlot {uint32_t length; uint8_t data[kMessage];};
 RingSlot *gRing;
 // wuji: the first refresh cycles are logged in full, so a device test shows whether the property ids are the firmware's (qti_ids).
 constexpr uint32_t kLoggedCycles = 3;
+// wuji B1: the last power row (mach time) and the charge counter then; outside the class as gRing (its kalloc_type signature is __TEXT).
+uint64_t gRowAt;
+int32_t gRowUah;
 }
 
 class WujiBattery : public IOPMPowerSource {
@@ -169,6 +174,33 @@ class WujiBattery : public IOPMPowerSource {
         }
         WUJI_LOG("%s (answers %u errors %u timeouts %u ignored %u)\n", line, bm.responses, bm.errors, bm.timeouts, bm.ignored);
     }
+    // wuji B1 (P2): after the full cycles above, one power row per refresh (30 s; notification refreshes in between are skipped): the
+    // battery (uV, uA with discharge positive, the charge counter uAh, temperature, status) and the USB input (uV, uA, input current
+    // limit), with in = USB uV x uA, bat = battery uV x uA (positive: the cell supplies the system) and sys = in + bat, all in mW. At
+    // 100 % on USB the cell still moves (live127 -90 mA, apfs-100 +228 mA), so in alone is not the system's power. dQ is the charge
+    // counter's change since the last row, and its mW the average the cell gave (+) or took (-) over that span. -1: no reading.
+    void powerRow() {
+        if (bm.cycles_done <= kLoggedCycles) return;
+        const uint64_t now = mach_absolute_time();
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(now - gRowAt, &ns);
+        if (gRowAt && ns < 25000000000ull) return;
+        auto get = [this](int field) -> int64_t { return (bm.valid >> field) & 1 ? (int64_t)bm.value[field] : -1; };
+        const int64_t uv = get(BmVoltage), ua = (bm.valid >> BmCurrent) & 1 ? (int64_t)bm.value[BmCurrent] : 0, uah = get(BmCharge);
+        const int64_t usbUv = get(BmUsbVoltage), usbUa = get(BmUsbCurrent);
+        const int64_t in = usbUv > 0 && usbUa > 0 ? usbUv * usbUa / 1000000000 : 0, bat = uv > 0 ? uv * ua / 1000000000 : 0;
+        int64_t dq = 0, dqMw = 0;
+        const uint64_t secs = ns / 1000000000ull;
+        if (gRowAt && gRowUah > 0 && (bm.valid >> BmCharge) & 1 && secs) {
+            dq = uah - gRowUah;
+            dqMw = uv > 0 ? -dq * 3600 * uv / (int64_t)secs / 1000000000 : 0;
+        }
+        WUJI_LOG("wuji power: bat %lld uV %lld uA %lld uAh temp %lld st %lld | usb %lld uV %lld uA icl %lld | in %lld mW bat %lld mW "
+                 "sys %lld mW | dQ %lld uAh in %llu s (%lld mW)\n", uv, (bm.valid >> BmCurrent) & 1 ? ua : -1, uah, get(BmTemperature),
+                 get(BmStatus), usbUv, usbUa, get(BmUsbLimit), in, bat, in + bat, dq, gRowAt ? secs : 0ull, dqMw);
+        gRowAt = now;
+        if ((bm.valid >> BmCharge) & 1) gRowUah = (int32_t)uah;
+    }
     void publish() {
         ShengBatterySnapshot s;
         sheng_battmgr_snapshot(&bm, &s);
@@ -217,6 +249,7 @@ class WujiBattery : public IOPMPowerSource {
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
         recordRaw();
         logCycle();
+        powerRow();
         if (!published && !s.charge_known) {
             WUJI_LOG("wuji battery: not published yet (no charge reading, cycle %u)\n", bm.cycles_done);
             return;  // no charge reading yet: 0 % would read as an empty battery
