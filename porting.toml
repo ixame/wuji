@@ -392,7 +392,7 @@ configuration = [
   "no-lc=1, as sheng and aston: the owner-trusted supplicant passes AMFI launch constraints.",
 ]
 procedure = [
-  "Power, PCIe0 link and BAR0 (milestone 1), BHI and the own SMMU context (milestone 2a) on WujiWifi.c; then the official stack: MHI, QMI, firmware ready, scan. Bluetooth (0x80) stays off while Wi-Fi runs until one WCN power owner exists.",
+  "Power, PCIe0 link and BAR0 (milestone 1), BHI and the own SMMU context (milestone 2a) on WujiWifi.c; then the official stack: MHI, QMI, firmware ready, scan. Wi-Fi takes the WCN supplies from package/WujiWcnPower.c (shared with Bluetooth 0x80), then drives WLAN_EN.",
 ]
 findings = [
   "Observed on the device (apfs-110, wuji-f 0x10280eb): rails on, WLAN_EN high; PCIe Gen3 x2, PARF LTSSM 0x111; bus 1 device 0: vendor 0x17cb device 0x110e; BAR0 0x40400000; BHI ee 0 (PBL); milestone 1 PASS: WCN7860 0x110e17cb on PCIe0. Then SID 0x1401 -> bank 79 slot 9 ASID 1, IOVA 0x20000000/0x920000 at pa 0x912238000; firmware stage 0: 7471168 bytes, 14 AMSS segments; BHI SBL download 0; 20 ms after BHI: ee 1 MHI state 1; milestone 2a PASS: Peach in SBL.",
@@ -412,11 +412,11 @@ limits = [
   "wifid scans only for interactive clients (Settings > Wi-Fi, Control Center, Setup) or auto-join candidates; an unattended boot with no known network never scans.",
   "The system cannot save the network password (network.md): every reboot needs a manual join.",
   "aonsensed respawns every 10 s and reads CARD_CAPABILITIES each time (separate issue).",
-  "Wi-Fi and Bluetooth vote the same WCN rails and RF clock under separate code paths; they are not run together.",
+  "Wi-Fi and Bluetooth take the WCN rails and RF clock from one owner (package/WujiWcnPower.c, sheng WcnPower.h shape) on one apps RSC DRV 2 owner (package/Sm8850Platform/Sm8850Rpmh.c over sheng QcomRpmh.c); not yet run together on the device.",
   "Data persists (data-persist=2) and the addon install only writes files, never deletes: once an image with the userspace layer boots, /private/var/ngpu/xpc (launchd cache + detached signature) and wifi-bin stay on Data. Every later image carrying patch 0062 must therefore carry the same layer, or at least the cache CDHash in its owner trust (the merge is deterministic, so a rebuild from the same OS gives the same cache hash); booting an older 0062 image with addon3/addon4 trust (for example the apfs-114 image) would mount a cache whose signature is not trusted. Images without 0062 do not mount xpc and are unaffected.",
 ]
 next_action = [
-  "Boot the merged image (wuji-f 0x26002f): Wi-Fi scans as apfs-117 with standby, 120 Hz and audio look on; then join a network by hand in Settings > Wi-Fi.",
+  "Boot the merged image (wuji-f 0x2600af, Wi-Fi and Bluetooth together): Wi-Fi scans as apfs-117 and Bluetooth boots its firmware as apfs-118 on one WCN power owner; then join a network by hand in Settings > Wi-Fi.",
 ]
 evidence = [
   { kind = "source", reference = "package/WujiWifi.c", result = "WCN7860 power, PCIe0 link, BAR0, own SMMU context and the DMA arena from single pages." },
@@ -434,18 +434,18 @@ paths = ["package/WujiBt*", "package/QcaBtFirmware.c", "package/BluetoothFirmwar
 inputs = [
   "The Bluetooth side of the WCN7860 Peach (bt_peach, qcom,peach-bt): HS-UART hsuart0 = QUPv3 wrapper 3 (0x19c0000) SE5 at 0x1994000 (Linux uart18), GIC SPI 587, pins CTS 24, RTS 25, TX 26, RX 27 (function qup3_se5 = 1), sw-ctrl TLMM 18 (read only).",
   "BT_EN: PMH0104 (SPMI SID 9) GPIO 5, PPID 0x98c on SPMI bus 1 (APID 2226, owner EE 0), not a TLMM pin.",
-  "Supplies on apps RSC DRV 2: S2J_E1, S1J_E1, S7F_E0, S8F_E0, L6K_E1, L3G_E0, L2G_E0; RF clock RPMH_RF_CLK1 (cmd-db C1A_E0).",
+  "Supplies on apps RSC DRV 2: S2J_E1, S1J_E1, S7F_E0, S8F_E0, L6K_E1, L3G_E0, L2G_E0; RF clock RPMH_RF_CLK1 (cmd-db C1A_E0). All but L6K_E1 (bt-ant-ldo) are Wi-Fi's too (Wi-Fi's antenna LDO is L3K_E1); package/WujiWcnPower.c owns them.",
   "UART clock gcc_qupv3_wrap3_s5_clk (vote 0x52018 bit 17, branch 0xa8630) from RCG 0xa8640 in manual mode, GPLL0 even (gcc-kaanapali.c).",
   "Firmware, chip family BRAHMA, from the tablet's /vendor/bt_firmware/image (firmware/bluetooth/manifest.json, proprietary-files.txt): rampatch brhbtfw20.tlv and NVM brhbtnv20.bin, version BTFW.BRAHMA.2.0.1-00273-PATCHZ-1.",
 ]
 configuration = [
-  "wuji-f 0x80 starts package/WujiBt.cpp from the staged feature thread; it refuses to run with Wi-Fi (0x2) on.",
+  "wuji-f 0x80 starts package/WujiBt.cpp from the staged feature thread; with Wi-Fi (0x2) too, both take the WCN supplies from package/WujiWcnPower.c.",
   "Protocol: the official QcaBluetooth core (catalog pin a474093, built from QCA_BLUETOOTH_DIR at 745fa87) with patches/QcaBluetooth/0001-qbt-board-variant-peach.patch (qbt_boot_variant, Peach names, BRAHMA peripheral baud); Linux btqca.c unchanged.",
   "UART clock: package/Sm8850Platform/Sm8850GeniUart.c, the body of UniXNU-sm8550-common kits/Sm8550Platform Sm8550GeniUart.c (2dc650c) with the SM8850 root 0xa8640; Sm8850Gcc.c votes wrapper 3 and SE5.",
   "Firmware: package/QcaBtFirmware.c (sheng BluetoothFirmware.c with the Peach names) reads /private/var/ngpu/firmware/qca/<name> from the Data addon prefix firmware/qca.",
 ]
 procedure = [
-  "Boot with wuji-f 0x80 (no 0x2) and read the wuji bt: lines: loopback at 3.2 Mbaud and 115200, SPMI BT_EN, RPMh votes, then the qca<6> download lines and qbt_boot.",
+  "Boot with wuji-f 0x80 and read the wuji bt: lines: loopback at 3.2 Mbaud and 115200, SPMI BT_EN, RPMh votes, then the qca<6> download lines and qbt_boot.",
 ]
 findings = [
   "apfs-110 and apfs-111 stopped at step 4: SE5 RCG 0xa8640 was in manual mode at XO (cfg 0x100000, dfs 0x8020, bit 0 clear), so the DFS-level picker found no 115200 rate. Programming the root by hand as Sm8550GeniUart does (M/N/D, GPLL0 even) fixed it.",
@@ -460,7 +460,7 @@ completion = [
 ]
 limits = [
   "The controller stays at 115200 baud after setup; no operating-rate switch, HCI transport to the OS, bluetoothd or pairing.",
-  "No WCN power owner shared with Wi-Fi (sheng WcnPower.h shape), so Bluetooth refuses to run with Wi-Fi.",
+  "The shared WCN power owner (package/WujiWcnPower.c) has not run on the device with both radios yet.",
   "Package CI builds QcaBluetooth only when QCA_BLUETOOTH_DIR is set; the drivers/QcaBluetooth submodule at a474093 is not added.",
 ]
 next_action = [

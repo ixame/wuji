@@ -2,9 +2,9 @@
 // wuji Bluetooth, milestone 3 (wuji-f bit 0x80): the official QcaBluetooth core brings the controller up (qbt_create and
 // qbt_boot_variant: Linux btqca.c qca_read_soc_version, the peripheral and 0xfc48 switch to 3.2 Mbaud, rampatch and NVM download,
 // HCI_Reset, BD address) over this board's UART, then reads the local version and BD_ADDR through qbt's host path.
-// Nothing here runs while the bit is clear, nor while Wi-Fi (wuji-f 0x2) is on: both radios vote the same WCN rails
-// and RF clock on apps RSC DRV 2 under separate locks until one WCN power owner exists (sheng WcnPower.h shape). One kernel
-// thread, polled FIFO mode, no interrupts, no DMA, no SMMU: QcaBluetooth's qbt_geni (DMA, IRQ 619, wake TLMM 27, the QUP 3
+// Nothing here runs while the bit is clear. Wi-Fi (wuji-f 0x2) may run alongside: the WCN rails and RF clock both radios need
+// have one owner (WujiWcnPower.c, sheng WcnPower.h shape) on the one apps RSC DRV 2 owner (Sm8850Platform/Sm8850Rpmh.c), and
+// this file never votes a rail itself; BT_EN stays this file's, WLAN_EN WujiWifi.c's. One kernel thread, polled FIFO mode, no interrupts, no DMA, no SMMU: QcaBluetooth's qbt_geni (DMA, IRQ 619, wake TLMM 27, the QUP 3
 // stream 0x4c3) is the next step.
 //
 // Hardware, from wuji's Android devicetree (captures/wuji-gpu/wuji.dts) and the SM8850 Linux pin (Xlie-Electronic-Customs/linux
@@ -20,7 +20,7 @@
 //   only, so they would return -2): this file carries its own bus-aware copy of data-a-live's v8 arbiter access (spmiSetup below),
 //   and writes the pin in the register order TouchProbe.cpp uses for the touch avdd switch (PMH0110 GPIO 8).
 //   qcom,bt-sw-ctrl-gpio = TLMM 18 (read only).
-// - Supplies (bt_peach *-supply, voted on through the apps RSC as TouchProbe.cpp's rpmhVote votes L4B_E0): S2J_E1 (aon, dig,
+// - Supplies (bt_peach *-supply, voted by WujiWcnPower.c for both radios): S2J_E1 (aon, dig,
 //   rfa0p75), S1J_E1 (bt-vdd-wlan-aon), S7F_E0 (rfa1p25), S8F_E0 (rfa1p8), L6K_E1 (ant-ldo), L3G_E0 (vdd12-io), L2G_E0
 //   (vdd18-aon); minimum voltages from the *-config properties. Clock: rpmhcc 6 = RPMH_RF_CLK1 ("bt_rf_clk1"), cmd-db C1A_E0.
 // - UART clock: gcc_qupv3_wrap3_s5_clk (vote 0x52018 bit 17, branch 0xa8630) from gcc_qupv3_wrap3_s5_clk_src (RCG 0xa8640,
@@ -41,7 +41,8 @@
 //   the FIFO TX) and drivers/soc/qcom/qcom-geni-se.c; flow control and the RFR states as QcaBluetooth src/qbt_geni.c
 //   (rfr(), qbt_geni_set_flow, qbt_geni_set_rate's divider and 1% check: WujiBtCore.c wuji_bt_clk_div).
 // - Register windows, first-access logging, TLMM pin writes: wuji package/TouchProbe.cpp mapWindow/rd/wr/next/gpio.
-// - RPMh votes: TouchProbe.cpp (rhLookup, rhSync, rpmhVote), parameterised by resource and commands.
+// - RPMh votes: wuji_wcn_power_get(WUJI_WCN_BLUETOOTH) (WujiWcnPower.c). This file's own copy of TouchProbe.cpp's rhLookup/
+//   rhSend (apfs-112/115/118: every vote TCS0 done=1) moved there and into Sm8850Platform/Sm8850Rpmh.c.
 // - PMIC GPIO writes: TouchProbe.cpp (avdd). SPMI v8 on bus 1: data-a-live xnu/patches/0255-therm-gpio.patch ps_apid
 //   (:42-89: bus 1's APIDs numbered after bus 0's, FEATURES +4/+8, one APID->PPID map, an owner table per bus indexed from the
 //   bus's first APID), 0247-therm-read.patch pandora_spmi_read (:69-87, observer 0x0c4c0000 + 0x20 * APID) and
@@ -58,16 +59,16 @@
 #include "WujiLog.h"
 #include "WujiBt.h"
 #include "Sm8850Platform/Sm8850GeniUart.h"
+#include "WujiWcnPower.h"
 #include "qbt.h"
 
 extern "C" {
 volatile int32_t wuji_bt_stats[8];
+extern volatile int32_t wuji_touch_stats[8];   // TouchProbe.cpp: [0] 1..3 while its thread runs, 4 or <0 when done; [4] detect tries
 }
 
 namespace {
 constexpr uint64_t kGcc = 0x00100000, kGccSize = 0xb0000, kSe = SM8850_UART18_BASE, kQup = SM8850_QUP3_BASE, kTlmm = 0x0f100000;
-constexpr uint64_t kRsc = 0x18920000, kCmdDb = 0x81c60000;
-constexpr uint32_t kCmdDbSize = 0x20000;
 // gcc-kaanapali.c: wrapper 3 m_ahb/s_ahb/core/core_2x are bits 8-11 of 0x52018 and s5 is bit 17 (Sm8850Gcc.c votes them); their
 // branches, from wuji's UEFI ClockDxe and data-a-live pandora_amp.c, are polled after the vote. apfs-107 read the vote word
 // 0x7c00000 -> 0x7c21f00.
@@ -91,7 +92,7 @@ constexpr unsigned kUartFunc = 1;
 // rampatch took 28 s at 115200). A failed 3.2 Mbaud boot is retried once at 115200 after a power cycle (restart()), as
 // qca_setup retries after qca_power_off; apfs-112 booted at 115200.
 constexpr uint32_t kInitBaud = 115200, kOperBaud = 3200000;
-constexpr unsigned kStartDelayS = 60;   // after the touch thread's RPMh vote (it starts 20 s in)
+constexpr unsigned kTouchWaitS = 60;    // bound of the wait for TouchProbe.cpp's GCC 0x52018 vote (btThread)
 constexpr unsigned kOversampling = 16;  // qcom_geni_serial.c on QUP >= 2.5 (checked in run())
 
 // GENI SE registers (include/linux/soc/qcom/geni-se.h, qcom_geni_serial.c).
@@ -117,7 +118,7 @@ constexpr uint32_t kRfrOff = 0x80000002u;                   // qbt_geni_regs.h G
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 struct Bt {
-    Window gcc, se, qup, rsc, db, pin[5];   // pin: 18, 24, 25, 26, 27
+    Window gcc, se, qup, pin[5];   // pin: 18, 24, 25, 26, 27
     Window spmiCore, spmiMap, spmiOwn, spmiObs, spmiChnl;   // spmiObs/spmiChnl: the page holding BT_EN's channel
     uint32_t spmiObsOff, spmiChnlOff;       // the channel's offset in that page (spmiChnl unmapped unless EE 0 owns BT_EN)
     uint32_t baud, hz, div, rxDepth, txBytes, rxTotal, sErrors, refused;
@@ -407,124 +408,8 @@ int loopback(uint32_t baud) {
     return match ? 0 : -1;
 }
 
-// ---- power: RPMh votes (TouchProbe.cpp :388-463), BT_EN (TouchProbe.cpp :748-760) ----
+// ---- power: the WCN supplies and RF clock are WujiWcnPower.c's; BT_EN (TouchProbe.cpp :748-760) below ----
 
-struct RhLayout {uint32_t wait, control, status, enable, msgid, addr, data, cmd_status, cmd_stride;};
-const RhLayout kRhV2 __attribute__((section("__DATA_CONST,__const"))) = {0x10, 0x14, 0x18, 0x1c, 0x30, 0x34, 0x38, 0x3c, 20};
-const RhLayout kRhV3 __attribute__((section("__DATA_CONST,__const"))) = {0x20, 0x24, 0x28, 0x2c, 0x34, 0x38, 0x3c, 0x40, 24};
-constexpr uint32_t kTcsOff = 0xd00, kTcsStride = 0x2a0, kActiveN = 3, kDrv = 2, kWriteAck = 8u | (1u << 8) | (1u << 16);
-// kind 0: SMPS (voltage, enable; the mode is left alone), 1: LDO (voltage, mode 7 = PMIC5 HPM as TouchProbe, enable), 2: VRM clock
-// (enable at +4, clk-rpmh.c CLK_RPMH_VRM_EN_OFFSET), 3: the same clock under its older cmd-db name, voted only when the kind 2
-// name is not in cmd-db. mV from the bt_peach *-config minimums.
-struct Vote {char name[8]; uint16_t mv; uint8_t kind;};
-const Vote kVotes[] __attribute__((section("__DATA_CONST,__const"))) = {
-    {"S2J_E1", 892, 0},    // bt-vdd-aon / bt-vdd-dig / bt-vdd-rfa0p75 (0x45c)
-    {"S1J_E1", 892, 0},    // bt-vdd-wlan-aon (0x45b)
-    {"S7F_E0", 1328, 0},   // bt-vdd-rfa1p25 (0x44f)
-    {"S8F_E0", 1876, 0},   // bt-vdd-rfa1p8 (0x450)
-    {"L6K_E1", 1800, 1},   // bt-ant-ldo (0x464)
-    {"L3G_E0", 1200, 1},   // bt-vdd12-io (0x458)
-    {"L2G_E0", 1800, 1},   // bt-vdd18-aon (0x457)
-    // bt_rf_clk1 = rpmhcc RPMH_RF_CLK1. On SM8850 its cmd-db name is "C1A_E0" (UniXNU-pudding scripts/pudding_wifi.c:588, same
-    // SoC and same WCN7860; wuji WujiWifi.c wifi_c1a); "rfclka1" is the pre-SM8750 clk-rpmh.c name, kept as the fallback.
-    {"C1A_E0", 0, 2},
-    {"rfclka1", 0, 3},
-};
-uint16_t db16(uint32_t off) {return (uint16_t)(rd(gBt->db, off & ~3u) >> (8u * (off & 3u)));}
-int rhLookup(const char *res, uint32_t *address) {
-    uint32_t key[2] = {0, 0};
-    for (unsigned i = 0; i < 8 && res[i]; i++) key[i / 4] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4));
-    unsigned matches = 0;
-    for (unsigned i = 0; i < 8; i++) {
-        const uint32_t h = 8u + 16u * i;
-        const unsigned slave = db16(h);
-        if (!slave) break;
-        const uint32_t entries = 144u + db16(h + 2);
-        const unsigned count = db16(h + 6);
-        if ((entries & 3u) || entries + count * 24u > kCmdDbSize) {WUJI_LOG("wuji bt: cmd-db slave header %u malformed\n", i); return -1;}
-        for (unsigned j = 0; j < count; j++) {
-            const uint32_t e = entries + 24u * j;
-            if (rd(gBt->db, e) != key[0] || rd(gBt->db, e + 4) != key[1]) continue;
-            const uint32_t addr = rd(gBt->db, e + 16);
-            WUJI_LOG("wuji bt: cmd-db %s addr=%#x slave=%u\n", res, addr, slave);
-            if (slave == 4 && ((addr >> 16) & 7u) == 4 && !(addr & 15u)) {*address = addr; matches++;}
-        }
-    }
-    if (matches != 1) {WUJI_LOG("wuji bt: cmd-db %s: %u VRM matches; not voting\n", res, matches); return -2;}
-    return 0;
-}
-bool rhSync(uint32_t off, uint32_t v) {
-    wr(gBt->rsc, off, v);
-    for (unsigned i = 0; i < 1000; i++) {if (rd(gBt->rsc, off) == v) return true; IODelay(1);}
-    WUJI_LOG("wuji bt: RSC readback %#x want %#x got %#x\n", off, v, rd(gBt->rsc, off));
-    return false;
-}
-// TouchProbe.cpp rpmhVote with n (<= 3) commands: a free ACTIVE TCS of apps DRV 2, fire and forget with completion polled.
-int rhSend(const RhLayout *L, const char *res, const uint32_t *addrs, const uint32_t *vals, unsigned n) {
-    const Window &r = gBt->rsc;
-    int chosen = -1;
-    for (unsigned t = 0; t < kActiveN; t++) {
-        const uint32_t b = kTcsOff + t * kTcsStride;
-        const uint32_t st = rd(r, b + L->status), ctl = rd(r, b + L->control), en = rd(r, b + L->enable), wt = rd(r, b + L->wait);
-        if (chosen < 0 && st != 0 && st != 0xffffffffu && !ctl && !en && !wt && !(rd(r, kTcsOff + 4) & (1u << t))) chosen = (int)t;
-    }
-    if (chosen < 0) {WUJI_LOG("wuji bt: %s: no free ACTIVE TCS; not voting\n", res); return -4;}
-    const unsigned t = (unsigned)chosen;
-    const uint32_t b = kTcsOff + t * kTcsStride, bit = 1u << t, irqEn = rd(r, kTcsOff), mask = (1u << n) - 1;
-    if (!rhSync(kTcsOff, irqEn & ~bit)) return -5;
-    int rc = 0;
-    for (unsigned c = 0; c < n && !rc; c++) {
-        const uint32_t cmd = b + c * L->cmd_stride;
-        if (!rhSync(cmd + L->msgid, kWriteAck) || !rhSync(cmd + L->addr, addrs[c]) || !rhSync(cmd + L->data, vals[c])) rc = -6;
-    }
-    if (!rc && (!rhSync(b + L->wait, mask) || !rhSync(b + L->enable, mask) || !rhSync(b + L->control, 0) ||
-                !rhSync(b + L->control, 1u << 16)))
-        rc = -7;
-    bool done = false; uint32_t cs[3] = {};
-    const bool triggered = !rc;
-    if (triggered) wr(r, b + L->control, (1u << 16) | (1u << 24));   // TouchProbe: trigger
-    for (unsigned us = 0; us < 100000 && !done && !rc; us++) {
-        bool all = true;
-        for (unsigned c = 0; c < n; c++) {cs[c] = rd(r, b + L->cmd_status + c * L->cmd_stride); all &= cs[c] != 0xffffffffu && (cs[c] & 0x10100u) == 0x10100u;}
-        done = all && rd(r, b + L->status) != 0;
-        if (!done) IODelay(1);
-    }
-    WUJI_LOG("wuji bt: %s vote TCS%u rc=%d done=%d cmd-status=%#x/%#x/%#x\n", res, t, rc, done, cs[0], cs[1], cs[2]);
-    // TouchProbe.cpp rpmhVote returns -8 here without touching the TCS: a triggered transfer that has not completed is not torn
-    // down under the RSC (the TCS stays claimed, so later votes pick another). Only a set-up that never triggered is undone.
-    if (triggered && !done) return -8;
-    (void)rhSync(b + L->control, 1u << 16); (void)rhSync(b + L->control, 0); (void)rhSync(b + L->enable, 0); (void)rhSync(b + L->wait, 0);
-    wr(r, kTcsOff + 8, bit);
-    (void)rhSync(kTcsOff, irqEn);
-    return rc;
-}
-int rpmhVotes() {
-    NEXT("apps RSC DRV 2", kRsc);
-    if (!mapWindow(gBt->rsc, kRsc, 0x10000) || !mapWindow(gBt->db, kCmdDb, kCmdDbSize)) return -1;
-    const uint32_t id = rd(gBt->rsc, 0), config = rd(gBt->rsc, 0x0c);
-    const unsigned major = (id >> 16) & 0xffu, ntcs = (config >> (6u * kDrv)) & 0x3fu, ncpt = (config >> 27) & 0x1fu;
-    const RhLayout *L = major >= 3 ? &kRhV3 : (major == 2 ? &kRhV2 : nullptr);
-    if (!L || ntcs < kActiveN || ntcs > 16 || ncpt < 3 || ncpt > 16) {WUJI_LOG("wuji bt: RSC id=%#x config=%#x not known\n", id, config); return -2;}
-    NEXT("cmd-db", kCmdDb);
-    if (rd(gBt->db, 4) != 0x0c0330dbu) {WUJI_LOG("wuji bt: cmd-db magic %#x\n", rd(gBt->db, 4)); return -3;}
-    int failed = 0;
-    bool clockFound = false;
-    for (const Vote &v : kVotes) {
-        if (v.kind == 3 && clockFound) continue;
-        char name[9] = {};
-        memcpy(name, v.name, sizeof(v.name));
-        uint32_t address = 0;
-        if (rhLookup(name, &address)) {if (v.kind != 2) failed++; continue;}   // kind 2 missing: its kind 3 name follows
-        if (v.kind == 2) clockFound = true;
-        uint32_t addrs[3], vals[3];
-        unsigned n = 0;
-        if (v.kind < 2) {addrs[n] = address + 0; vals[n++] = v.mv;}        // VRM voltage (mV)
-        if (v.kind == 1) {addrs[n] = address + 8; vals[n++] = 7;}           // VRM mode: HPM
-        addrs[n] = address + 4; vals[n++] = 1;                               // VRM enable
-        if (rhSend(L, name, addrs, vals, n)) failed++;
-    }
-    return failed ? -10 - failed : 0;
-}
 // ---- SPMI bus 1 (pandora 0255 ps_apid, 0247 pandora_spmi_read, 0252 pandora_spmi_write) ----
 
 // Finds BT_EN's APID among bus 1's and maps its observer channel, and its read-write channel when EE 0 owns it. Reads only.
@@ -833,8 +718,9 @@ int controller() {
                                                                                      qReceive, qFirmware, qFirmwarePut, qLog, nullptr};
     b.core = qbt_create(&ops);
     if (!b.core) return -ENOMEM;
-    // The firmware is read during qca_uart_setup; the Data addon is normally mounted long before this thread gets here.
-    if (wuji_qcabt_firmware_wait(30)) WUJI_LOG("wuji bt: Data addon not mounted: the firmware reads will fail (EAGAIN)\n");
+    // The firmware is read during qca_uart_setup. Without the old 60 s start delay this thread can get here sooner after the Data
+    // addon mounts, so the bounded wait is WujiWifiProbe.cpp's findFirmware bound (120 s), not 30 s.
+    if (wuji_qcabt_firmware_wait(120)) WUJI_LOG("wuji bt: Data addon not mounted: the firmware reads will fail (EAGAIN)\n");
     int e = boot(kOperBaud, bd);
     if (e) {
         WUJI_LOG("wuji bt: %u baud boot failed (%d): power cycle, then %u baud\n", kOperBaud, e, kInitBaud);
@@ -887,11 +773,10 @@ int run() {
     if (const int e = spmiSetup()) {WUJI_LOG("wuji bt: SPMI bus 1 set-up for BT_EN -> %d\n", e); return fail(7);}
     if (const int e = btEnDump(0)) {WUJI_LOG("wuji bt: BT_EN not readable or not an LV/MV PMIC GPIO (%d); not written\n", e); return fail(7);}
     if (!b.spmiChnl.va) {WUJI_LOG("wuji bt: BT_EN is not EE 0's to write; nothing powered\n"); return fail(7);}
-    // Power. The touch thread votes through the same DRV's TCSs once, about 20 s after its start; this thread starts 60 s in
-    // (kStartDelayS), so the two never pick a TCS at the same time unless wuji-touch-delay moves the touch past 60 s. Wi-Fi
-    // (WujiWifi.c) votes the same rails under its own mutex: wuji_bt_start refuses to run with it (see there).
-    const int votes = rpmhVotes();
-    WUJI_LOG("wuji bt: supply and clock votes -> %d\n", votes);
+    // Power: the WCN supplies and RF clock through their one owner (voted now unless Wi-Fi already holds them), then BT_EN (rails,
+    // then enable, as apfs-112/115/118). Every RPMh voter shares Sm8850Rpmh.c's lock, so no start delay keeps the TCSs apart.
+    const int votes = wuji_wcn_power_get(WUJI_WCN_BLUETOOTH);
+    WUJI_LOG("wuji bt: supply and clock votes -> %d (WCN owners %#x)\n", votes, wuji_wcn_power_owners());
     if (votes) return fail(7);
     wuji_bt_stats[0] = 7;
     // sheng powerOn: UART pins as GPIOs with Android's default pulls, BT_EN low 100 ms, high, settle, then the UART function with
@@ -928,7 +813,14 @@ int run() {
 }
 
 void btThread(void *, wait_result_t) {
-    IOSleep(kStartDelayS * 1000);
+    // No RPMh reason to wait any more (one owner, Sm8850Rpmh.c). One shared register still is: TouchProbe.cpp read-modify-writes the
+    // GCC vote word 0x52018 (apfs-118: 0 -> 0x7c00000 at 56 s) outside sm8850_gcc_update32's lock, and run() writes the same word
+    // (0x7c00000 -> 0x7c20f00). So wait, as WujiWifiProbe.cpp does, until touch's step 2 is past its votes (bounded).
+    static const char kTouchArg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-touch";
+    unsigned touch = 0;
+    PE_parse_boot_argn(kTouchArg, &touch, sizeof touch);
+    for (unsigned s = 0; touch == 2 && wuji_touch_stats[0] >= 0 && wuji_touch_stats[0] < 4 && !wuji_touch_stats[4] && s < kTouchWaitS; s++)
+        IOSleep(1000);
     gBt = static_cast<Bt *>(IOMallocZeroData(sizeof(Bt)));
     if (!gBt) {(void)fail(1); return;}
     (void)run();
@@ -940,14 +832,7 @@ extern "C" void wuji_bt_start(void) {
     uint32_t features = 0;
     static const char kArg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-f";
     if (!PE_parse_boot_argn(kArg, &features, sizeof features) || !(features & WUJI_F_BLUETOOTH)) return;
-    // WujiWifi.c (wuji-f 0x2; its sub-bits 0x10000/0x20000 do nothing without it) votes the same WCN rails (S2J/S1J/S7F/S8F/
-    // L3G/L2G) and RF clock on apps DRV 2 under its own mutex: one radio per boot until a shared WCN power owner exists (sheng
-    // WcnPower.h: one vote per radio, the last owner releases; WCN on active TCS 0 only).
-    if (features & 0x2u) {
-        WUJI_LOG("wuji bt: wuji-f %#x also starts Wi-Fi; Bluetooth not started (no shared WCN power owner yet)\n", features);
-        wuji_bt_stats[0] = -1;
-        return;
-    }
+    // Wi-Fi (wuji-f 0x2) may run too: the shared WCN supplies have one owner (WujiWcnPower.c).
     uint32_t expected = 0;
     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     thread_t thread = nullptr;

@@ -12,7 +12,7 @@
  *
  * Taken over (reuse, not rewrite):
  *   - wuji's own WujiSoccpStart.c (itself pandora_adsp.c's scm_smc / pas_load / pas_auth / rpmh_write1 / arc_vote with WujiGpu.c's
- *     carveout stores): scm_smc_raw, scm_smc and its lock choice, so_rd/so_wr, db16, cmddb_find, rpmh_write1, arc_vote, fw_read,
+ *     carveout stores): scm_smc_raw, scm_smc and its lock choice, so_wr, arc_vote (now over Sm8850Rpmh.c), fw_read,
  *     mdt_loadable, mdt_segment, carve_store, pas_load, pas_auth, pas_shutdown (WujiSoccpStart.c:72-523), with the file directory and
  *     the log tag as parameters. Kept identical otherwise so a fix in one ports to the other.
  *   - QcomQmp.c (sheng's, linked for WujiGpu.c) driven as WujiGpu.c gpu_aoss_acd (WujiGpu.c:1326-1349) for load_state.
@@ -44,6 +44,7 @@
 #include <arm/caches_internal.h>
 #include "WujiLog.h"
 #include "WujiAudio.h"
+#include "Sm8850Platform/Sm8850Rpmh.h"
 #include "QcomQmp.h"
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
@@ -81,9 +82,6 @@ WA_STR(kQmpOff, "{class: image, res: load_state, name: adsp, val: off}");
 #define AD_DTB_SIZE      0x80000ull
 #define AD_QMP_PA        0x0c300000u     /* wuji DT qcom,aoss-qmp reg <0xc300000 0x400> */
 #define AD_IPCC_PA       0x01106000u     /* wuji DT qcom,ipcc@1106000 */
-#define AD_RSC_PA        0x18920000u     /* wuji DT apps_rsc drv-2 (WujiSoccpStart.c SO_RSC_PA) */
-#define AD_CMDDB_PA      0x81c60000u
-#define AD_CMDDB_SIZE    0x20000u
 #define AD_PROXY_LEVEL   384u            /* DT cx-uV-uA / mx-uV-uA <0x180 0> */
 #define BCM_VOTE_MAX     0x3fffu
 #define AD_NEXT_PAUSE_MS 1200u           /* after every "next:" line: the disk log flushes about once a second (apfs-106) */
@@ -158,17 +156,9 @@ scm_smc(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t x4, ui
 	lck_mtx_unlock(lock);
 }
 
-/* ---- RPMh (WujiSoccpStart.c:135-266: cmddb_find, rpmh_write1, arc_vote; pandora_adsp.c:443-455 bcm_vote) -------------------- */
-
-static vm_offset_t wa_rsc, wa_db;
-
-static uint32_t
-so_rd(vm_offset_t b, uint32_t o)
-{
-	uint32_t v = *(volatile uint32_t *)(b + o);
-	__asm__ volatile ("dmb oshld" ::: "memory");
-	return v;
-}
+/* ---- RPMh (pandora_adsp.c:443-455 bcm_vote, WujiSoccpStart.c arc_vote) through the apps RSC DRV 2 owner ----------------------
+ * Sm8850Platform/Sm8850Rpmh.c: cmd-db (sheng QcomRpmh.c), one active request with its bounded completion poll (this file's former
+ * rpmh_write1), one lock for every voter (TouchProbe.cpp, WujiWcnPower.c, WujiWifi.c, WujiSoccpStart.c). */
 
 static void
 so_wr(vm_offset_t b, uint32_t o, uint32_t v)
@@ -178,117 +168,19 @@ so_wr(vm_offset_t b, uint32_t o, uint32_t v)
 	__asm__ volatile ("dsb osh" ::: "memory");
 }
 
-static uint16_t
-db16(uint32_t off)
-{
-	return (uint16_t)(so_rd(wa_db, off & ~3u) >> (8u * (off & 3u)));
-}
-
-static bool
-rpmh_map(void)
-{
-	if (!wa_db) {
-		WUJI_LOG("audio: next: cmd-db %#x and apps RSC DRV 2 %#x\n", AD_CMDDB_PA, AD_RSC_PA);
-		IOSleep(AD_NEXT_PAUSE_MS);
-		wa_db = ml_io_map(AD_CMDDB_PA, AD_CMDDB_SIZE);
-		wa_rsc = ml_io_map(AD_RSC_PA, 0x10000);
-	}
-	return wa_db && wa_rsc && so_rd(wa_db, 4) == 0x0c0330dbu;   /* cmd-db magic (TouchProbe.cpp rpmhVote) */
-}
-
-static int
-cmddb_find(const char *res, uint32_t *addr, uint32_t *aux, uint32_t *auxlen)
-{
-	uint32_t key[2] = {0, 0};
-	for (unsigned i = 0; i < 8 && res[i]; i++) {
-		key[i / 4] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4));
-	}
-	for (unsigned i = 0; i < 8; i++) {
-		uint32_t h = 8u + 16u * i;
-		if (!db16(h)) {
-			break;
-		}
-		uint32_t entries = 144 + db16(h + 2), data = 144 + db16(h + 4);
-		unsigned count = db16(h + 6);
-		for (unsigned j = 0; j < count && entries + 24 * (j + 1) <= AD_CMDDB_SIZE; j++) {
-			uint32_t e = entries + 24 * j;
-			if (so_rd(wa_db, e) == key[0] && so_rd(wa_db, e + 4) == key[1]) {
-				*addr = so_rd(wa_db, e + 16);
-				*auxlen = db16(e + 20);
-				*aux = data + db16(e + 22);
-				return 0;
-			}
-		}
-	}
-	return ENOENT;
-}
-
-/* One command through a free active TCS (0..2) of apps DRV 2, completion awaited. Unchanged from WujiSoccpStart.c rpmh_write1. */
-static int
-rpmh_write1(uint32_t addr, uint32_t data)
-{
-	const uint32_t tcs = 0xd00, stride = 0x2a0;
-	int chosen = -1;
-	for (unsigned t = 0; t < 3 && chosen < 0; t++) {
-		uint32_t b = tcs + t * stride;
-		if (so_rd(wa_rsc, b + 0x28) != 0 && so_rd(wa_rsc, b + 0x24) == 0 &&
-		    so_rd(wa_rsc, b + 0x2c) == 0 && so_rd(wa_rsc, b + 0x20) == 0) {
-			chosen = (int)t;
-		}
-	}
-	if (chosen < 0) {
-		return EBUSY;
-	}
-	uint32_t b = tcs + (uint32_t)chosen * stride, bit = 1u << chosen;
-	uint32_t irq_en = so_rd(wa_rsc, tcs + 0);
-	so_wr(wa_rsc, tcs + 0, irq_en & ~bit);
-	so_wr(wa_rsc, b + 0x34, 8u | (1u << 8) | (1u << 16));   /* msgid: write, response */
-	so_wr(wa_rsc, b + 0x38, addr);
-	so_wr(wa_rsc, b + 0x3c, data);
-	so_wr(wa_rsc, b + 0x20, 1);      /* wait for completion */
-	so_wr(wa_rsc, b + 0x2c, 1);      /* command 0 enabled */
-	so_wr(wa_rsc, b + 0x24, 0);
-	so_wr(wa_rsc, b + 0x24, 1u << 16);
-	so_wr(wa_rsc, b + 0x24, (1u << 16) | (1u << 24));
-	bool done = false;
-	for (int us = 0; us < 100000 && !done; us++) {
-		uint32_t cs = so_rd(wa_rsc, b + 0x40);
-		done = (cs & 0x10100u) == 0x10100u && so_rd(wa_rsc, b + 0x28) != 0;
-		if (!done) {
-			delay(1);
-		}
-	}
-	so_wr(wa_rsc, b + 0x24, 1u << 16);
-	so_wr(wa_rsc, b + 0x24, 0);
-	so_wr(wa_rsc, b + 0x2c, 0);
-	so_wr(wa_rsc, b + 0x20, 0);
-	so_wr(wa_rsc, tcs + 8, bit);
-	so_wr(wa_rsc, tcs + 0, irq_en);
-	return done ? 0 : ETIMEDOUT;
-}
-
 /* ARC: the vote is the index of the first level in the aux table at or above vlvl (0 votes index 0, i.e. off). */
 static int
 arc_vote(const char *res, uint32_t vlvl)
 {
-	uint32_t addr = 0, aux = 0, len = 0;
-	int err = rpmh_map() ? cmddb_find(res, &addr, &aux, &len) : ENXIO;
-	if (err || len < 2) {
-		WUJI_LOG("audio: cmd-db %s: %d\n", res, err ? err : EINVAL);
-		return err ? err : EINVAL;
+	uint32_t hlvl = 0;
+	QcomRpmhResource r = {0};
+	int err = wuji_rpmh_find(res, &r);
+	if (err) {
+		WUJI_LOG("audio: cmd-db %s: %d\n", res, err);
+		return err;
 	}
-	uint32_t hlvl = 0, n = len / 2, got = 0;
-	for (; hlvl < n; hlvl++) {
-		got = db16(aux + 2 * hlvl);
-		if (got >= vlvl) {
-			break;
-		}
-	}
-	if (hlvl == n) {
-		hlvl = n - 1;
-	}
-	err = rpmh_write1(addr, hlvl);
-	WUJI_LOG("audio: ARC %s %#x vote %u (level %u) -> %d\n", res, addr, hlvl, got, err);
+	err = wuji_rpmh_arc(res, vlvl, &hlvl);
+	WUJI_LOG("audio: ARC %s %#x vote %u (level %u) -> %d\n", res, r.address, hlvl, hlvl < r.level_count ? r.levels[hlvl] : 0u, err);
 	return err;
 }
 
@@ -300,31 +192,26 @@ arc_vote(const char *res, uint32_t vlvl)
 static int
 bcm_vote(const char *res, uint32_t peak)
 {
-	uint32_t addr = 0, aux = 0, len = 0;
-	int err = rpmh_map() ? cmddb_find(res, &addr, &aux, &len) : ENXIO;
+	QcomRpmhResource r = {0};
+	int err = wuji_rpmh_find(res, &r);
 	if (err) {
 		WUJI_LOG("audio: cmd-db %s: %d\n", res, err);
 		return err;
 	}
-	err = rpmh_write1(addr, BCM_CMD(1, 1, 0, peak));
-	WUJI_LOG("audio: BCM %s %#x peak %#x -> %d\n", res, addr, peak, err);
+	const uint32_t value = BCM_CMD(1, 1, 0, peak);
+	err = wuji_rpmh_write(&r.address, &value, 1, NULL);
+	WUJI_LOG("audio: BCM %s %#x peak %#x -> %d\n", res, r.address, peak, err);
 	return err;
 }
 
-/* VRM: voltage (mV, +0), mode 7 high power (+8), enable (+4), as TouchProbe.cpp rpmhVote's one TCS (here one command per trigger). */
+/* VRM: voltage (mV, +0), mode 7 high power (+8), enable (+4), one command per request (Sm8850Rpmh.c wuji_rpmh_vrm_on). */
 int
 wuji_audio_vrm_on(const char *res, uint32_t mv)
 {
-	uint32_t addr = 0, aux = 0, len = 0;
-	int err = rpmh_map() ? cmddb_find(res, &addr, &aux, &len) : ENXIO;
-	/* A VRM address: slave 4 (TouchProbe.cpp rhLookup), 16-byte aligned. */
-	if (!err && (((addr >> 16) & 7u) != 4 || (addr & 15u))) {
-		err = EINVAL;
-	}
-	if (!err) err = rpmh_write1(addr + 0, mv);
-	if (!err) err = rpmh_write1(addr + 8, 7);
-	if (!err) err = rpmh_write1(addr + 4, 1);
-	WUJI_LOG("audio: VRM %s %#x %u mV on -> %d\n", res, addr, mv, err);
+	QcomRpmhResource r = {0};
+	(void)wuji_rpmh_find(res, &r);
+	const int err = wuji_rpmh_vrm_on(res, mv, 7);
+	WUJI_LOG("audio: VRM %s %#x %u mV on -> %d\n", res, r.address, mv, err);
 	return err;
 }
 

@@ -654,6 +654,12 @@ for stem in ('QcomSmem', 'QcomSmp2p', 'QcomGlink', 'ShengBattmgr'):
 for stem in ('WujiSoccp', 'WujiBattery'):
     compile_cpp(ROOT / 'kits/wuji' / (stem + '.cpp'), OUT / (stem + '.o'))
     input_objects.append(OUT / (stem + '.o'))
+# The apps RSC DRV 2 owner (kits/wuji/Sm8850Platform/Sm8850Rpmh.c: one lock for every RPMh voter, TouchProbe.cpp, WujiWifi.c,
+# WujiBt.cpp through WujiWcnPower.c, WujiSoccpStart.c, WujiAudioPas.c) over UniXNU-sheng's QcomRpmh.c (639d6a0, byte-identical),
+# and the WCN7860 supply owner both radios share (kits/wuji/WujiWcnPower.c, sheng WcnPower.h shape).
+for rel in ('QcomRpmh.c', 'Sm8850Platform/Sm8850Rpmh.c', 'WujiWcnPower.c'):
+    compile_c(ROOT / 'kits/wuji' / rel, OUT / (Path(rel).stem + '.o'))
+    input_objects.append(OUT / (Path(rel).stem + '.o'))
 # Loading and starting the SOCCP (wuji-battery=3), with the bsd recipe for its firmware file reads.
 compile_c(ROOT / 'kits/wuji/WujiSoccpStart.c', OUT / 'WujiSoccpStart.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
 input_objects.append(OUT / 'WujiSoccpStart.o')
@@ -895,6 +901,7 @@ sources = [
     hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', ROOT / 'kits/wuji/WujiTouchCore.c', ROOT / 'kits/wuji/WujiBacklight.cpp',
     ROOT / 'kits/wuji/WujiDisplayStandby.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
     ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',
+    ROOT / 'kits/wuji/QcomRpmh.c', ROOT / 'kits/wuji/Sm8850Platform/Sm8850Rpmh.c', ROOT / 'kits/wuji/WujiWcnPower.c',
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
 (OUT / 'build-report.json').write_text(json.dumps(dict(

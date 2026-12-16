@@ -3,7 +3,7 @@
 // qbt_boot_variant at 3.2 Mbaud, 115200 as the fallback: Linux btqca.c version read, peripheral baud switch, rampatch and NVM
 // download, HCI_Reset, BD address; then HCI Read Local Version / Read BD_ADDR through qbt's host path) over a polled-FIFO board
 // UART, with the SE5 clock from Sm8850Platform/Sm8850GeniUart.c. Gated on wuji-f bit 0x80 (WUJI_F_BLUETOOTH); nothing runs while
-// the bit is clear, and nothing runs with Wi-Fi (wuji-f 0x2) until one WCN power owner exists. See WujiBt.cpp for the facts.
+// the bit is clear. Wi-Fi (wuji-f 0x2) may run too: both take the WCN supplies from WujiWcnPower.c. See WujiBt.cpp for the facts.
 #ifndef WUJI_BT_H
 #define WUJI_BT_H
 #include <stddef.h>

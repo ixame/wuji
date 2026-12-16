@@ -54,6 +54,8 @@
 #include "WujiWifiPcieData.h"
 #include "WujiWifi.h"
 #include "ArmSmmu4KStreams.h"
+#include "WujiWcnPower.h"
+#include "Sm8850Platform/Sm8850Rpmh.h"
 
 extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
@@ -68,9 +70,9 @@ volatile int32_t wuji_wifi_stats[8];   /* [0] phase (negative: failed in it), [1
 /* The step name lives in __DATA_CONST, as WUJI_LOG's formats. */
 #define WIFI_STEP(s) do { static const char step_[] WIFI_CONST = s; wifi_step = step_; } while (0)
 
-/* ---- windows (pudding_wifi.c:408-419, wuji DT addresses; RSC and cmd-db as TouchProbe.cpp kRsc/kCmdDb) ---- */
+/* ---- windows (pudding_wifi.c:408-419, wuji DT addresses; the apps RSC and cmd-db belong to Sm8850Platform/Sm8850Rpmh.c) ---- */
 enum { W_GCC, W_PARF, W_PHY, W_SM, W_CRM, W_COMMON, W_DBI, W_ATU, W_CFG, W_BAR, W_SMMU, W_EN, W_SW, W_PERST, W_SOL,
-       W_RSC, W_DB, W_NWIN };
+       W_NWIN };
 struct wifi_window { uint64_t pa; uint32_t bytes; char name[20]; };
 static const struct wifi_window wifi_windows[W_NWIN] WIFI_CONST = {
     {0x00100000, 0xb0000, "GCC"},           {0x01c00000, 0x3000, "PCIe0 PARF"},
@@ -80,8 +82,7 @@ static const struct wifi_window wifi_windows[W_NWIN] WIFI_CONST = {
     {0x400100000, 0x4000, "PCIe0 bus 1 cfg"}, {0x40400000, 0x200000, "Peach BAR0"},
     {0x15000000, 0x100000, "apps SMMU"},    {0x0f110000, 0x1000, "TLMM 16 WLAN_EN"},
     {0x0f112000, 0x2000, "TLMM 18-19 SW_CTRL"}, {0x0f166000, 0x3000, "TLMM 102-104 PCIe0"},
-    {0x0f1cc000, 0x2000, "TLMM 204-205 SOL"}, {0x18920000, 0x10000, "apps RSC DRV2"},
-    {0x81c60000, 0x20000, "cmd-db"},
+    {0x0f1cc000, 0x2000, "TLMM 204-205 SOL"},
 };
 static vm_offset_t wifi_va[W_NWIN];
 static int wifi_fault;
@@ -194,143 +195,14 @@ static int wifi_pin(unsigned w, size_t off, unsigned mux, unsigned pull, unsigne
 	return wifi_modify(w, off, 0x3ff, pull | mux << 2 | drive << 6 | (output >= 0 ? 1u << 9 : 0));
 }
 
-/* ---- RPMh VRM/ARC votes through apps RSC DRV2 (pudding_wifi.c:121-296; WujiSoccpStart.c rpmh_write1 is the same code) ----
- * One TCS per command. TouchProbe.cpp's L4B_E0 vote uses the same DRV with no shared lock: the probe thread (WujiWifiProbe.cpp) waits for it to finish. */
-static LCK_GRP_DECLARE(wifi_grp, "wuji-wifi");
-static LCK_MTX_DECLARE(wifi_rpmh_mtx, &wifi_grp);
-static int wifi_rpmh_state;   /* 0 unchecked, 1 ok, -1 failed */
-#define PW_CMDDB_SIZE  0x20000u
-#define PW_TCS_OFF     0xd00u
-#define PW_TCS_STRIDE  0x2a0u
-#define PW_ACTIVE_N    3u
-
-static uint32_t pw_rd(unsigned w, uint32_t off) {uint32_t v = 0; (void)wifi_rd(w, off, &v); return v;}
-static void pw_wr(unsigned w, uint32_t off, uint32_t v) {(void)wifi_wr(w, off, v);}
-static uint16_t pw_db16(uint32_t off) {return (uint16_t)(pw_rd(W_DB, off & ~3u) >> (8u * (off & 3u)));}
-
-static int
-pw_rpmh_init_locked(void)
-{
-	if (wifi_rpmh_state) return wifi_rpmh_state > 0 ? 0 : ENODEV;
-	uint32_t magic = 0, id = 0;
-	if (wifi_rd(W_DB, 4, &magic) || wifi_rd(W_RSC, 0, &id)) {wifi_rpmh_state = -1; return EIO;}
-	if (magic != 0x0c0330dbu || ((id >> 16) & 0xffu) < 3u) {
-		WUJI_LOG("wuji wifi: RPMh mismatch: RSC id %#x cmd-db magic %#x\n", id, magic);
-		wifi_rpmh_state = -1;
-		return ENODEV;
-	}
-	wifi_rpmh_state = 1;
-	return 0;
-}
-
-static int
-pw_cmddb_find(const char *res, uint32_t *addr, uint32_t *aux, uint32_t *auxlen, unsigned *slave_out)
-{
-	uint32_t key[2] = {0, 0};
-	for (unsigned i = 0; i < 8u && res[i]; i++) key[i / 4u] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4u));
-	for (unsigned i = 0; i < 8u; i++) {
-		uint32_t h = 8u + 16u * i;
-		unsigned slave = pw_db16(h);
-		if (!slave) break;
-		uint32_t entries = 144u + pw_db16(h + 2u), data = 144u + pw_db16(h + 4u);
-		unsigned count = pw_db16(h + 6u);
-		for (unsigned j = 0; j < count && entries + 24u * (j + 1u) <= PW_CMDDB_SIZE; j++) {
-			uint32_t e = entries + 24u * j;
-			if (pw_rd(W_DB, e) == key[0] && pw_rd(W_DB, e + 4u) == key[1]) {
-				*addr = pw_rd(W_DB, e + 16u);
-				if (auxlen) *auxlen = pw_db16(e + 20u);
-				if (aux) *aux = data + pw_db16(e + 22u);
-				if (slave_out) *slave_out = slave;
-				return 0;
-			}
-		}
-	}
-	return ENOENT;
-}
-
-static int
-pw_rpmh_write1_locked(uint32_t addr, uint32_t data)
-{
-	int chosen = -1;
-	for (unsigned t = 0; t < PW_ACTIVE_N && chosen < 0; t++) {
-		uint32_t b = PW_TCS_OFF + t * PW_TCS_STRIDE;
-		if (pw_rd(W_RSC, b + 0x28u) != 0u && pw_rd(W_RSC, b + 0x24u) == 0u &&
-		    pw_rd(W_RSC, b + 0x2cu) == 0u && pw_rd(W_RSC, b + 0x20u) == 0u) chosen = (int)t;
-	}
-	if (chosen < 0) return EBUSY;
-	uint32_t b = PW_TCS_OFF + (uint32_t)chosen * PW_TCS_STRIDE, bit = 1u << (uint32_t)chosen;
-	uint32_t irq_en = pw_rd(W_RSC, PW_TCS_OFF);
-	pw_wr(W_RSC, PW_TCS_OFF, irq_en & ~bit);
-	pw_wr(W_RSC, b + 0x34u, 8u | (1u << 8) | (1u << 16));
-	pw_wr(W_RSC, b + 0x38u, addr);
-	pw_wr(W_RSC, b + 0x3cu, data);
-	pw_wr(W_RSC, b + 0x20u, 1u);
-	pw_wr(W_RSC, b + 0x2cu, 1u);
-	pw_wr(W_RSC, b + 0x24u, 0u);
-	pw_wr(W_RSC, b + 0x24u, 1u << 16);
-	pw_wr(W_RSC, b + 0x24u, (1u << 16) | (1u << 24));
-	bool done = false;
-	for (int us = 0; us < 100000 && !done; us++) {
-		uint32_t cs = pw_rd(W_RSC, b + 0x40u);
-		done = (cs & 0x10100u) == 0x10100u && pw_rd(W_RSC, b + 0x28u) != 0u;
-		if (!done) IODelay(1);
-	}
-	pw_wr(W_RSC, b + 0x24u, 1u << 16);
-	pw_wr(W_RSC, b + 0x24u, 0u);
-	pw_wr(W_RSC, b + 0x2cu, 0u);
-	pw_wr(W_RSC, b + 0x20u, 0u);
-	pw_wr(W_RSC, PW_TCS_OFF + 8u, bit);
-	pw_wr(W_RSC, PW_TCS_OFF, irq_en);
-	return done ? 0 : ETIMEDOUT;
-}
-
-/* pudding_wifi.c:255-270 pandora_rpmh_resource: one VRM (cmd-db slave 4) register. */
-static int
-wifi_rpmh_vrm(const char *name, uint32_t off, uint32_t val)
-{
-	lck_mtx_lock(&wifi_rpmh_mtx);
-	int err = pw_rpmh_init_locked();
-	uint32_t addr = 0;
-	unsigned slave = 0;
-	if (!err) err = pw_cmddb_find(name, &addr, NULL, NULL, &slave);
-	if (!err && slave != 4u) err = EINVAL;
-	if (!err) err = pw_rpmh_write1_locked(addr + off, val);
-	lck_mtx_unlock(&wifi_rpmh_mtx);
-	if (err) WUJI_LOG("wuji wifi: RPMh VRM %s+%#x=%u failed: %d\n", name, off, val, err);
-	return err;
-}
-
-/* pudding_wifi.c:272-296 pandora_rpmh_arc: the first ARC level at or above vlvl. */
-static int
-wifi_rpmh_arc(const char *name, uint32_t vlvl)
-{
-	lck_mtx_lock(&wifi_rpmh_mtx);
-	int err = pw_rpmh_init_locked();
-	uint32_t addr = 0, aux = 0, len = 0;
-	unsigned slave = 0;
-	if (!err) err = pw_cmddb_find(name, &addr, &aux, &len, &slave);
-	if (!err && (slave != 3u || len < 2u)) err = EINVAL;
-	if (!err) {
-		uint32_t hlvl = 0, n = len / 2u;
-		for (; hlvl < n; hlvl++) if (pw_db16(aux + 2u * hlvl) >= vlvl) break;
-		if (hlvl == n) hlvl = n - 1u;
-		err = pw_rpmh_write1_locked(addr, hlvl);
-	}
-	lck_mtx_unlock(&wifi_rpmh_mtx);
-	if (err) WUJI_LOG("wuji wifi: RPMh ARC %s=%u failed: %d\n", name, vlvl, err);
-	return err;
-}
-
-/* ---- RPMh resources milestone 1 votes ---- */
-struct wifi_rail { char name[8]; uint16_t mv; uint8_t mode; };
-/* pudding_wifi.c:572-578: CNSS vreg order with the DT voltages; mode only where the provider defines one (5 = PMIC LDO OPM). */
-static const struct wifi_rail wifi_rails[7] WIFI_CONST = {
-    {"L3G_E0", 1200, 5}, {"L3K_E1", 1200, 7}, {"L2G_E0", 1800, 5}, {"S2J_E1", 892, 0}, {"S8F_E0", 1876, 0}, {"S7F_E0", 1328, 7},
-    {"S1J_E1", 892, 0},
-};
-static const char wifi_c1a[] WIFI_CONST = "C1A_E0";
+/* ---- RPMh: the WCN7860 supplies and RF clock through the shared owner (WujiWcnPower.c, sheng WcnPower.h shape), PCIe's MX vote
+ * through the apps RSC DRV 2 owner (Sm8850Platform/Sm8850Rpmh.c: sheng QcomRpmh.c encoder, this file's former bounded CMD_STATUS
+ * poll, one lock for every voter: TouchProbe.cpp, WujiBt.cpp, WujiSoccpStart.c, WujiAudioPas.c). */
 static const char wifi_lmx[] WIFI_CONST = "lmx.lvl";
-static const char wifi_rfclka1[] WIFI_CONST = "rfclka1";   /* WujiBt.cpp's name for the same rf_clk1: logged for comparison only */
+/* Logged by the survey (reads only): the WCN set WujiWcnPower.c votes (L6K_E1 is Bluetooth's antenna LDO) and the MX level. */
+static const char wifi_survey_names[10][8] WIFI_CONST = {
+    "L3G_E0", "L3K_E1", "L2G_E0", "S2J_E1", "S8F_E0", "S7F_E0", "S1J_E1", "L6K_E1", "C1A_E0", "lmx.lvl",
+};
 
 /* ---- survey: reads only ---- */
 static const uint32_t wifi_gcc_regs[6] WIFI_CONST = {0x6b000, 0x6b004, 0x6c000, 0x6c004, 0x6c01c, 0x5214c};
@@ -376,20 +248,17 @@ wifi_survey(void)
 	}
 	WUJI_LOG("wuji wifi: smmu sCR0 %#x idr0 %#x idr1 %#x idr2 %#x; %u valid SMRs, SID 0x1401 SMR %d (-1: unmatched) S2CR %#x, "
 	    "first free slot %d\n", scr0, id0, id1, id2, valid, (int)matched, match_s2cr, (int)free_slot);
-	/* Reviewer addition (reads only: RSC DRV2 id, cmd-db): every resource milestone 1 votes, so a survey-only boot shows a missing
-	 * name (C1A_E0 here vs rfclka1 in WujiBt.cpp for the same rf_clk1; lmx.lvl) before any write. Slave 4 = VRM, 3 = ARC. */
+	/* Reviewer addition (reads only: RSC DRV2 id, cmd-db copy, in Sm8850Rpmh.c): every resource the WCN owner and milestone 1 vote,
+	 * so a survey-only boot shows a missing name before any write. Slave 4 = VRM, 3 = ARC. */
 	WIFI_STEP("survey: cmd-db");
-	lck_mtx_lock(&wifi_rpmh_mtx);
-	int db = pw_rpmh_init_locked();
-	for (unsigned i = 0; !db && i < 10; i++) {
-		const char *name = i < 7 ? wifi_rails[i].name : i == 7 ? wifi_c1a : i == 8 ? wifi_lmx : wifi_rfclka1;
-		uint32_t addr = 0, len = 0;
-		unsigned slave = 0;
-		int e = pw_cmddb_find(name, &addr, NULL, &len, &slave);
-		WUJI_LOG("wuji wifi: cmd-db %s: %d addr %#x slave %u aux %u\n", name, e, addr, slave, len);
+	int db = 0;
+	for (unsigned i = 0; db != ENODEV && db != ENOMEM && i < 10; i++) {
+		QcomRpmhResource r = {0};
+		db = wuji_rpmh_find(wifi_survey_names[i], &r);
+		WUJI_LOG("wuji wifi: cmd-db %s: %d addr %#x slave %u levels %u\n", wifi_survey_names[i], db, r.address, WUJI_RPMH_SLAVE(r.address),
+		    r.level_count);
 	}
-	lck_mtx_unlock(&wifi_rpmh_mtx);
-	if (db) WUJI_LOG("wuji wifi: cmd-db/RSC not usable: %d (milestone 1 would stop at its first RPMh vote)\n", db);
+	if (db == ENODEV || db == ENOMEM) WUJI_LOG("wuji wifi: cmd-db/RSC not usable: %d (milestone 1 would stop at its first RPMh vote)\n", db);
 	return 0;
 }
 
@@ -403,12 +272,9 @@ wifi_power(void)
 	WIFI_TRY(wifi_pin(W_PERST, 0, 0, 1, 0, 0));
 	WIFI_TRY(wifi_pin(W_EN, 0, 0, 1, 0, 0));
 	wifi_sleep(NULL, 5000);
-	for (unsigned i = 0; i < 7; i++) {
-		WIFI_TRY(wifi_rpmh_vrm(wifi_rails[i].name, 0, wifi_rails[i].mv));
-		if (wifi_rails[i].mode) WIFI_TRY(wifi_rpmh_vrm(wifi_rails[i].name, 8, wifi_rails[i].mode));
-		WIFI_TRY(wifi_rpmh_vrm(wifi_rails[i].name, 4, 1));
-	}
-	WIFI_TRY(wifi_rpmh_vrm(wifi_c1a, 4, 1));
+	/* The WCN supplies and RF clock (WujiWcnPower.c): voted here when Bluetooth has not already, then WLAN_EN below (rails, then
+	 * enable, as apfs-107..117). Bluetooth's BT_EN is not touched. */
+	WIFI_TRY(wuji_wcn_power_get(WUJI_WCN_WLAN));
 	WIFI_TRY(wifi_modify(W_SW, 0, 0x3c, 1u << 2));        /* gpio18 wcn_sw_ctrl (cnss_wlan_sw_ctrl) */
 	WIFI_TRY(wifi_modify(W_SW, 0x1000, 0x3c, 1u << 2));   /* gpio19 wcn_sw (cnss_wlan_sw_ctrl_wl_cx) */
 	WIFI_TRY(wifi_pin(W_SOL, 0, 0, 1, 1, 0));             /* gpio204 host-sol: pull down, 4 mA, low */
@@ -464,7 +330,7 @@ wifi_pcie_resources(void)
 	for (unsigned i = 0; i < sizeof(wuji_wifi_sm_seq) / 4; i++) WIFI_TRY(wifi_wr(W_SM, 4 * i, wuji_wifi_sm_seq[i]));
 	for (unsigned i = 0; i < sizeof(wuji_wifi_sm_branch) / 4; i++) WIFI_TRY(wifi_wr(W_SM, 0x1000 + 4 * i, wuji_wifi_sm_branch[i]));
 	WIFI_TRY(wifi_modify(W_SM, 0x1090, 0, 1));
-	WIFI_TRY(wifi_rpmh_arc(wifi_lmx, 384));   /* GCC's mx provider init-voltage-level */
+	WIFI_TRY(wuji_rpmh_arc(wifi_lmx, 384, NULL));   /* GCC's mx provider init-voltage-level */
 	WIFI_STEP("PCIe PHY GDSC");
 	WIFI_TRY(wifi_modify(W_GCC, 0x6c000, 0xfff002, 0x222000));
 	WIFI_TRY(wifi_modify(W_GCC, 0x5214c, 4, 0));

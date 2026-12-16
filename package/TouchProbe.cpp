@@ -29,6 +29,8 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include "WujiLog.h"
+#include <sys/errno.h>
+#include "Sm8850Platform/Sm8850Rpmh.h"
 extern "C" {
 #include "WujiTouchCore.h"
 }
@@ -164,8 +166,7 @@ void smmuDump() {
 // ---- step 2: pins, SE0 in GPI DMA mode, GPII 1, RPMh, GT9976N ------------------------------------------------------------------
 
 constexpr uint64_t kGpi = 0x01a00000 - 0x10000 + 0x20000 + 0x4000 * 1;   // GPII 1 (pandora PT_GPI_PA)
-constexpr uint64_t kRsc = 0x18920000, kCmdDb = 0x81c60000;
-constexpr uint32_t kCmdDbSize = 0x20000, kDmaSize = 0x4000, kXferMax = 4096;
+constexpr uint32_t kDmaSize = 0x4000, kXferMax = 4096;
 constexpr uint32_t kEvOff = 0x0000, kTxbOff = 0x2000, kRxbOff = 0x3000, kRing = 64, kEvRing = 256;
 constexpr uint32_t ringOff(unsigned k) {return 0x1000u + 0x400u * k;}
 constexpr uint32_t gpiCh(unsigned k) {return 0x80u * k;}
@@ -174,7 +175,7 @@ constexpr uint32_t kGpiEv = 0x1000, kGpiEvDb = 0x2100, kGpii = 0x3000;
 constexpr unsigned kSpiDiv = 1;   // XO / 1 = 19.2 MHz (pandora uses 9.6 MHz; wuji's devicetree allows 30 MHz): half the time each frame read spins
 constexpr uint32_t kAvddPpid = 0x88f;   // PMH0110 (SID 8) GPIO 8: pinctrl@8800 holds GPIO 1 at 0x88
 
-Window gGpi, gRsc, gDb;
+Window gGpi;
 IOBufferMemoryDescriptor *gDmaMd;
 volatile uint8_t *gDma;
 uint64_t gDmaPa;
@@ -397,80 +398,20 @@ int spi(const uint8_t *tx, uint8_t *rx, unsigned n) {
 }
 
 // ---- RPMh: L4B_E0 on (pandora pt_rpmh_vote, resource name from wuji's iovdd-supply) ----
-struct RhLayout {uint32_t wait, control, status, enable, msgid, addr, data, cmd_status, cmd_stride;};
-constexpr RhLayout kRhV2 = {0x10, 0x14, 0x18, 0x1c, 0x30, 0x34, 0x38, 0x3c, 20};
-constexpr RhLayout kRhV3 = {0x20, 0x24, 0x28, 0x2c, 0x34, 0x38, 0x3c, 0x40, 24};
-constexpr uint32_t kTcsOff = 0xd00, kTcsStride = 0x2a0, kActiveN = 3, kDrv = 2, kWriteAck = 8u | (1u << 8) | (1u << 16);
-uint16_t db16(uint32_t off) {return (uint16_t)(rd(gDb, off & ~3u) >> (8u * (off & 3u)));}
-int rhLookup(const char *res, uint32_t *address) {
-    uint32_t key[2] = {0, 0};
-    for (unsigned i = 0; i < 8 && res[i]; i++) key[i / 4] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4));
-    unsigned matches = 0;
-    for (unsigned i = 0; i < 8; i++) {
-        const uint32_t h = 8u + 16u * i;
-        const unsigned slave = db16(h);
-        if (!slave) break;
-        const uint32_t entries = 144u + db16(h + 2);
-        const unsigned count = db16(h + 6);
-        if ((entries & 3u) || entries + count * 24u > kCmdDbSize) {IOLog("wuji touch: cmd-db slave header %u malformed\n", i); return -1;}
-        for (unsigned j = 0; j < count; j++) {
-            const uint32_t e = entries + 24u * j;
-            if (rd(gDb, e) != key[0] || rd(gDb, e + 4) != key[1]) continue;
-            const uint32_t addr = rd(gDb, e + 16);
-            IOLog("wuji touch: cmd-db %s addr=%#x slave=%u\n", res, addr, slave);
-            if (slave == 4 && ((addr >> 16) & 7u) == 4 && !(addr & 15u)) {*address = addr; matches++;}
-        }
-    }
-    if (matches != 1) {IOLog("wuji touch: cmd-db %s: %u VRM matches; not voting\n", res, matches); return -2;}
-    return 0;
-}
-bool rhSync(uint32_t off, uint32_t v) {
-    wr(gRsc, off, v);
-    for (unsigned i = 0; i < 1000; i++) {if (rd(gRsc, off) == v) return true; IODelay(1);}
-    IOLog("wuji touch: RSC readback %#x want %#x got %#x\n", off, v, rd(gRsc, off));
-    return false;
-}
+// Through the apps RSC DRV 2 owner (Sm8850Platform/Sm8850Rpmh.c: the one lock every voter shares, sheng QcomRpmh.c's request,
+// this file's former completion poll). The request is unchanged: one TCS, voltage 1800 mV, mode 7 (high power), enable, as
+// apfs-35..118 voted it (TCS0 done=1 cmd-status 0x10101 x3).
 int rpmhVote() {
-    next("apps RSC DRV 2", kRsc);
-    if (!mapWindow(gRsc, kRsc, 0x10000) || !mapWindow(gDb, kCmdDb, kCmdDbSize)) return -1;
-    const uint32_t id = rd(gRsc, 0), config = rd(gRsc, 0x0c);
-    const unsigned major = (id >> 16) & 0xffu, ntcs = (config >> (6u * kDrv)) & 0x3fu, ncpt = (config >> 27) & 0x1fu;
-    IOLog("wuji touch: RSC id=%#x config=%#x tcs=%u ncpt=%u\n", id, config, ntcs, ncpt);
-    const RhLayout *L = major >= 3 ? &kRhV3 : (major == 2 ? &kRhV2 : nullptr);
-    if (!L || ntcs < kActiveN || ntcs > 16 || ncpt < 3 || ncpt > 16) {IOLog("wuji touch: RSC layout not known; not voting\n"); return -2;}
-    next("cmd-db", kCmdDb);
-    uint32_t address = 0;
-    if (rd(gDb, 4) != 0x0c0330dbu || rhLookup("L4B_E0", &address)) return -3;
-    int chosen = -1;
-    for (unsigned t = 0; t < kActiveN; t++) {
-        const uint32_t b = kTcsOff + t * kTcsStride;
-        const uint32_t st = rd(gRsc, b + L->status), ctl = rd(gRsc, b + L->control), en = rd(gRsc, b + L->enable), wt = rd(gRsc, b + L->wait);
-        if (chosen < 0 && st != 0 && st != 0xffffffffu && !ctl && !en && !wt && !(rd(gRsc, kTcsOff + 4) & (1u << t))) chosen = (int)t;
-    }
-    if (chosen < 0) {IOLog("wuji touch: no free ACTIVE TCS; not voting\n"); return -4;}
-    const unsigned t = (unsigned)chosen;
-    const uint32_t b = kTcsOff + t * kTcsStride, bit = 1u << t, irqEn = rd(gRsc, kTcsOff);
-    if (!rhSync(kTcsOff, irqEn & ~bit)) return -5;
-    const uint32_t offs[3] = {0, 8, 4}, vals[3] = {1800, 7, 1};   // voltage (mV), mode (high power), enable
-    for (unsigned c = 0; c < 3; c++) {
-        const uint32_t cmd = b + c * L->cmd_stride;
-        if (!rhSync(cmd + L->msgid, kWriteAck) || !rhSync(cmd + L->addr, address + offs[c]) || !rhSync(cmd + L->data, vals[c])) return -6;
-    }
-    if (!rhSync(b + L->wait, 7) || !rhSync(b + L->enable, 7) || !rhSync(b + L->control, 0) || !rhSync(b + L->control, 1u << 16)) return -7;
-    wr(gRsc, b + L->control, (1u << 16) | (1u << 24));
-    bool done = false; uint32_t cs[3] = {};
-    for (unsigned us = 0; us < 100000 && !done; us++) {
-        bool all = true;
-        for (unsigned c = 0; c < 3; c++) {cs[c] = rd(gRsc, b + L->cmd_status + c * L->cmd_stride); all &= cs[c] != 0xffffffffu && (cs[c] & 0x10100u) == 0x10100u;}
-        done = all && rd(gRsc, b + L->status) != 0;
-        if (!done) IODelay(1);
-    }
-    IOLog("wuji touch: L4B_E0 1800 mV vote TCS%u done=%d cmd-status=%#x/%#x/%#x\n", t, done, cs[0], cs[1], cs[2]);
-    if (!done) return -8;
-    (void)rhSync(b + L->control, 1u << 16); (void)rhSync(b + L->control, 0); (void)rhSync(b + L->enable, 0); (void)rhSync(b + L->wait, 0);
-    wr(gRsc, kTcsOff + 8, bit);
-    (void)rhSync(kTcsOff, irqEn);
-    return 0;
+    QcomRpmhResource r = {};
+    int err = wuji_rpmh_find("L4B_E0", &r);
+    IOLog("wuji touch: cmd-db L4B_E0 addr=%#x slave=%u -> %d\n", r.address, WUJI_RPMH_SLAVE(r.address), err);
+    if (err) return -3;
+    if (WUJI_RPMH_SLAVE(r.address) != WUJI_RPMH_VRM || (r.address & 15u)) return -2;
+    const uint32_t addrs[3] = {r.address, r.address + 8, r.address + 4}, vals[3] = {1800, 7, 1};   // voltage (mV), mode, enable
+    unsigned t = ~0u;
+    err = wuji_rpmh_write(addrs, vals, 3, &t);
+    IOLog("wuji touch: L4B_E0 1800 mV vote TCS%u -> %d\n", t, err);
+    return err == ETIMEDOUT ? -8 : err == EBUSY ? -4 : err ? -1 : 0;
 }
 
 // ---- GT9976N (Berlin-D framing, GT9976N_PROTOCOL.md section 1) ----

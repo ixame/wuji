@@ -818,8 +818,9 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
     }
 }
 
-// The board's stages (WujiWifi.c), then the stack. The delays are WujiWifi.c's: TouchProbe.cpp's thread votes L4B_E0 through the same RSC
-// TCSes and writes SMRs (20 s after its start), so it goes first.
+// The board's stages (WujiWifi.c), then the stack. The delays are WujiWifi.c's: TouchProbe.cpp's thread writes apps-SMMU SMRs (20 s after
+// its start) and no lock serialises the SMMU writers yet, so it goes first. (Its L4B_E0 RPMh vote no longer needs this: every voter
+// shares Sm8850Platform/Sm8850Rpmh.c's lock.)
 void fail(int stage, int err) {native_wifi_stats[0] = (uint32_t)-stage; native_wifi_stats[1] = (uint32_t)err; wuji_wifi_board_done(err);}
 void wifiThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), K("wifi"));

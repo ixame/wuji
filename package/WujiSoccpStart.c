@@ -48,6 +48,7 @@
 #include <vm/vm_kern_xnu.h>     /* wuji: xnu-12377 declares kmem_alloc_contig and KMA_* here (as WujiGpu.c) */
 #include <arm/caches_internal.h>
 #include "WujiLog.h"
+#include "Sm8850Platform/Sm8850Rpmh.h"
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -65,9 +66,6 @@ void wuji_soccp_pas_stop(void);
 #define SO_MEM_SIZE      0x500000ull
 #define SO_DTB_PA        0xa08d0000ull   /* wuji DT soccp_dtb_region@a08d0000 */
 #define SO_DTB_SIZE      0x40000ull
-#define SO_RSC_PA        0x18920000u     /* wuji DT apps_rsc reg drv-2 (pandora AD_RSC_PA) */
-#define SO_CMDDB_PA      0x81c60000u     /* wuji DT aop_cmd_db_region@81c60000 (pandora AD_CMDDB_PA) */
-#define SO_CMDDB_SIZE    0x20000u
 #define SO_PROXY_LEVEL   0x180u          /* wuji DT VDD_CX_LEVEL / VDD_MX_LEVEL qcom,proxy-consumer-voltage */
 #define SO_ADDON_WAIT_S  600u            /* the Data volume and its addon come with the user space */
 
@@ -140,123 +138,18 @@ scm_smc(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t x4, ui
 	lck_mtx_unlock(lock);
 }
 
-/* ---- RPMh ARC vote (pandora_adsp.c cmddb_find, rpmh_write1, arc_vote; only with wuji-soccp-votes=1) ------------------------ */
+/* ---- RPMh ARC vote (pandora_adsp.c arc_vote; only with wuji-soccp-votes=1) --------------------------------------------------
+ * Through the apps RSC DRV 2 owner (Sm8850Platform/Sm8850Rpmh.c): this file's former cmddb_find/rpmh_write1 copy is that file's
+ * lookup (sheng QcomRpmh.c) and bounded completion poll, under the one lock every voter shares. */
 
-static vm_offset_t so_rsc, so_db;
-
-static uint32_t
-so_rd(vm_offset_t b, uint32_t o)
-{
-	uint32_t v = *(volatile uint32_t *)(b + o);
-	__asm__ volatile ("dmb oshld" ::: "memory");
-	return v;
-}
-
-static void
-so_wr(vm_offset_t b, uint32_t o, uint32_t v)
-{
-	__asm__ volatile ("dmb oshst" ::: "memory");
-	*(volatile uint32_t *)(b + o) = v;
-	__asm__ volatile ("dsb osh" ::: "memory");
-}
-
-static uint16_t
-db16(uint32_t off)
-{
-	return (uint16_t)(so_rd(so_db, off & ~3u) >> (8u * (off & 3u)));
-}
-
-static int
-cmddb_find(const char *res, uint32_t *addr, uint32_t *aux, uint32_t *auxlen)
-{
-	uint32_t key[2] = {0, 0};
-	for (unsigned i = 0; i < 8 && res[i]; i++) {
-		key[i / 4] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4));
-	}
-	for (unsigned i = 0; i < 8; i++) {
-		uint32_t h = 8u + 16u * i;
-		if (!db16(h)) {
-			break;
-		}
-		uint32_t entries = 144 + db16(h + 2), data = 144 + db16(h + 4);
-		unsigned count = db16(h + 6);
-		for (unsigned j = 0; j < count && entries + 24 * (j + 1) <= SO_CMDDB_SIZE; j++) {
-			uint32_t e = entries + 24 * j;
-			if (so_rd(so_db, e) == key[0] && so_rd(so_db, e + 4) == key[1]) {
-				*addr = so_rd(so_db, e + 16);
-				*auxlen = db16(e + 20);
-				*aux = data + db16(e + 22);
-				return 0;
-			}
-		}
-	}
-	return ENOENT;
-}
-
-static int
-rpmh_write1(uint32_t addr, uint32_t data)
-{
-	const uint32_t tcs = 0xd00, stride = 0x2a0;
-	int chosen = -1;
-	for (unsigned t = 0; t < 3 && chosen < 0; t++) {
-		uint32_t b = tcs + t * stride;
-		if (so_rd(so_rsc, b + 0x28) != 0 && so_rd(so_rsc, b + 0x24) == 0 &&
-		    so_rd(so_rsc, b + 0x2c) == 0 && so_rd(so_rsc, b + 0x20) == 0) {
-			chosen = (int)t;
-		}
-	}
-	if (chosen < 0) {
-		return EBUSY;
-	}
-	uint32_t b = tcs + (uint32_t)chosen * stride, bit = 1u << chosen;
-	uint32_t irq_en = so_rd(so_rsc, tcs + 0);
-	so_wr(so_rsc, tcs + 0, irq_en & ~bit);
-	so_wr(so_rsc, b + 0x34, 8u | (1u << 8) | (1u << 16));   /* msgid: write, response */
-	so_wr(so_rsc, b + 0x38, addr);
-	so_wr(so_rsc, b + 0x3c, data);
-	so_wr(so_rsc, b + 0x20, 1);      /* wait for completion */
-	so_wr(so_rsc, b + 0x2c, 1);      /* command 0 enabled */
-	so_wr(so_rsc, b + 0x24, 0);
-	so_wr(so_rsc, b + 0x24, 1u << 16);
-	so_wr(so_rsc, b + 0x24, (1u << 16) | (1u << 24));
-	bool done = false;
-	for (int us = 0; us < 100000 && !done; us++) {
-		uint32_t cs = so_rd(so_rsc, b + 0x40);
-		done = (cs & 0x10100u) == 0x10100u && so_rd(so_rsc, b + 0x28) != 0;
-		if (!done) {
-			delay(1);
-		}
-	}
-	so_wr(so_rsc, b + 0x24, 1u << 16);
-	so_wr(so_rsc, b + 0x24, 0);
-	so_wr(so_rsc, b + 0x2c, 0);
-	so_wr(so_rsc, b + 0x20, 0);
-	so_wr(so_rsc, tcs + 8, bit);
-	so_wr(so_rsc, tcs + 0, irq_en);
-	return done ? 0 : ETIMEDOUT;
-}
-
-/* ARC: the vote is the index of the first level in the aux table at or above vlvl. */
 static int
 arc_vote(const char *res, uint32_t vlvl)
 {
-	uint32_t addr = 0, aux = 0, len = 0;
-	int err = cmddb_find(res, &addr, &aux, &len);
-	if (err || len < 2) {
-		return err ? err : EINVAL;
-	}
-	uint32_t hlvl = 0, n = len / 2, got = 0;
-	for (; hlvl < n; hlvl++) {
-		got = db16(aux + 2 * hlvl);
-		if (got >= vlvl) {
-			break;
-		}
-	}
-	if (hlvl == n) {
-		hlvl = n - 1;
-	}
-	err = rpmh_write1(addr, hlvl);
-	WUJI_LOG("soccp: ARC %s %#x vote %u (level %u) -> %d\n", res, addr, hlvl, got, err);
+	uint32_t hlvl = 0;
+	QcomRpmhResource r = {0};
+	int err = wuji_rpmh_find(res, &r);
+	if (!err) err = wuji_rpmh_arc(res, vlvl, &hlvl);
+	WUJI_LOG("soccp: ARC %s %#x vote %u (level %u) -> %d\n", res, r.address, hlvl, hlvl < r.level_count ? r.levels[hlvl] : 0u, err);
 	return err;
 }
 
@@ -522,12 +415,8 @@ wuji_soccp_pas_start(void)
 	unsigned votes = 0;
 	PE_parse_boot_argn("wuji-soccp-votes", &votes, sizeof(votes));
 	if (votes) {
-		so_db = ml_io_map(SO_CMDDB_PA, SO_CMDDB_SIZE);
-		so_rsc = ml_io_map(SO_RSC_PA, 0x10000);
-		if (so_db && so_rsc) {
-			(void)arc_vote("cx.lvl", SO_PROXY_LEVEL);
-			(void)arc_vote("mx.lvl", SO_PROXY_LEVEL);
-		}
+		(void)arc_vote("cx.lvl", SO_PROXY_LEVEL);
+		(void)arc_vote("mx.lvl", SO_PROXY_LEVEL);
 	}
 	/* qcom_pas_start: the DTB's reset, then the main image's load and reset. */
 	if ((err = pas_auth(SO_PAS_DTB))) {

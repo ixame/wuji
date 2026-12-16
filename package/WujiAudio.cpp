@@ -730,10 +730,9 @@ void audioThread(void *, wait_result_t) {
         return;
     }
     // review: the Data volume first, then the SOCCP thread's SMEM allocations, then the amplifiers. The draft probed the amplifiers
-    // (two RPMh VRM votes) at once and checked the SOCCP stage before it: at that time TouchProbe / WujiBt / WujiSoccpStart may be
-    // using apps DRV 2's active TCSs (check-then-use, no shared lock), and wuji_soccp_stats[0] is still 0 because the SOCCP thread
-    // was created a moment earlier, so neither mitigation the notes claim held. Waiting here (bounded: 600 s, then 60 s) puts both
-    // the votes and our SMEM allocations behind the boot's other users.
+    // (two RPMh VRM votes) at once and checked the SOCCP stage before it: wuji_soccp_stats[0] is still 0 because the SOCCP thread
+    // was created a moment earlier. The RPMh votes no longer need this wait (every voter shares Sm8850Platform/Sm8850Rpmh.c's
+    // lock); our SMEM allocations still do (same TCSR mutex, same owner value as the SOCCP thread). Bounded: 600 s, then 60 s.
     const bool files = wuji_audio_files_ready(600) == 0;
     waitSoccp();
     const unsigned amps = wuji_audio_amp_probe();
