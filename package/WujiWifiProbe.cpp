@@ -16,8 +16,9 @@
 //    on SM8850 as on SM8550: kaanapali.dtsi (refs/xlie-linux arch/arm64/boot/dts/qcom/kaanapali.dtsi:2384, the official SoC tree; the
 //    same in torvalds master) lists msi0..msi7 = SPI 141..148 and global = SPI 140; wuji's Android DT (captures/wuji-gpu/wuji.dts
 //    pcie@1c00000) has the same global 0x8c = 140 and INTx 0x95..0x98 = 149..152 but routes MSIs to the GIC ITS, which ArmCpu does
-//    not drive. Delivery through Gunyah is unproven on wuji, so the loop checks it: no MSI in the first 10 s after the attach turns
-//    the receiver off and goes back to polling (sheng's fallback when the attach fails), logging what the receiver and the MSI page saw.
+//    not drive. Delivery through Gunyah is unproven on wuji (no MSI on apfs-114/117/119/120), so the stack is polled until a first MSI
+//    arrives (docs network.md step 6: confirm the interrupt, then rely on it; msiTrusted). With none in the first 10 s after the attach
+//    the receiver goes off, logging once what the receiver and the MSI page saw; polling just goes on.
 //  - Firmware: Android's Peach v2 files under /private/var/ngpu/firmware/qcom/peach (WifiFirmware.h), with the ath12k names mapped
 //    onto them (fwAlias). wlan_mac.bin is the factory file when the Data addon has it, else sheng's generated address; publishMac
 //    publishes exactly the address the stack takes from it (Ath12kWifi nw_board_mac's parser), so wifid and the firmware agree.
@@ -171,6 +172,10 @@ void pBusyDelayUs(unsigned int us) { IODelay(us); }
 uint64_t pNow() {return pNowNs() / 1000000;}
 volatile uint32_t gMsiPending;
 bool gMsiAttached;
+volatile uint32_t gMsiCount, gMsiBits;
+// The one MSI predicate (b5): interrupt mode only once a first MSI came through the attached line; polling until then. Keyed on the
+// vectors the receiver latched, not on gMsiCount: an interrupt with an empty status (counted too) must not switch off polling.
+bool msiTrusted() {return gMsiAttached && gMsiBits;}
 void msiWait(unsigned ms);
 void pSleep(unsigned ms) {
     if (gMsiAttached && ms > 0) msiWait(ms);
@@ -194,7 +199,7 @@ void boardHealth() {
     for (;;) IOSleep(1000);
 }
 void pPoll() {
-    nw_wifi_irq_mode(gMsiAttached);
+    nw_wifi_irq_mode(msiTrusted());
     const uint32_t pending = __atomic_exchange_n(&gMsiPending, 0u, __ATOMIC_ACQ_REL);
     if (pending) nw_wifi_irq_pending(pending);
     boardHealth();
@@ -572,7 +577,7 @@ void netStart() {
 // the one the endpoint was already given as its MSI target, so nothing changes for the driver. The handler clears the status and wakes
 // the WiFi thread, which otherwise sleeps: no polling while the link is quiet.
 constexpr uint32_t kMsiAddrLo = 0x820, kMsiAddrHi = 0x824, kMsiEnable0 = 0x828, kMsiMask0 = 0x82c, kMsiStatus0 = 0x830, kMsiSpi = 141;
-volatile uint32_t gMsiCount, gMsiBits, gMsiWake;
+volatile uint32_t gMsiWake;
 void msiIrq(void *) {
     const uint32_t status = gDbi[kMsiStatus0 / 4];
     if (status) gDbi[kMsiStatus0 / 4] = status;   // write-one-to-clear: the level line drops before the end of interrupt
@@ -590,7 +595,7 @@ int msiAttach() {
     if (!armcpu_spi_attach) return -78;
     if (!gDbi) return -12;
     WUJI_LOG("wuji wifi: next: first access to PCIe0 DBI iMSI 0x820-0x830 (dm_core 0x4_0000_0000), then GIC SPI %u\n", kMsiSpi);
-    IOSleep(1200);
+    IOSleep(20);
     gDbi[kMsiAddrLo / 4] = uint32_t(gArena.iova);
     gDbi[kMsiAddrHi / 4] = uint32_t(gArena.iova >> 32);
     gDbi[kMsiMask0 / 4] = 0;
@@ -604,19 +609,20 @@ int msiAttach() {
                      readback, (unsigned long long)router);
     return rc;
 }
-// wuji: delivery of SPI 141 through Gunyah is not proven. With no MSI in the first 10 s after the attach the receiver goes off and the stack
-// is polled (sheng's mode without the line). What the receiver latched and what reached the MSI page tell which half failed.
+// wuji: delivery of SPI 141 through Gunyah is not proven. The stack is polled from the start (msiTrusted, no 10 s stall); the first MSI
+// switches it to interrupts (pPoll) and is logged once. With none in the first 10 s after the attach the receiver goes off, as before,
+// and one line says what the receiver latched and what reached the MSI page (which half failed: the SM8850 MSI routing study).
 uint64_t gMsiAttachedAt;
 bool gMsiChecked;
 void msiConfirm() {
-    if (gMsiChecked || !gMsiAttached || pNow() < gMsiAttachedAt + 10000) return;
+    if (gMsiChecked || !gMsiAttached) return;
+    if (gMsiBits) {gMsiChecked = true; native_wifi_logf(6, K("wifi: MSI delivery confirmed: %u interrupts, vectors %08x"), gMsiCount, gMsiBits); return;}
+    if (pNow() < gMsiAttachedAt + 10000) return;
     gMsiChecked = true;
-    if (gMsiCount) {native_wifi_logf(6, K("wifi: MSI delivery confirmed: %u interrupts, vectors %08x"), gMsiCount, gMsiBits); return;}
     const uint32_t status = gDbi[kMsiStatus0 / 4];
     uint32_t page[2]; memcpy(page, gArena.va, sizeof page);
     gDbi[kMsiEnable0 / 4] = 0;
     gMsiAttached = false;
-    nw_wifi_irq_mode(0);
     native_wifi_logf(3, K("wifi: no MSI on SPI %u in 10 s (iMSI status %08x, MSI page %08x %08x): polling"), kMsiSpi, status, page[0], page[1]);
 }
 // Sleeps until an MSI, a frame to send (sheng_wifi_wake) or ms milliseconds pass; returns at once if one came since the last wait.
@@ -755,7 +761,7 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
     if (control) native_wifi_logf(3, K("wifi: control endpoint registration failed: %d"), control);
     WUJI_LOG("wuji wifi: next: Ath12kWifi start (device %#x, BAR0 raw MMIO, MSI cap %#x, arena %#zx at IOVA %#llx)\n", ep.device_id, gMsiCap,
              gArena.bytes, (unsigned long long)gArena.iova);
-    IOSleep(1200);
+    IOSleep(20);
     const int r = nw_wifi_start(&plat, &board);
     st[0] = r ? (uint32_t)(0x80000000u | (uint32_t)(-r & 0xffff)) : 21;
     if (r) {
@@ -765,13 +771,13 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
         return;
     }
     bool netDone = false;
-    // The loop runs on interrupts once the MSI line is attached: it sleeps until the endpoint signals, a frame is queued to send or the
-    // module's next timer may be due (10 ms), and goes round again at once while frames move. Without the line it falls back to polling
-    // every millisecond.
+    // The loop polls every millisecond until an MSI has come through the attached line (msiTrusted, b5: docs network.md step 6); then it
+    // runs on interrupts: it sleeps until the endpoint signals, a frame is queued to send or the module's next timer may be due (10 ms),
+    // and goes round again at once while frames move.
     const int msi = msiAttach();
     gMsiAttachedAt = pNow();
-    nw_wifi_irq_mode(gMsiAttached);
-    pLog(6, msi ? K("wifi: MSI line not attached, polling") : K("wifi: MSI line attached (SPI 141), sleeping between interrupts"));
+    nw_wifi_irq_mode(msiTrusted());
+    pLog(6, msi ? K("wifi: MSI line not attached, polling") : K("wifi: MSI line attached (SPI 141), polling until the first MSI"));
     if (msi) native_wifi_logf(4, K("wifi: MSI attach result %d"), msi);
     uint64_t nextReport = 0, sliceStarted = pNowNs(), reportStarted = sliceStarted;
     uint64_t activeNs = 0, longestStep = 0, rounds = 0, yields = 0, reportedCpu = thread_get_runtime_self();
@@ -785,7 +791,7 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
         if (!netDone && nw_wifi_stats.stage >= 4) {netDone = true; netStart();}
         msiConfirm();
         if (!busy) {
-            if (gMsiAttached) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
+            if (msiTrusted()) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
             else IOSleep(1);
             sliceStarted = pNowNs();
         } else if (pNowNs() - sliceStarted >= 4000000) {
@@ -818,13 +824,12 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
     }
 }
 
-// The board's stages (WujiWifi.c), then the stack. The delays are WujiWifi.c's: TouchProbe.cpp's thread writes apps-SMMU SMRs (20 s after
-// its start) and no lock serialises the SMMU writers yet, so it goes first. (Its L4B_E0 RPMh vote no longer needs this: every voter
-// shares Sm8850Platform/Sm8850Rpmh.c's lock.)
+// The board's stages (WujiWifi.c), then the stack. TouchProbe.cpp's thread writes apps-SMMU SMRs (20 s after its start); the bounded
+// touch wait below lets it finish first, and every free-SMR pick (touch, Wi-Fi, audio) now holds Sm8850Gcc.c's apps-SMMU lock. The fixed
+// 25 s sleep that duplicated the wait is gone (b5 R1). (Its L4B_E0 RPMh vote shares Sm8850Platform/Sm8850Rpmh.c's lock.)
 void fail(int stage, int err) {native_wifi_stats[0] = (uint32_t)-stage; native_wifi_stats[1] = (uint32_t)err; wuji_wifi_board_done(err);}
 void wifiThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), K("wifi"));
-    IOSleep(25000);
     unsigned touch = 0;
     PE_parse_boot_argn(K("wuji-touch"), &touch, sizeof(touch));
     // Its step 2 never returns while touch works (touchLoop): [4] (detect tries) is set after its RPMh vote and SMR writes.

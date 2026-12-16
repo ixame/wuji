@@ -32,9 +32,10 @@
  *              faults, link, BAR0/command restored when the endpoint's core reset cleared them). MHI, BHI/BHIe, QMI and the
  *              network belong to Ath12kWifi; pudding's own BHI SBL loader (WujiWifiMhiFirmware.c, apfs-110 "milestone 2a")
  *              is no longer called from here.
- * Log lines start with "wuji wifi:"; before each new register region "wuji wifi: next: first access to <name> at <pa>" and a 1.2 s
- * pause, so the line reaches the USB console before the access (a hang there means that region: the Gunyah watchdog resets 30 s
- * later with no further log). The USB live log drops lines under load: read the console capture before calling something a hang.
+ * Log lines start with "wuji wifi:"; before each new register region "wuji wifi: next: first access to <name> at <pa>" and a 20 ms
+ * pause (b5; 1.2 s until apfs-120, so that the line reached the USB console before the access). Every region has passed since
+ * apfs-107; a hang in a new region may now leave its line unsent (the Gunyah watchdog resets 30 s later). The USB live log drops
+ * lines under load: read the console capture before calling something a hang.
  * Every BAR0 access first passes wifi_bar_gate(): link up (ELBI XMLH_LINK_UP, LNKSTA DLLLA, PARF LTSSM still L0) and the
  * endpoint's Memory Space Enable, and once (logged) BAR0/BAR1, PMCSR D0, iATU region 2 and the root port's memory decode.
  */
@@ -56,6 +57,7 @@
 #include "ArmSmmu4KStreams.h"
 #include "WujiWcnPower.h"
 #include "Sm8850Platform/Sm8850Rpmh.h"
+#include "Sm8850Platform/Sm8850GeniUart.h"   /* sm8850_apps_smmu_lock */
 
 extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
@@ -111,7 +113,8 @@ wifi_now(void *unused)
 	return ns / 1000;
 }
 
-/* Mapped on first use, with its name logged first and 1.2 s for the USB console to send it (TouchProbe.cpp next()); mapping alone
+/* Mapped on first use, with its name logged first and 20 ms after it (b5: was 1.2 s for the USB console; apfs-107 ran every region
+ * ~20 ms apart, and every region has passed on apfs-107..120, so the last line no longer has to name a hanging region); mapping alone
  * touches nothing. Device-nGnRnE (VM_WIMG_IO); the mapping is checked to translate to the window's own pa (AT, no device access). */
 static int
 wifi_map(unsigned index)
@@ -119,7 +122,7 @@ wifi_map(unsigned index)
 	if (wifi_va[index]) return 0;
 	const struct wifi_window *w = &wifi_windows[index];
 	WUJI_LOG("wuji wifi: next: first access to %s at %#llx (%s)\n", w->name, w->pa, wifi_step);
-	IOSleep(1200);
+	IOSleep(20);
 	vm_offset_t va = ml_io_map_unmappable((vm_offset_t)w->pa, w->bytes, VM_WIMG_IO);
 	if (!va) return ENOMEM;
 	ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)va);
@@ -282,7 +285,7 @@ wifi_power(void)
 	WIFI_TRY(wifi_pin(W_PERST, 0x1000, 1, 3, 0, -1));     /* gpio103 pcie0_clk_req_n, pull up */
 	WIFI_TRY(wifi_pin(W_PERST, 0x2000, 0, 3, 0, -1));     /* gpio104 WAKE, pull up */
 	WIFI_TRY(wifi_pin(W_EN, 0, 0, 3, 7, 1));              /* gpio16 cnss_wlan_en_active: pull up, 16 mA, high */
-	wifi_sleep(NULL, 1000);
+	wifi_sleep(NULL, 60000);   /* sheng WifiProbe.cpp: 60 ms after WLAN_EN high (pwrseq-qcom-wcn 50 ms); the 1.2 s pauses hid it */
 	wifi_phase = 1;
 	WUJI_LOG("wuji wifi: rails on, WLAN_EN high\n");
 	return 0;
@@ -487,6 +490,7 @@ wifi_pcie_link(void)
 	WIFI_TRY(wifi_rd(W_DBI, 0x78, &value));
 	WIFI_TRY(wifi_wr(W_DBI, 0x78, (value & 0x8fff) | 0x5000));
 	WIFI_TRY(wifi_modify(W_PARF, 0x2c4, 1, 0));
+	wifi_sleep(NULL, 100000);   /* qcom_ep_reset_deassert: PERST# low for at least 100 ms (sheng WifiProbe.cpp IOSleep(100)) */
 	WIFI_TRY(wifi_pin(W_PERST, 0, 0, 1, 0, 1));   /* PERST# released */
 	wifi_sleep(NULL, 1000);
 	WIFI_STEP("PCIe link training");
@@ -722,7 +726,8 @@ static int
 wifi_arena_alloc(struct wifi_dma_state *d, ArmSmmu4KRange **out)
 {
 	d->contig = 0;
-	if (kmem_alloc(kernel_map, &d->arena, d->bytes, KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
+	if (!d->arena &&   /* wifi_dma_setup reserved it before the lock; this is the old single try */
+	    kmem_alloc(kernel_map, &d->arena, d->bytes, KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
 		d->arena = 0;
 	unsigned n = d->arena ? wifi_arena_runs(d, NULL) : 0;
 	if (d->arena && (!n || n > WIFI_RANGES_MAX)) {
@@ -760,7 +765,7 @@ wifi_nocache(const ArmSmmu4KRange *ranges, unsigned n)
  * banks - 2 (bank 0 and banks in use skipped; wuji's firmware banks are 0-5, the touch GPI reuses 3), own 4K tables for
  * [WUJI_WIFI_IOVA, +bytes), SID 0x1401 attached. Endpoint bus mastering is off throughout. */
 static int
-wifi_dma_setup(struct wifi_dma_state *d)
+wifi_dma_setup_locked(struct wifi_dma_state *d)
 {
 	uint32_t id0, id1, id2;
 	WIFI_STEP("own SMMU context for SID 0x1401");
@@ -864,6 +869,38 @@ wifi_dma_setup(struct wifi_dma_state *d)
 	WUJI_LOG("wuji wifi: SID 0x1401 -> bank %u slot %u ASID %u, IOVA %#llx/%#zx\n", d->bank, d->slot, asid, WUJI_WIFI_IOVA, d->bytes);
 	wifi_phase = 4;
 	return 0;
+}
+
+/* The slot pick through the route (ArmSmmu4KAttachStreams sets the SMR valid) under the apps-SMMU lock, as sheng's Sm8550AppsSmmu.h
+ * asks of its callers: touch (TouchProbe.cpp smmuStreams) and audio (WujiAudio.cpp smmuStreams) pick free SMRs too. */
+static int
+wifi_dma_setup(struct wifi_dma_state *d)
+{
+	/* apfs-121: started at 94 s (no 25 s sleep), 96 MiB of free pages were not there yet and the NOPAGEWAIT try failed at once
+	 * (it worked at 151 s). Reserve the wired arena first, outside the apps-SMMU lock so touch and audio never wait on this:
+	 * retry for up to 60 s while boot memory settles, then one try that may wait for pages. */
+	d->arena = 0;
+	for (unsigned t = 0; t <= 30 && !d->arena; t++) {
+		if (t) IOSleep(2000);
+		if (kmem_alloc(kernel_map, &d->arena, d->bytes, KMA_DATA | KMA_ZERO | (t < 30 ? KMA_NOPAGEWAIT : KMA_NONE),
+		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
+			d->arena = 0;
+		else if (t)
+			WUJI_LOG("wuji wifi: wired arena after %u retries\n", t);
+	}
+	if (!sm8850_apps_smmu_lock()) {
+		if (d->arena) kmem_free(kernel_map, d->arena, d->bytes);
+		d->arena = 0;
+		return ENOMEM;
+	}
+	d->ranges = 0;   /* set by wifi_arena_alloc: an error before it leaves the reserved arena unused, so it goes back */
+	int err = wifi_dma_setup_locked(d);
+	sm8850_apps_smmu_unlock();
+	if (err && d->arena && !d->ranges) {
+		kmem_free(kernel_map, d->arena, d->bytes);
+		d->arena = 0;
+	}
+	return err;
 }
 
 /* pudding_wifi.c:977-1000 wifi_dma_health: the owned context still faults nothing and is still ours. */

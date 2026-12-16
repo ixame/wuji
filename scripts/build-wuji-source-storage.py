@@ -66,7 +66,11 @@ def main():
     subprocess.run(['patch', '-p1', '--forward', '--quiet', '-i', str(patch)], cwd=ufs, check=True)
     if b'#define WUJI_TRANSPORT 1' not in (ufs / 'NativeUfs.cpp').read_bytes():
         sys.exit('the wuji transport patch did not apply')
-    print(f'wuji-source-storage: ShengUfs {source.resolve()} + {patch.name}')
+    # Further wuji patches beside the transport patch, in name order (wuji-apple-fabric.patch: the interconnect).
+    extra = sorted(p for p in patch.parent.glob('*.patch') if p.name != patch.name)
+    for more in extra:
+        subprocess.run(['patch', '-p1', '--forward', '--quiet', '-i', str(more)], cwd=ufs, check=True)
+    print(f'wuji-source-storage: ShengUfs {source.resolve()} + {", ".join(p.name for p in [patch, *extra])}')
     official = tree / 'scripts/build-sheng-source-storage.py'
     subprocess.run([sys.executable, str(official), '--tree', str(tree), '--device', str(stage), *sys.argv[1:]], check=True)
     # package/WujiSourceDefaults.c: weak zero definitions for the sheng-only components the sources read. Compiled with

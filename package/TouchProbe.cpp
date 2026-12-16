@@ -31,6 +31,7 @@
 #include "WujiLog.h"
 #include <sys/errno.h>
 #include "Sm8850Platform/Sm8850Rpmh.h"
+#include "AppsSmmuLock.h"
 extern "C" {
 #include "WujiTouchCore.h"
 }
@@ -231,6 +232,9 @@ int smmuStreams() {
         if ((smr & 0x80000000u) && ((like ^ smr) & ~(smr >> 16) & 0x7fff) == 0) {s2cr = rd(gSmmu, 0xc00 + 4 * i); found = true;}
     }
     if (!found) {IOLog("wuji touch: no stream match to copy (mode %u)\n", mode); return -1;}
+    // The free-SMR pick and its writes under the apps-SMMU lock (sheng TouchProbe.cpp's AppsSmmuLock): Wi-Fi and audio pick too.
+    AppsSmmuLock smmuGuard;
+    if (!smmuGuard.ready()) return -12;
     for (uint16_t id : sid) {
         uint32_t i, freei = ~0u;
         for (i = 0; i < nsmr; i++) {

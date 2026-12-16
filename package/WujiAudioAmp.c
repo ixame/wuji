@@ -105,53 +105,68 @@ wuji_audio_amp_probe(void)
 	uint32_t ctl[WUJI_AUDIO_AMPS], io[WUJI_AUDIO_AMPS];
 	/* apfs-109's freeze at this step was ml_io_unmap of a permanent ml_io_map window (WujiAudioI2c.c header; fixed there), not the pins. */
 	reset_pins_read(ctl, io);
-	if (look) {
-		/* Identity only: apfs-111 read id 0 with the pins never touched. The resets released - driven high, as the end of
-		 * aw882xx_hw_reset - unless a pin is muxed to another function (someone else's) or already drives high. No rail vote, no reset
-		 * pulse, no register write: the amplifiers stay in their reset-default power-down. */
-		bool driven = false;
-		for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
-			if (ctl[i] == 0xffffffffu || ((ctl[i] >> 2) & 0xfu) != 0) {
-				WUJI_LOG("audio amp %#x: look: reset GPIO %u not a GPIO (or not read): left alone\n", wa_addr[i], wa_reset[i]);
-			} else if ((ctl[i] & (1u << 9)) && (io[i] & 2u)) {
-				WUJI_LOG("audio amp %#x: look: reset GPIO %u already released (output high)\n", wa_addr[i], wa_reset[i]);
-			} else {
-				wuji_audio_gpio(wa_reset[i], 0, 0, 2, 1);
-				driven = true;
-			}
+	/* b5 amp stage 1, both modes (look still writes no amplifier register): a clean power-on as aw882xx_hw_reset after the supplies.
+	 * Resets held low (io 0 before the output enable: no high glitch into an unpowered part), skipping a pin muxed to another function
+	 * or unreadable; DVDD L12B_E0 1.8 V (DT max; the panel's VDDIO) then VDDIO L1G_E0 1.2 V (a fixed rail; the UFS ref-clk pad), both
+	 * mode 7 = HPM through the one RPMh owner, on only: never voted off or lower (the panel and UFS share them); 5 ms; resets high
+	 * (low >= 5 ms, Awinic 1 ms); 5 ms (Awinic 2 ms). */
+	bool mine[WUJI_AUDIO_AMPS];
+	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
+		mine[i] = ctl[i] != 0xffffffffu && ((ctl[i] >> 2) & 0xfu) == 0;
+		if (mine[i]) {
+			wuji_audio_gpio(wa_reset[i], 0, 0, 2, 0);
+		} else {
+			WUJI_LOG("audio amp %#x: reset GPIO %u not a GPIO (or not read): left alone\n", wa_addr[i], wa_reset[i]);
 		}
-		if (driven) delay(5000);   /* aw882xx_hw_reset waits 2 ms after the release */
-	} else {
-		/* The rails (votes add to whatever holds them; L12B_E0 has a boot proxy consumer), then the reset as Awinic's driver. */
-		/* review: each rail at its own DT voltage. L1G_E0 is a fixed 1.2 V rail (regulator-min = max = 0x124f80): the draft's
-		 * 1800 mV would have over-volted it and every other consumer on it. */
-		(void)wuji_audio_vrm_on(kVddio, 1200);
-		(void)wuji_audio_vrm_on(kDvdd, 1800);
-		for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) wuji_audio_gpio(wa_reset[i], 0, 0, 2, 0);
-		delay(1000);
-		for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) wuji_audio_gpio(wa_reset[i], 0, 0, 2, 1);
-		delay(2000);
 	}
+	(void)wuji_audio_vrm_on(kDvdd, 1800);
+	(void)wuji_audio_vrm_on(kVddio, 1200);
+	IOSleep(5);
+	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
+		if (mine[i]) wuji_audio_gpio(wa_reset[i], 0, 0, 2, 1);
+	}
+	IOSleep(5);
 	int err = wuji_audio_i2c_open();
 	native_audio_stats[10] = err;
 	if (err) {
 		WUJI_LOG("audio amp: bus not open: %d\n", err);
 		return 0;
 	}
+	/* The id ladder (b5 amp critic), stopping at the first rung where an amplifier answers: A the bus as opened (pads 0x7, the boot
+	 * loader's timing; GPIO 37's pad sampled through the first transfer), B SE4 I/O init, C the I2C pull bit, D 100 kHz. A rung with
+	 * nothing to change is not retried. Reads only: register 0x00, both addresses. */
+	uint16_t id[WUJI_AUDIO_AMPS] = {0, 0};
+	int e[WUJI_AUDIO_AMPS] = {ENXIO, ENXIO};
+	unsigned rung = 0;
 	wa_present = 0;
+	wuji_audio_i2c_sample_scl();
+	for (unsigned r = 0; r < 4 && !wa_present; r++) {
+		if (r && wuji_audio_i2c_rung(r)) continue;
+		rung = r;
+		for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
+			e[i] = aw_read(i, AW_ID, &id[i]);
+			if (!e[i]) wa_present |= 1u << i;
+		}
+		WUJI_LOG("audio amp: rung %c: %#x id %#06x (%d), %#x id %#06x (%d)\n", 'A' + (int)r, wa_addr[0], id[0], e[0], wa_addr[1], id[1],
+		    e[1]);
+	}
+	/* Status reads on the amplifiers that answered: SYSST, SYSCTRL (reset default PWDN | AMPPD | HMUTE), SYSCTRL2. No write. */
 	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
-		uint16_t id = 0, st = 0;
-		err = aw_read(i, AW_ID, &id);
-		if (!err) (void)aw_read(i, AW_SYSST, &st);
-		native_audio_amps[i][0] = (uint32_t)wa_addr[i] << 16 | id;
+		uint16_t st = 0, sc = 0, sc2 = 0;
+		if (!e[i]) {
+			(void)aw_read(i, AW_SYSST, &st);
+			(void)aw_read(i, AW_SYSCTRL, &sc);
+			(void)aw_read(i, AW_SYSCTRL2, &sc2);
+		}
+		native_audio_amps[i][0] = (uint32_t)wa_addr[i] << 16 | id[i];
 		native_audio_amps[i][2] = st;
-		WUJI_LOG("audio amp %#x: id %#06x (Android: aw_pid_2418) sysst %#06x (%d)\n", wa_addr[i], id, st, err);
-		if (!err) wa_present |= 1u << i;
-		else native_audio_stats[13] = native_audio_stats[13] + 1;
+		WUJI_LOG("audio amp %#x: id %#06x (Android: aw_pid_2418) sysst %#06x sysctrl %#06x sysctrl2 %#06x, rung %c (%d)\n", wa_addr[i],
+		    id[i], st, sc, sc2, wa_present ? 'A' + (int)rung : '-', e[i]);
+		if (e[i]) native_audio_stats[13] = native_audio_stats[13] + 1;
 	}
 	native_audio_stats[6] = (int32_t)wa_present;
 	/* The look mode is done with the bus: SE4 unmapped and our clock votes taken back (the speaker path keeps it open for
-	 * wuji_audio_amp_power). The reset pins stay released. */
+	 * wuji_audio_amp_power). The reset pins stay released and the rails stay on (the amplifiers idle in reset-default power-down). */
 	if (look) wuji_audio_i2c_close();
 	return wa_present;
 }

@@ -28,6 +28,10 @@ int sm8850_geni_uart18_source(const struct sm8850_geni_clock_io *, uint32_t baud
 bool sm8850_gcc_update32(volatile uint32_t *, uint32_t clear, uint32_t set);
 /* Own SE5 of wrapper 3 (GCC 0x52018 bit 17) and its newly acquired wrapper 3 bus votes (bits 8-11). reg = GCC + 0x52018. */
 bool sm8850_geni_uart18_vote(volatile uint32_t *, bool enabled);
+/* The apps-SMMU configuration lock (Sm8850Gcc.c, sheng's sm8550_apps_smmu_lock): held from a free-SMR pick through its SMR/S2CR
+ * writes. false only when the lock cannot be allocated (nothing is held then). */
+bool sm8850_apps_smmu_lock(void);
+void sm8850_apps_smmu_unlock(void);
 #ifdef __cplusplus
 }
 #endif

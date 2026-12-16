@@ -1,0 +1,18 @@
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -2485,9 +2485,14 @@
+   }
+   // These windows belong to internal UFS. Disk Arbitration otherwise defers
+   // their mounts until login and can unmount the App cryptex during boot.
++  // wuji: Apple Fabric, as on a real iPad's NAND (aston AstonStorageTraits), not "Virtual
++  // Interface": that makes IOMediaBSDClient answer DKIOCISVIRTUAL, and vfs_init_io_attributes
++  // then sets MNT_REMOVABLE on the OS and SystemOS mounts. CoreFoundation maps a resource only
++  // on a local, non-removable volume, so every loctable on them was read into malloc: widgets
++  // carried SymbolNamesLastResort.loctable (41972 KB) and died at their 30 MB limit.
+   OSDictionary *protocol = OSDictionary::withCapacity (2);
+   OSString *location = OSString::withCString (kIOPropertyInternalKey);
+-  OSString *interconnect = OSString::withCString (kIOPropertyPhysicalInterconnectTypeVirtual);
++  OSString *interconnect = OSString::withCString ("Apple Fabric");
+   const bool identified = protocol && location && interconnect &&
+       protocol->setObject (kIOPropertyPhysicalInterconnectLocationKey, location) &&
+       protocol->setObject (kIOPropertyPhysicalInterconnectTypeKey, interconnect) &&

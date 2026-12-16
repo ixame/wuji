@@ -45,6 +45,7 @@ extern "C" {
 #include "WujiAudio.h"
 #include "WujiAudioReach.h"
 }
+#include "AppsSmmuLock.h"
 
 extern "C" volatile int32_t wuji_soccp_stats[16] __attribute__((weak_import));
 // BootLog.c prints these (weak there). native_adsp_stats: [0] stage (Stage; negative: the step that failed), [1] last error, [2] DSP
@@ -514,6 +515,9 @@ int smmuStreams() {
     if (!found) return -2;
     static const uint16_t sid[2][2] WA_CONST = {{0x1001, 0x80}, {0x1041, 0x20}};
     int result = 0;
+    // The free-SMR pick and its writes under the apps-SMMU lock (sheng AudioProbe.cpp setupSmmu): touch and Wi-Fi pick too.
+    AppsSmmuLock smmuGuard;
+    if (!smmuGuard.ready()) return -12;
     for (unsigned s = 0; s < 2; ++s) {
         const uint32_t id = sid[s][0], mask = sid[s][1];
         uint32_t i, freei = ~0u;

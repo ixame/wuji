@@ -9,8 +9,9 @@
  * convention "feature bit << 8, << 16, << 24" so that features with bits below 0x100 never collide:
  *   0x00000004 WUJI_F_AUDIO        ADSP start (or attach) + GLINK + "adsp_apps" + SPF ready + amplifier ids + graphs opened (silent)
  *   0x00000400 WUJI_F_AUDIO_TONE   also: amplifiers powered from their register scripts, graphs started, 3 s 750 Hz tone at -18 dBFS
- *   0x00040000 WUJI_F_AUDIO_LOOK   survey only: SMEM/SMP2P state, amplifier ids (reset pins read, then released high; no rail vote,
- *                                  no reset pulse); never starts the DSP, never writes an amplifier register
+ *   0x00040000 WUJI_F_AUDIO_LOOK   survey only: SMEM/SMP2P state, amplifier ids (b5 amp stage 1: resets low, amp rails L12B_E0 /
+ *                                  L1G_E0 voted on (never off), resets high, then the id ladder: SE4 I/O init, I2C pull, 100 kHz);
+ *                                  never starts the DSP, never writes an amplifier register
  *   0x04000000 WUJI_F_AUDIO_32     32-bit I2S slots (3.072 MHz bit clock) instead of 16-bit (1.536 MHz), for amplifiers set up so
  */
 #ifndef WUJI_AUDIO_H
@@ -56,11 +57,18 @@ int wuji_audio_i2c_open(void);
 /* Write nw (1..8) bytes; or write nw (1..4) bytes, then (repeated start) read nr (1..4) bytes, at 7-bit addr. 0 or an errno. */
 int wuji_audio_i2c(uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r, unsigned nr);
 void wuji_audio_i2c_close(void);
+/* b5 amp stage 1 (reads only): SE4 FORCE_DEFAULT / OUTPUT_CTRL / CGC_CTRL / GENI_IOS / clock and the GPIO 36/37 pads logged. */
+void wuji_audio_i2c_state(void);
+/* GPIO 37's pad level sampled through the next transfer (one log line: lows, samples, edges). */
+void wuji_audio_i2c_sample_scl(void);
+/* One rung of the id ladder on the open bus: 1 SE4 I/O init (only if OUTPUT_CTRL != 0x7f or CGC off), 2 GPIO 36/37 I2C pull (bit 13),
+ * 3 100 kHz. 0 applied, EALREADY nothing to change, ENOTSUP / EIO / ENXIO not applied. */
+int wuji_audio_i2c_rung(unsigned rung);
 
 /* ---- WujiAudioAmp.c ---- */
 #define WUJI_AUDIO_AMPS 2u
-/* Reads both reset pins, releases them (look: driven high unless already; full: rails voted and a reset pulse) and reads each
- * amplifier's id register (0x00; Android: 0x2418) and SYSST. Bit per amplifier that answered. */
+/* Reads both reset pins, holds them low, votes the rails (L12B_E0 1.8 V, L1G_E0 1.2 V, on only), releases the resets and reads each
+ * amplifier's id register (0x00; Android: 0x2418) up the bus ladder, then SYSST / SYSCTRL / SYSCTRL2. Bit per amplifier that answered. */
 unsigned wuji_audio_amp_probe(void);
 /* Loads each amplifier's register scripts (firmware/audio/aw882xx-<addr>.txt: Android's sysfs "reg" dump while playing, optional
  * "[idle]" section) once. Bit per amplifier with a script. */
