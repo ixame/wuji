@@ -1,0 +1,50 @@
+UniXNU-aston (patches/xnu-12377/aston-migration-rerun.patch), verbatim: with sheng-rerun-migration=1, remove the seed's
+com.apple.migration.plist after the Data mount so that boot runs the first-boot data migration once and creates the app and group
+containers (aston: afterwards Files opens and saves a file). apfs-20: with the staged apps union alone DockFolderViewService still
+crashes in +[FILocalStorageNode sharedNodeWithDomain:].
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 64abdf2..7d4e3d2 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8969,6 +8969,32 @@ native_staged_apps_union(proc_t p, user_addr_t scratch)
+ 	    "/Applications/Weather.app/Info.plist", &native_staged_union_stage, &native_staged_union_status);
+ }
+ 
++/*
++ * UniXNU-aston (patches/xnu-12377/aston-migration-rerun.patch): the installation seed carries com.apple.migration.plist (Setup
++ * skipped), so datamigrator never ran the first-boot data migration and no app or group container exists (Files and
++ * DockFolderViewService crash on a nil local-storage URL). With boot-arg sheng-rerun-migration=1 the marker is removed before
++ * launchd starts, and that boot's migration installs the system apps and makes their containers (slow, once). Status for the boot
++ * log: 0 removed, ENOENT none there, -1 not asked.
++ */
++volatile int aston_migration_rerun_status = -1;
++static void
++aston_migration_rerun(proc_t p, user_addr_t scratch)
++{
++	static const char marker[] = "/private/var/mobile/Library/Preferences/com.apple.migration.plist";
++	uint32_t asked = 0;
++	if (!PE_parse_boot_argn("sheng-rerun-migration", &asked, sizeof(asked)) || asked != 1) {
++		return;
++	}
++	struct unlink_args request = {.path = scratch + 0xc00};
++	int32_t result = 0;
++	int error = copyout(marker, request.path, sizeof(marker));
++	if (!error) {
++		error = unlink(p, &request, &result);
++	}
++	aston_migration_rerun_status = error;
++	printf("aston-data: migration marker removal %d\n", error);
++}
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -9029,6 +9055,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
++	if (!error) aston_migration_rerun(p, scratch);
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:

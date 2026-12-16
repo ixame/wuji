@@ -1,0 +1,49 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 05d8623..f188fdd 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2168,6 +2168,15 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	if (!strcmp(p->p_name, "launchd") || !strcmp(p->p_name, "chronod") || !strcmp(p->p_name, "backboardd") || !strcmp(p->p_name, "SpringBoard") || !strcmp(p->p_name, "WindowServer") || !strcmp(p->p_name, "PurpleBuddy") || !strcmp(p->p_name, "UserEventAgent") ||
+ 	    ((WIFSIGNALED(rv) || (WIFEXITED(rv) && WEXITSTATUS(rv) != 0)) && OSIncrementAtomic(&wuji_exit_others) < 200)) {
+ 		char *desc = p->p_exit_reason ? exit_reason_get_string_desc(p->p_exit_reason) : NULL;
++		{
++			/* Also kept for the reboot hold's summary (bsd/kern/kern_xxx.c): the console scrolls them away. */
++			extern char wuji_exit_ring[48][72];
++			extern volatile uint32_t wuji_exit_ring_next;
++			uint32_t at = OSIncrementAtomic((volatile SInt32 *)&wuji_exit_ring_next) % 48;
++			snprintf(wuji_exit_ring[at], sizeof(wuji_exit_ring[at]), "%s[%d] 0x%x ns %u code 0x%llx", p->p_name, proc_getpid(p), rv,
++			    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
++			    p->p_exit_reason ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL);
++		}
+ 		printf("wuji-exit: %s[%d] status 0x%x reason ns %u code 0x%llx: %s\n", p->p_name, proc_getpid(p), rv,
+ 		    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+ 		    p->p_exit_reason ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL, desc ? desc : "(no description)");
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+index 6113a98..b132296 100644
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -70,6 +70,10 @@
+ #include <sys/param.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/sched_prim.h>
++
++/* Abnormal exits, written by proc_prepareexit (bsd/kern/kern_exit.c). */
++char wuji_exit_ring[48][72];
++volatile uint32_t wuji_exit_ring_next;
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+ #include <sys/proc_internal.h>
+@@ -179,6 +183,13 @@ wuji_reboot_replay(void)
+ 		printf("%.*s\n", (int)MIN(end - line, 400), line);
+ 		line = end < stop ? end + 1 : end;
+ 	}
++	{
++		uint32_t n = wuji_exit_ring_next, first = n > 48 ? n - 48 : 0;
++		printf("===== wuji-reboot: abnormal exits, %u in all (the last %u) =====\n", n, n - first);
++		for (uint32_t i = first; i < n; i++) {
++			printf("  %s\n", wuji_exit_ring[i % 48]);
++		}
++	}
+ 	printf("===== wuji-reboot: replay end =====\n");
+ 	kfree_data(text, capacity);
+ }

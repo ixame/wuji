@@ -1,0 +1,128 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2027,6 +2027,114 @@
+ 	}
+ }
+ 
++/*
++ * wuji bring-up: an abort() leaves its reason in the __crash_info section of the image that called it (CRSetCrashLogMessage,
++ * Swift and Objective-C runtime failures, BaseBoard and FrontBoard assertions), not in the exit reason. Called on the dying
++ * thread itself, while its address space is intact: walk dyld's image list and print every non-empty crash message.
++ */
++#define WUJI_CRASH_MAX_IMAGES 2048
++static void
++wuji_exit_crash_info(proc_t p)
++{
++	task_t task = proc_task(p);
++	if (task == TASK_NULL || p != current_proc() || !proc_is64bit_data(p)) {
++		return;
++	}
++	user_addr_t infos = (user_addr_t)task_get_all_image_info_addr(task);
++	if (infos == 0) {
++		printf("wuji-crash: %s[%d] no dyld image list\n", p->p_name, proc_getpid(p));
++		return;
++	}
++	struct {
++		uint32_t version;
++		uint32_t count;
++		uint64_t array;
++	} head;
++	if (copyin(infos, &head, sizeof(head)) != 0 || head.array == 0) {
++		printf("wuji-crash: %s[%d] dyld image list unreadable\n", p->p_name, proc_getpid(p));
++		return;
++	}
++	uint32_t count = MIN(head.count, (uint32_t)WUJI_CRASH_MAX_IMAGES);
++	int found = 0;
++	for (uint32_t i = 0; i < count && found < 6; i++) {
++		uint64_t image[3];
++		if (copyin((user_addr_t)(head.array + (uint64_t)i * sizeof(image)), image, sizeof(image)) != 0 || image[0] == 0) {
++			continue;
++		}
++		uint32_t mh[8];
++		if (copyin((user_addr_t)image[0], mh, sizeof(mh)) != 0 || mh[0] != 0xfeedfacf) {
++			continue;
++		}
++		uint32_t ncmds = mh[4], sizeofcmds = mh[5];
++		uint64_t text_vmaddr = 0, crash_addr = 0, crash_size = 0;
++		bool have_text = false;
++		user_addr_t cmd = (user_addr_t)(image[0] + 32);
++		user_addr_t cmds_end = cmd + MIN(sizeofcmds, 65536u);
++		for (uint32_t c = 0; c < ncmds && c < 256 && cmd + 8 <= cmds_end; c++) {
++			uint32_t lc[2];
++			if (copyin(cmd, lc, sizeof(lc)) != 0 || lc[1] < 8) {
++				break;
++			}
++			if (lc[0] == 0x19 /* LC_SEGMENT_64 */ && lc[1] >= 72) {
++				char segname[16];
++				uint64_t vmaddr;
++				uint32_t nsects;
++				if (copyin(cmd + 8, segname, sizeof(segname)) != 0 || copyin(cmd + 24, &vmaddr, sizeof(vmaddr)) != 0 ||
++				    copyin(cmd + 64, &nsects, sizeof(nsects)) != 0) {
++					break;
++				}
++				if (strncmp(segname, "__TEXT", sizeof(segname)) == 0) {
++					text_vmaddr = vmaddr;
++					have_text = true;
++				}
++				for (uint32_t k = 0; k < nsects && k < 64 && 72 + (k + 1) * 80 <= lc[1]; k++) {
++					user_addr_t sect = cmd + 72 + k * 80;
++					char sectname[16];
++					if (copyin(sect, sectname, sizeof(sectname)) == 0 && strncmp(sectname, "__crash_info", sizeof(sectname)) == 0) {
++						(void)copyin(sect + 32, &crash_addr, sizeof(crash_addr));
++						(void)copyin(sect + 40, &crash_size, sizeof(crash_size));
++					}
++				}
++			}
++			cmd += lc[1];
++		}
++		if (!have_text || crash_addr == 0 || crash_size < 40) {
++			continue;
++		}
++		uint64_t ci[5]; /* version, message, signature_string, backtrace, message2 */
++		if (copyin((user_addr_t)(crash_addr + (image[0] - text_vmaddr)), ci, sizeof(ci)) != 0 || (ci[1] == 0 && ci[4] == 0 && ci[2] == 0)) {
++			continue;
++		}
++		char path[96] = "", msg[300];
++		size_t got = 0;
++		if (image[1] == 0 || copyinstr((user_addr_t)image[1], path, sizeof(path), &got) != 0) {
++			path[sizeof(path) - 1] = '\0';
++		}
++		const char *name = path;
++		for (const char *q = path; *q; q++) {
++			if (*q == '/') {
++				name = q + 1;
++			}
++		}
++		const uint64_t parts[3] = {ci[1], ci[4], ci[2]};
++		static const char *const labels[3] = {"message", "message2", "signature"};
++		for (int k = 0; k < 3; k++) {
++			if (parts[k] == 0) {
++				continue;
++			}
++			got = 0;
++			int err = copyinstr((user_addr_t)parts[k], msg, sizeof(msg), &got);
++			if (err != 0 && err != ENAMETOOLONG) {
++				continue;
++			}
++			msg[sizeof(msg) - 1] = '\0';
++			printf("wuji-crash: %s[%d] %s %s: %s\n", p->p_name, proc_getpid(p), name, labels[k], msg);
++			found++;
++		}
++	}
++	printf("wuji-crash: %s[%d] %u images, %d crash messages\n", p->p_name, proc_getpid(p), count, found);
++}
++
+ void
+ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ {
+@@ -2057,6 +2165,9 @@
+ 		printf("wuji-exit: %s[%d] status 0x%x reason ns %u code 0x%llx: %s\n", p->p_name, proc_getpid(p), rv,
+ 		    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+ 		    p->p_exit_reason ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL, desc ? desc : "(no description)");
++		if (WIFSIGNALED(rv) && strcmp(p->p_name, "launchd") != 0) {
++			wuji_exit_crash_info(p);
++		}
+ 	}
+ 
+ 	if (task) {

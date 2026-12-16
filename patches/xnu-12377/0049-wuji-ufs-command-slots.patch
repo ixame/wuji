@@ -1,0 +1,395 @@
+UFS command slots as UniXNU-sheng ShengUfs runs them (RootTransportLayout.h, RootCommands.h hostSlotTake/hostScsiIssue): up to 16
+commands in flight, each in its own request list entry (the firmware's uncached list page, entry s), command descriptor and 128 KiB
+data area, task tag = entry, BUSY/TASK SET FULL retried. One region for all slots is mapped into the firmware SMMU context
+(wuji-ufs-dma=3); if it cannot be placed or mapped, one slot as before. Slot 0 keeps the original path under the command lock and
+now clears only its own entry and descriptor. Virtual userdata reads and writes from threads that may sleep take pooled slots, so
+a 10 ms FUA Data write no longer holds every root read behind one lock (apfs-19: 65067 UFS writes took 616 s, q=1).
+wuji-ufs-slots=N (1..16) sets the count; 1 restores the single slot.
+
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index 5556611..c1c75d1 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -112,6 +112,18 @@ static const uint8_t wuji_userdata_type_guid[16] = {
+ #define DATA_BYTES              (128 * 1024)
+ #define CTRL_BYTES              DATA_OFF + DATA_BYTES
+ 
++/*
++ * 0049: command slots, as UniXNU-sheng's ShengUfs runs them (RootTransportLayout.h, RootCommands.h): up to WUJI_UFS_SLOTS
++ * commands in flight, each in its own request list entry with its own command descriptor and 128 KiB data area, and the task
++ * tag set to the entry. The request list stays the firmware's (uncached, so slot s uses entry s as ShengUfs does with a
++ * write-combined list page). Slot 0 keeps the original layout under the command lock; slots 1.. serve the virtual userdata reads
++ * and writes from one region mapped into the firmware's SMMU context (wuji-ufs-dma=3): data of slot s at s * DATA_BYTES, the
++ * descriptor of slot s at count * DATA_BYTES + s * SLOT_UCD_STRIDE. Boot argument wuji-ufs-slots=N (1..16) sets the count;
++ * 1 is the single slot as before.
++ */
++#define WUJI_UFS_SLOTS          16
++#define SLOT_UCD_STRIDE         2048
++
+ /* Fail closed until the live userdata GPT entry is validated. */
+ static uint64_t wuji_userdata_first;
+ static uint64_t wuji_userdata_blocks;
+@@ -152,6 +164,14 @@ static struct {
+ 
+ 
+ static LCK_GRP_DECLARE(wuji_ufs_lock_grp, "wuji-ufs");
++static uint32_t wuji_slot_count = 1;
++static uint8_t *wuji_slot_region;
++static uint64_t wuji_slot_region_pa;
++static uint32_t wuji_slot_free;
++static uint32_t wuji_slot_waiters;
++volatile uint32_t wuji_slot_busy, wuji_slot_peak, wuji_slot_lost, wuji_slot_retries;
++volatile uint64_t wuji_slot_waits;
++static LCK_MTX_DECLARE(wuji_slot_lock, &wuji_ufs_lock_grp);
+ static LCK_MTX_DECLARE(wuji_ufs_lock, &wuji_ufs_lock_grp);
+ static LCK_MTX_DECLARE(wuji_ufs_cmd_lock, &wuji_ufs_lock_grp);
+ /*
+@@ -317,6 +337,20 @@ ufs_cache_invalidate(const void *start, size_t length)
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ }
+ 
++static void
++ufs_zero_slot0(void)
++{
++	volatile uint32_t *word = (volatile uint32_t *)wuji_ufs.ctrl;
++
++	for (size_t i = 0; i < 32 / 4; i++) {
++		word[i] = 0;
++	}
++	word = (volatile uint32_t *)(wuji_ufs.ctrl + UCD_OFF);
++	for (size_t i = 0; i < (PRDT_OFF + 16) / 4; i++) {
++		word[i] = 0;
++	}
++}
++
+ static void
+ ufs_zero_control(void)
+ {
+@@ -391,7 +425,7 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+ 		wuji_ufs.diag_cmds--;
+ 	}
+ 
+-	ufs_zero_control();
++	ufs_zero_slot0();
+ 
+ 	ucd[0] = 0x01;                        /* COMMAND UPIU */
+ 	ucd[1] = length ? (to_device ? 0x20 : 0x40) : 0x00;  /* W: data out, R: data in */
+@@ -464,6 +498,164 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+ 	return 0;
+ }
+ 
++/* 0049: the slot pool (ShengUfs hostSlotTake/hostSlotGive): the lowest free slot, else wait in line. */
++static uint32_t
++ufs_slot_take(void)
++{
++	lck_mtx_lock(&wuji_slot_lock);
++	while (wuji_slot_free == 0) {
++		wuji_slot_waiters++;
++		wuji_slot_waits++;
++		(void)lck_mtx_sleep(&wuji_slot_lock, LCK_SLEEP_DEFAULT, (event_t)&wuji_slot_free, THREAD_UNINT);
++		wuji_slot_waiters--;
++	}
++	uint32_t s = (uint32_t)__builtin_ctz(wuji_slot_free);
++	wuji_slot_free &= ~(1U << s);
++	if (++wuji_slot_busy > wuji_slot_peak) {
++		wuji_slot_peak = wuji_slot_busy;
++	}
++	lck_mtx_unlock(&wuji_slot_lock);
++	return s;
++}
++
++static void
++ufs_slot_give(uint32_t s)
++{
++	lck_mtx_lock(&wuji_slot_lock);
++	wuji_slot_busy--;
++	wuji_slot_free |= 1U << s;
++	if (wuji_slot_waiters) {
++		thread_wakeup_one((event_t)&wuji_slot_free);
++	}
++	lck_mtx_unlock(&wuji_slot_lock);
++}
++
++static inline uint8_t *
++ufs_slot_data(uint32_t s)
++{
++	return wuji_slot_region + (size_t)s * DATA_BYTES;
++}
++
++/*
++ * One SCSI command on slot s >= 1 with its data in the slot's data area, polled to completion. A command the device refused for
++ * now (BUSY 0x08, TASK SET FULL 0x28: more commands than it queues) runs again, as ShengUfs does. A timeout leaves the slot out of
++ * the pool for good: the controller may still own its buffer.
++ */
++static int
++ufs_slot_command(uint32_t s, const uint8_t *cdb, unsigned cdb_len, uint32_t length, boolean_t to_device)
++{
++	volatile uint32_t *utrd = (volatile uint32_t *)(wuji_ufs.ctrl + 32 * s);
++	size_t ucd_off = (size_t)wuji_slot_count * DATA_BYTES + (size_t)s * SLOT_UCD_STRIDE;
++	uint8_t *ucd = wuji_slot_region + ucd_off;
++	uint64_t ucd_pa = wuji_slot_region_pa + ucd_off;
++	uint8_t *data = ufs_slot_data(s);
++	uint64_t data_pa = wuji_slot_region_pa + (uint64_t)s * DATA_BYTES;
++	uint32_t direction = length ? (to_device ? 1U : 2U) : 0U;
++	uint32_t bit = 1U << s;
++
++	os_atomic_inc(&wuji_cmd_count, relaxed);
++	for (unsigned attempt = 0;; attempt++) {
++		if (ufs_read(UFS_UTRLDBR) & bit) {
++			return EBUSY;
++		}
++		bzero(ucd, PRDT_OFF + 16);
++		ucd[0] = 0x01;                        /* COMMAND UPIU */
++		ucd[1] = length ? (to_device ? 0x20 : 0x40) : 0x00;
++		ucd[2] = 0;                           /* LUN 0 */
++		ucd[3] = (uint8_t)s;                  /* task tag: the request list entry */
++		ufs_be32(ucd + 12, length);
++		for (unsigned i = 0; i < cdb_len; i++) {
++			ucd[16 + i] = cdb[i];
++		}
++		if (length) {
++			uint32_t *prd = (uint32_t *)(ucd + PRDT_OFF);
++			prd[0] = (uint32_t)data_pa;
++			prd[1] = (uint32_t)(data_pa >> 32);
++			prd[2] = 0;
++			prd[3] = length - 1;
++		}
++		for (unsigned i = 0; i < 8; i++) {
++			utrd[i] = 0;
++		}
++		utrd[0] = (1U << 28) | (direction << 25);
++		utrd[2] = 0x0fU;                      /* OCS: not completed */
++		utrd[4] = (uint32_t)ucd_pa;
++		utrd[5] = (uint32_t)(ucd_pa >> 32);
++		utrd[6] = (512U >> 2) | (((uint32_t)RSP_OFF >> 2) << 16);
++		utrd[7] = (length ? 1U : 0U) | (((uint32_t)PRDT_OFF >> 2) << 16);
++		ufs_cache_clean(ucd, PRDT_OFF + 16);
++		if (length) {
++			ufs_cache_clean(data, length);
++		}
++		ufs_write(UFS_UTRLDBR, bit);
++
++		boolean_t done = FALSE;
++		for (uint32_t loops = 0; loops < 20000; loops++) {
++			if ((ufs_read(UFS_UTRLDBR) & bit) == 0) {
++				done = TRUE;
++				break;
++			}
++			ufs_spin(2000);
++		}
++		if (!done) {
++			os_atomic_inc(&wuji_cmd_timeouts, relaxed);
++			os_atomic_inc(&wuji_slot_lost, relaxed);
++			printf("wuji-ufs: slot %u timeout, op 0x%x, db 0x%x is 0x%x\n", s, cdb[0], ufs_read(UFS_UTRLDBR), ufs_read(UFS_IS));
++			return ETIMEDOUT;
++		}
++		ufs_cache_invalidate(ucd, PRDT_OFF);
++		if (length && !to_device) {
++			ufs_cache_invalidate(data, length);
++		}
++		uint32_t ocs = utrd[2] & 0xffU;
++		const uint8_t *rsp = ucd + RSP_OFF;
++		if (ocs != 0 || rsp[0] != 0x21 || rsp[3] != (uint8_t)s) {
++			printf("wuji-ufs: slot %u op 0x%x ocs 0x%x upiu 0x%x tag %u\n", s, cdb[0], ocs, rsp[0], rsp[3]);
++			return EIO;
++		}
++		if (rsp[6] == 0 && (rsp[7] == 0x08 || rsp[7] == 0x28) && attempt < 1000) {
++			os_atomic_inc(&wuji_slot_retries, relaxed);
++			ufs_spin(20000);
++			continue;
++		}
++		if (rsp[6] != 0 || rsp[7] != 0) {
++			printf("wuji-ufs: slot %u op 0x%x response %u status 0x%x sense 0x%x\n", s, cdb[0], rsp[6], rsp[7],
++			    ((uint32_t)rsp[46] << 8) | rsp[47]);
++			return EIO;
++		}
++		return 0;
++	}
++}
++
++/* Slots serve threads that may sleep; anything else (a panic or emergency writer, interrupts off) keeps slot 0. */
++static boolean_t
++ufs_slots_usable(void)
++{
++	return wuji_slot_count > 1 && !wuji_ufs_emergency && ml_get_interrupts_enabled() && preemption_enabled();
++}
++
++/* READ(10) or WRITE(10) (FUA when asked) of at most dma_blocks blocks at absolute LUN 0 block lba, on a pooled slot. */
++static int
++ufs_slot_rw(uint64_t lba, uint32_t run, uint8_t *buf, boolean_t write, boolean_t fua)
++{
++	uint32_t length = run * WUJI_UFS_BLOCK;
++	uint8_t cdb[10] = { write ? 0x2a : 0x28, (uint8_t)(write && fua ? 0x08 : 0),
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(run >> 8), (uint8_t)run, 0 };
++	uint32_t s = ufs_slot_take();
++	if (write) {
++		memcpy(ufs_slot_data(s), buf, length);
++	}
++	int error = ufs_slot_command(s, cdb, sizeof(cdb), length, write);
++	if (error == 0 && !write) {
++		memcpy(buf, ufs_slot_data(s), length);
++	}
++	if (error != ETIMEDOUT) {
++		ufs_slot_give(s);
++	}
++	return error;
++}
++
+ static int
+ ufs_command(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+     uint32_t length, boolean_t to_device, uint32_t *ocs_out)
+@@ -501,6 +693,16 @@ ufs_read_blocks_mode(uint64_t lba, uint32_t blocks, void *dst,
+ 			run = wuji_ufs.dma_blocks;
+ 		}
+ 		length = run * WUJI_UFS_BLOCK;
++		if (!command_locked && !command_try && ufs_slots_usable()) {
++			error = ufs_slot_rw(lba, run, out, FALSE, FALSE);
++			if (error) {
++				return error;
++			}
++			out += length;
++			lba += run;
++			blocks -= run;
++			continue;
++		}
+ 		if (!command_locked) {
+ 			if (command_try) {
+ 				if (!wuji_cmd_trylock()) {
+@@ -1442,49 +1644,69 @@ wuji_ufs_adopt(void)
+ 		    smmu_error ? smmu_error : "bypass ok", wuji_ufs.dma_blocks);
+ 		/* 1: only with the SMMU bypass in place; 2: also without it (may reset, as a fresh buffer once did). */
+ 		if (wuji_ufs.dma_blocks < DATA_BYTES / WUJI_UFS_BLOCK && big != 0) {
+-			vm_offset_t data_va = 0;
+-			/* Below 4 GiB first; XNU's managed memory is almost all in the high bank, so mode 3 (which maps the
+-			 * buffer into the firmware's context at its own address) takes it anywhere. */
+-			const uint64_t pa_limit = big == 3 ? (1ULL << 48) : 0x100000000ULL;
+-			kern_return_t kr = kmem_alloc_contig(kernel_map, &data_va, DATA_BYTES, 0x3fff,
+-			    (ppnum_t)(0xF3800000ULL >> 12) - 1, 0, KMA_DATA, VM_KERN_MEMORY_BSD);
+-			if (kr != KERN_SUCCESS && big == 3) {
+-				data_va = 0;
+-				kr = kmem_alloc_contig(kernel_map, &data_va, DATA_BYTES, 0x3fff, 0, 0, KMA_DATA, VM_KERN_MEMORY_BSD);
+-			}
+-			if (kr == KERN_SUCCESS && data_va != 0) {
+-				uint64_t data_pa = kvtophys(data_va);
+-				char why[96] = "";
+-				/* 1: with the bypass, or where the firmware's context maps the buffer one to one; 2: regardless. */
+-				boolean_t reach = big == 2 || smmu_error == NULL ||
+-				    (data_pa != 0 && ufs_smmu_fw_identity(data_pa, DATA_BYTES, why, sizeof(why)));
+-				/* 3: map it into the firmware's context first, then check again. */
+-				if (!reach && big == 3 && data_pa != 0 && data_pa + DATA_BYTES <= pa_limit) {
+-					char mapped[96] = "";
+-					if (ufs_smmu_fw_map(data_pa, DATA_BYTES, wuji_ufs.ctrl_pa, mapped, sizeof(mapped)) &&
+-					    ufs_smmu_fw_identity(data_pa, DATA_BYTES, why, sizeof(why))) {
+-						reach = TRUE;
+-					}
+-					snprintf(why + strlen(why), sizeof(why) - strlen(why), "; %s", mapped);
++			uint32_t want = WUJI_UFS_SLOTS;
++			(void)PE_parse_boot_argn("wuji-ufs-slots", &want, sizeof(want));
++			want = big == 3 ? MAX(1U, MIN(want, (uint32_t)WUJI_UFS_SLOTS)) : 1U;
++			boolean_t placed = FALSE;
++			/* The slots' region first; where it cannot be placed or mapped, one slot as before. */
++			for (uint32_t slots = want;; slots = 1) {
++				const size_t region = slots > 1 ? (size_t)slots * (DATA_BYTES + SLOT_UCD_STRIDE) : DATA_BYTES;
++				vm_offset_t data_va = 0;
++				/* Below 4 GiB first; XNU's managed memory is almost all in the high bank, so mode 3 (which maps the
++				 * buffer into the firmware's context at its own address) takes it anywhere. */
++				const uint64_t pa_limit = big == 3 ? (1ULL << 48) : 0x100000000ULL;
++				kern_return_t kr = kmem_alloc_contig(kernel_map, &data_va, region, 0x3fff,
++				    (ppnum_t)(0xF3800000ULL >> 12) - 1, 0, KMA_DATA, VM_KERN_MEMORY_BSD);
++				if (kr != KERN_SUCCESS && big == 3) {
++					data_va = 0;
++					kr = kmem_alloc_contig(kernel_map, &data_va, region, 0x3fff, 0, 0, KMA_DATA, VM_KERN_MEMORY_BSD);
+ 				}
+-				if (!reach) {
+-					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u smmu %s: %s, 8 KiB kept", big,
+-					    smmu_error ? smmu_error : "bypass ok", why);
+-				} else if (data_pa != 0 && data_pa + DATA_BYTES <= pa_limit) {
+-					wuji_ufs.data = (uint8_t *)data_va;
+-					wuji_ufs.data_pa = data_pa;
+-					wuji_ufs.dma_blocks = DATA_BYTES / WUJI_UFS_BLOCK;
+-					wuji_ufs_hex("ufs: 128k data pa", data_pa);
+-					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u smmu %s %s: 128 KiB data at 0x%llx",
+-					    big, smmu_error ? smmu_error : "bypass ok", why, (unsigned long long)data_pa);
++				if (kr == KERN_SUCCESS && data_va != 0) {
++					uint64_t data_pa = kvtophys(data_va);
++					char why[96] = "";
++					/* 1: with the bypass, or where the firmware's context maps the buffer one to one; 2: regardless. */
++					boolean_t reach = big == 2 || smmu_error == NULL ||
++					    (data_pa != 0 && ufs_smmu_fw_identity(data_pa, region, why, sizeof(why)));
++					/* 3: map it into the firmware's context first, then check again. */
++					if (!reach && big == 3 && data_pa != 0 && data_pa + region <= pa_limit) {
++						char mapped[96] = "";
++						if (ufs_smmu_fw_map(data_pa, region, wuji_ufs.ctrl_pa, mapped, sizeof(mapped)) &&
++						    ufs_smmu_fw_identity(data_pa, region, why, sizeof(why))) {
++							reach = TRUE;
++						}
++						snprintf(why + strlen(why), sizeof(why) - strlen(why), "; %s", mapped);
++					}
++					if (!reach) {
++						snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u smmu %s: %s, 8 KiB kept", big,
++						    smmu_error ? smmu_error : "bypass ok", why);
++					} else if (data_pa != 0 && data_pa + region <= pa_limit) {
++						wuji_ufs.data = (uint8_t *)data_va;
++						wuji_ufs.data_pa = data_pa;
++						wuji_ufs.dma_blocks = DATA_BYTES / WUJI_UFS_BLOCK;
++						wuji_ufs_hex("ufs: 128k data pa", data_pa);
++						if (slots > 1) {
++							/* 0049: the request list is the firmware's uncached page, so slot s uses entry s. */
++							wuji_slot_region = (uint8_t *)data_va;
++							wuji_slot_region_pa = data_pa;
++							wuji_slot_count = slots;
++							wuji_slot_free = ((1U << slots) - 1U) & ~1U;
++						}
++						placed = TRUE;
++						snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u smmu %s %s: 128 KiB data at 0x%llx, %u slots",
++						    big, smmu_error ? smmu_error : "bypass ok", why, (unsigned long long)data_pa, slots);
++					} else {
++						wuji_ufs_hex("ufs: 128k data rejected pa", data_pa);
++						snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u: buffer pa 0x%llx above the limit, 8 KiB kept",
++						    big, (unsigned long long)data_pa);
++					}
+ 				} else {
+-					wuji_ufs_hex("ufs: 128k data rejected pa", data_pa);
+-					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u: buffer pa 0x%llx above the limit, 8 KiB kept",
+-					    big, (unsigned long long)data_pa);
++					wuji_fbcon_mark("ufs: no 128k data buffer below 4g\n");
++					snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u: no 128 KiB contiguous buffer (kr %d), 8 KiB kept", big, (int)kr);
+ 				}
+-			} else {
+-				wuji_fbcon_mark("ufs: no 128k data buffer below 4g\n");
+-				snprintf(wuji_ufs_dma_status, sizeof(wuji_ufs_dma_status), "arg %u: no 128 KiB contiguous buffer (kr %d), 8 KiB kept", big, (int)kr);
++				if (placed || slots == 1) {
++					break;
++				}
++				printf("wuji-ufs: %u slots not placed (%s), one slot\n", slots, wuji_ufs_dma_status);
+ 			}
+ 		}
+ 	}
+@@ -2811,7 +3033,8 @@ wuji_ufs_vready(void)
+ 		if (!wuji_ufs.probed) {
+ 			wuji_ufs.probed = TRUE;
+ 			int error = wuji_ufs_probe();
+-			printf("wuji-vud: UFS probe %d, virtual userdata %llu blocks at LBA 0x%llx\n", error, WUJI_VUD_BLOCKS, WUJI_VUD_BASE);
++			printf("wuji-vud: UFS probe %d, virtual userdata %llu blocks at LBA 0x%llx; dma %s\n", error, WUJI_VUD_BLOCKS, WUJI_VUD_BASE,
++			    wuji_ufs_dma_status);
+ 		}
+ 		lck_mtx_unlock(&wuji_ufs_lock);
+ 	}
+@@ -2940,6 +3163,16 @@ wuji_ufs_vwrite(uint64_t lba, uint32_t blocks, const void *src, int fua)
+ 			printf("wuji-vud: write refused at VUD block %llu\n", lba - WUJI_VUD_BASE);
+ 			return EPERM;
+ 		}
++		if (ufs_slots_usable()) {
++			int error = ufs_slot_rw(physical, run, (uint8_t *)(uintptr_t)in, TRUE, fua != 0);
++			if (error) {
++				return error;
++			}
++			in += (size_t)run * WUJI_UFS_BLOCK;
++			lba += run;
++			blocks -= run;
++			continue;
++		}
+ 		uint8_t cdb[10] = { 0x2a, (uint8_t)(fua ? 0x08 : 0),
+ 			(uint8_t)(physical >> 24), (uint8_t)(physical >> 16), (uint8_t)(physical >> 8), (uint8_t)physical,
+ 			0, (uint8_t)(run >> 8), (uint8_t)run, 0 };

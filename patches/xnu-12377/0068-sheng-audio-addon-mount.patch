@@ -1,0 +1,32 @@
+sheng zzyd (UniXNU-sheng 639d6a0 patches/xnu/zzyd-sheng-audio-addon-mount.patch), content verbatim, context regenerated after
+0062 (whose Wi-Fi mounts sit where zzyd's leading context expected the J120.png line, so zzyd itself no longer applies with
+git apply's zero fuzz): one more native_gpu_addon_mount (stage/status native_gpu_addon4_*, BootLog "mount4"), the owner addon's
+/private/var/ngpu/audio shown over /System/Library/Audio/Plug-Ins/HAL; visible marker BuiltinAudioPlugin.driver (the system's
+bundles still seen through the union), own marker ShengAudio.driver/Info.plist. Scratch offset 0xa00 as sheng (wuji's mounts use
+0x400/0x600/0x800; the mount arguments end below 0xa00, mkdir/unlink paths at 0xc00). Runs only with gpu-addon=1 (0052).
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 6e7a9ac..5fbbfb9 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8180,6 +8180,8 @@ volatile int native_gpu_addon2_stage = 0;
+ volatile int native_gpu_addon2_status = -1;
+ volatile int native_gpu_addon3_stage = 0;
+ volatile int native_gpu_addon3_status = -1;
++volatile int native_gpu_addon4_stage = 0;
++volatile int native_gpu_addon4_status = -1;
+ static void
+ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const char *source, size_t source_size,
+     const char *point, size_t point_size, const char *visible, const char *own, volatile int *stage, volatile int *status)
+@@ -8699,6 +8701,11 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    wifi_bin_point, sizeof(wifi_bin_point), "/usr/libexec/launchd_cache_loader",
+ 	    "/usr/libexec/unixnu-wpa_supplicant", &wifi_bin_stage, &wifi_bin_status);
+ 	printf("wifi: service executable mount stage %d status %d\n", wifi_bin_stage, wifi_bin_status);
++	/* The board's audio server plug-in next to the system's (the audio server loads every driver bundle in this directory). */
++	static const char audio_source[] = "/private/var/ngpu/audio", audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
++	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
++	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
++	    &native_gpu_addon4_stage, &native_gpu_addon4_status);
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);

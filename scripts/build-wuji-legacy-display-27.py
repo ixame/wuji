@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -310,7 +311,7 @@ def compile_cpp(src, dst, extra=()):
     run(cmd, cwd=r['directory'])
 
 
-def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json'):
+def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
     """A C board core with the flags of one kernel C file (osfmk for the cores, bsd for the VFS readers)."""
     rc = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837' / recipe).read_text().strip().rstrip(','))
     cmd, args, i = [], rc['arguments'], 0
@@ -327,7 +328,8 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json'):
         elif not value.startswith('-W'):
             cmd.append(value)
         i += 1
-    cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/wuji')]
+    cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/wuji'),
+            '-I', str(ROOT / 'kits/ArmSmmu4K'), *extra]
     run(cmd, cwd=rc['directory'])
 
 
@@ -380,11 +382,29 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
 // The board diagnostic page is not drawn on iPadOS 27: the keystore service's extension rows go nowhere.
 extern "C" {char boot_progress_ext[8][48];}
 // No boot progress animation runs on iPadOS 27: the scanout is always free and no pulse anchors to the framebuffer.
-extern "C" int boot_progress_prepare_scanout(void) {return 1;}
+// wuji has no BootProgress, which on UniXNU-sheng owns the screen text and yields it here, so the kernel's -v console kept drawing
+// over the lock screen. At the first scanout the video console stops drawing text (wuji_console_video_off, patch 0054); console
+// output, the log ring and the console mirror go on. Not NativeLegacyDisplay's macOS handOffConsole (vc_progress_set(FALSE, 0),
+// PE_initialize_console(kPEDisableScreen)): PE_initialize_console switches to the serial console, which wuji lacks, and the
+// kPEDisableScreen pause (gc_pause) sets disableConsoleOutput, which returns from console_write before the mirror: apfs-22..30
+// lost every log line from the first scanout on, and the boots that took it reset there. Setting the flag takes no lock, so the
+// scanout path may do it directly. wuji-console-over-ui=1 keeps the old behaviour.
+#include <pexpert/pexpert.h>
+#include <IOKit/IOLib.h>
+extern "C" volatile uint32_t wuji_console_video_off;   // osfmk/console/video_console.c (patch 0054)
+volatile uint32_t wuji_console_handed_off;
+extern "C" int boot_progress_prepare_scanout(void) {
+    if(!__atomic_exchange_n(&wuji_console_handed_off,1U,__ATOMIC_ACQ_REL)) {
+        unsigned keep=0;PE_parse_boot_argn("wuji-console-over-ui",&keep,sizeof(keep));
+        if(keep==1) {wuji_console_handed_off=2;return 1;}
+        IOLog("wuji: first scanout; kernel console text leaves the screen (logs continue)\\n");
+        __atomic_store_n(&wuji_console_video_off,1U,__ATOMIC_RELEASE);
+    }
+    return 1;
+}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
-extern "C" int boot_kthread_report_nth(const char *, unsigned, char *, unsigned, char *, unsigned) { return 0; }
 
 // Stubs for optional GPU/DPU/trace weak_import hooks (arm64e ld64 requires concrete targets for signed auth_ptr slots)
 extern "C" bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
@@ -395,8 +415,13 @@ extern "C" void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bo
 extern "C" void native_adreno_disarm_display_watch(void) {}
 extern "C" int native_gpu_trace_enabled(void) { return 0; }
 extern "C" void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
-extern "C" uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
-extern "C" volatile uint32_t native_ufs_dpu_state = 0;
+// Weak: UniXNU's ShengUfs (the source storage archive) defines the real ones; DPU scanout stays off on wuji.
+extern "C" __attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
+extern "C" __attribute__((weak)) volatile uint32_t native_ufs_dpu_state = 0;
+// GopFramebuffer f39d82b weak imports wuji does not implement (arm64e ld64 needs a concrete target). Strong, as the stubs above: a
+// weak definition with no strong one leaves a weak-def-coalesce chained import in the kernel, which XnuPrelink refuses.
+extern "C" bool native_adreno_ring_done_lockfree(uint32_t *, uint32_t *) { return false; }
+extern "C" void sheng_gpu_note_display_wait(void) {}
 extern "C" const unsigned native_legacy_request_layout[6] = {
     17, 81, 984, 996, 1008, 2944
 };
@@ -416,11 +441,467 @@ gop_late = gop / 'NativeGOPPresenter.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp',
      gop / 'NativeGOPPresenter.o', gop_late])
 
+
+def object_symbols(data):
+    commands = macho(data)['commands']
+    st = next(p for c, p, _ in commands if c == 2)
+    sy, count, strings, _ = struct.unpack_from('<4I', data, st + 8)
+    found = []
+    for i in range(count):
+        ix, kind, _, _, va = struct.unpack_from('<IBBHQ', data, sy + i * 16)
+        found.append((data[strings + ix:data.index(b'\0', strings + ix)].decode(), va, kind))
+    return found
+
+
+def object_vtable(data, found, name, count):
+    """[(symbol, signed word)] of the first count entries of vtable name (authenticated pointer relocations)."""
+    va = next(v for n, v, _ in found if n == name)
+    entries = {}
+    for segment in macho(data)['segments']:
+        for sec in segment['sections']:
+            if sec['va'] <= va < sec['va'] + sec['size']:
+                ro, rc = struct.unpack_from('<2I', data, sec['command_offset'] + 56)
+                for i in range(rc):
+                    offset, bits = struct.unpack_from('<2I', data, ro + i * 8)
+                    if bits >> 27 & 1 and bits >> 25 & 3 == 3 and bits >> 28 == 11:
+                        entries[sec['va'] + offset] = (found[bits & 0xffffff][0],
+                                                       struct.unpack_from('<Q', data, sec['fileoff'] + offset)[0])
+    return [entries.get(va + 16 + i * 8) for i in range(count)]
+
+
+# The software AES-CBC provider (UniXNU drivers/SoftwareAES, NativeAES.cpp), an IOAESAccelerator of the original
+# IOCryptoAcceleratorFamily, as UniXNU-sheng builds it for macOS. AppleImage4 matches the device tree's "defaults" node and its start
+# waits for an IOAESAccelerator service without a limit (kmod_expert_finalize), holding its expert lock; wuji has no AES engine, so
+# "defaults" never finished matching and IOKit never went quiet (the boot waited on that for about 240 s). Its vtable must be the
+# collection's slot for slot (software-aes-24A446.json, written by gen-software-aes-24A446.py).
+AES_OUT = OUT / 'software-aes'
+AES_OUT.mkdir(parents=True, exist_ok=True)
+aes_fixture = Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')
+aes_abi = json.loads(aes_fixture.read_text())
+require(aes_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'AES fixture of the same collection')
+require(int(aes_abi['instance_size'], 16) == 0x120, 'IOAESAccelerator instance size of OriginalAESABI.h')
+require(aes_abi['base_slots'] == BASE, 'AES fixture IOService slot count')
+aes_source = ROOT / 'drivers/SoftwareAES/NativeAES.cpp'
+compile_cpp(aes_source, AES_OUT / 'NativeAES.o', ('-DNATIVE_AES_DARWIN26=1',))
+aes_raw = (AES_OUT / 'NativeAES.o').read_bytes()
+aes_found = object_symbols(aes_raw)
+aes_slots = [(int(t, 16), int(d, 16)) for t, d in aes_abi['slots']]
+aes_pure = int(aes_abi['pure_target'], 16)
+aes_bindings = {n: int(v, 16) + slide for n, v in aes_abi['bindings'].items()}
+aes_vt = '__ZTV9NativeAES'
+aes_family = ('19IOCryptoAccelerator', '16IOAESAccelerator')
+aes_entries = object_vtable(aes_raw, aes_found, aes_vt, len(aes_slots) + 1)
+require(all(aes_entries[:len(aes_slots)]) and not aes_entries[len(aes_slots)], f'{aes_vt}: exactly the {len(aes_slots)} IOAESAccelerator entries')
+aes_own = ('__ZN9NativeAES', '__ZNK9NativeAES')
+for i, (name, word) in enumerate(aes_entries[:len(aes_slots)]):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == aes_slots[i][1],
+            f'{aes_vt} slot {i} ({name}) signed with the original diversity {aes_slots[i][1]:#x}')
+    if name.startswith(aes_own):
+        continue
+    if any(c in name for c in aes_family):
+        require(aes_slots[i][0] != aes_pure, f'{aes_vt} slot {i}: the abstract original slot is implemented')
+        require(aes_bindings.setdefault(name, aes_slots[i][0] + slide) == aes_slots[i][0] + slide,
+                f'{aes_vt} slot {i} ({name}) is the original entry')
+    else:
+        require(i < BASE, f'{aes_vt} slot {i} ({name}) is a kernel method within the IOService slots')
+aes_used = {n for n, _, k in aes_found if k == 1 and any(c in n for c in aes_family)}
+require(not (aes_used - set(aes_bindings)), f'AES imports bound to the collection: {sorted(aes_used - set(aes_bindings))}')
+aes_used |= {e[0] for e in aes_entries[:len(aes_slots)] if not e[0].startswith(aes_own) and any(c in e[0] for c in aes_family)}
+aes_text, aes_addresses = '.text\n.p2align 2\n', ''
+for name in sorted(aes_used):
+    va = aes_bindings[name]
+    if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
+        aes_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        aes_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        aes_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(AES_OUT / 'aes-bindings.S').write_text(aes_text)
+(AES_OUT / 'aes-addresses.S').write_text(aes_addresses)
+for stem in ('aes-bindings', 'aes-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', AES_OUT / (stem + '.S'), '-o', AES_OUT / (stem + '.o')])
+aes_late = AES_OUT / 'NativeAES.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeAES.cpp',
+     AES_OUT / 'NativeAES.o', aes_late])
+aes_probe = ROOT / 'kits/wuji/SoftwareAesProbe.cpp'
+compile_cpp(aes_probe, AES_OUT / 'SoftwareAesProbe.o')
+aes_objects = [aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o']
+print(f'AES: {len(aes_used)} original bindings, {aes_vt} matches the original {len(aes_slots)} diversities')
+
+# Buttons and their HID device, as UniXNU-sheng's build-gop-legacy-display-27.py links them: NativeHidInput (ShengHidInput)
+# compiled against the public IOHIDFamily headers, so every IOHIDDevice virtual keeps its real name and pointer-authentication
+# discriminator, then bound to the original IOHIDDevice of this fileset (hid-device-24A446.json, UniXNU-sheng's, for the same
+# kernelcache as legacy-display-24A446.json). build-wuji-hid-input.py compiles it and wuji's ButtonProbe.cpp; sheng's keyboard
+# cover and touch are left out (wuji has neither).
+print(run(['python3', ROOT / 'scripts/build-wuji-hid-input.py'], text=True), end='')
+SRC = ROOT / 'build/wuji-hid-input'
+hid_abi = json.loads(Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json').read_text())
+require(hid_abi['collection_slide'] == abi['collection_slide'], 'HID ABI of the same fileset as the legacy display ABI')
+hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid_abi['slots']]
+hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == PURE_TARGET}
+hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
+by_diversity = {}
+for i, (_, d) in enumerate(hid_slots):
+    by_diversity.setdefault(d, []).append(i)
+hid_raw = (SRC / 'NativeHidInput.o').read_bytes()
+hid_found = object_symbols(hid_raw)
+hid_vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+# An original method in an owned vtable is bound to the original entry of that slot (a base-class override signs with the
+# discriminator of the introducing IOService declaration, so its own name does not identify the slot); any other import by
+# the slot whose discriminator its name has.
+slot_of = {}
+for vt_name in hid_vtables:
+    for i, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
+        if entry and '11IOHIDDevice' in entry[0]:
+            require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: one slot in every owned vtable')
+for name in sorted({n for n, _, k in hid_found if k == 1 and ('11IOHIDDevice' in n)} - set(hid_bindings)):
+    if name in slot_of:
+        slot = slot_of[name]
+    else:
+        matches = by_diversity.get(discriminator(name[1:]), [])
+        require(len(matches) == 1, f'{name}: one original IOHIDDevice slot with its discriminator')
+        slot = matches[0]
+    require(slot not in hid_pure, f'{name}: not an abstract original slot')
+    hid_bindings[name] = hid_slots[slot][0] + slide
+for vt_name in hid_vtables:
+    entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
+    require(all(entries), f'{vt_name}: at least the {len(hid_slots)} IOHIDDevice entries')
+    for i, (name, word) in enumerate(entries):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[i][1],
+                f'{vt_name} slot {i} ({name}) signed with the original diversity {hid_slots[i][1]:#x}')
+        if '11IOHIDDevice' in name:
+            require(hid_bindings.get(name) == hid_slots[i][0] + slide, f'{vt_name} slot {i} ({name}) is the original entry')
+HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
+hid_text, hid_addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(hid_bindings.items()):
+    if name in HID_DATA:
+        hid_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        hid_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        hid_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(OUT / 'hid-bindings.S').write_text(hid_text)
+(OUT / 'hid-addresses.S').write_text(hid_addresses)
+for stem in ('hid-bindings', 'hid-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / (stem + '.S'), '-o', OUT / (stem + '.o')])
+hid_late = OUT / 'NativeHidInput.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
+     SRC / 'NativeHidInput.o', hid_late])
+hid_probe = ROOT / 'kits/wuji/HidInputProbe.cpp'
+compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
+input_objects = [hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o', SRC / 'ButtonProbe.o', SRC / 'TouchProbe.o']
+print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
+
+# Adreno 840 (kits/wuji/WujiGpu.c: UniXNU-pudding's pudding_gpu.c, with the catalog ArmSmmu4K kit, kits/ArmSmmu4K 83969cd, as myron's
+# build-native-legacy-display.py builds it; WujiGpuPerf.c attaches the GPU interrupt). The firmware is
+# the tablet's own (/vendor/firmware/gen80200_{gmu.bin,sqe.fw,aqe.fw,zap.mbn}, pulled with adb into WUJI_GPU_FW); it is turned into
+# a header here, in the build directory, and never enters the device repository. Without it the GPU objects are left out.
+GPU_OUT = OUT / 'gpu'
+GPU_OUT.mkdir(exist_ok=True)
+gpu_fw = Path(os.environ.get('WUJI_GPU_FW', str(Path.home() / 'code/unixnu/captures/wuji-gpu/fw')))
+gpu_names = {'gen80200_gmu.bin': 'pudding_gen80200_gmu_fw', 'gen80200_sqe.fw': 'pudding_adreno840_sqe_fw',
+             'gen80200_aqe.fw': 'pudding_adreno840_aqe_fw', 'gen80200_zap.mbn': 'pudding_adreno840_zap_fw'}
+gpu_objects = []
+if all((gpu_fw / name).is_file() for name in gpu_names):
+    text = '/* Generated by build-wuji-legacy-display-27.py from ' + str(gpu_fw) + '; proprietary, not for the repository. */\n'
+    for name, symbol in gpu_names.items():
+        blob = (gpu_fw / name).read_bytes()
+        text += f'/* {name}: {len(blob)} bytes, sha256 {hashlib.sha256(blob).hexdigest()} */\n'
+        text += f'static const unsigned char {symbol}[] __attribute__((aligned(8))) = {{' + ','.join(str(b) for b in blob) + '};\n'
+        if symbol == 'pudding_gen80200_gmu_fw':
+            text += f'static const unsigned int {symbol}_size = {len(blob)}u;\n'
+    (GPU_OUT / 'wuji_gpu_fw.h').write_text(text)
+    gpu_flags = ('-I', str(GPU_OUT), '-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-missing-field-initializers')
+    for path in [ROOT / 'kits/wuji' / s for s in ('WujiGpu.c', 'WujiGpuPerf.c', 'WujiGpuShim.c', 'QcomQmp.c')] + \
+            sorted((ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c')):
+        compile_c(path, GPU_OUT / (path.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json', gpu_flags)
+        gpu_objects.append(GPU_OUT / (path.stem + '.o'))
+    # display120 (kits/wuji/WujiDpu.c + WujiDpuPresent.cpp, wuji-f bit 0x8): needs ArmSmmu4K and pandora_gpu_issued/wait from WujiGpu.c.
+    compile_c(ROOT / 'kits/wuji/WujiDpu.c', GPU_OUT / 'WujiDpu.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json', gpu_flags)
+    gpu_objects.append(GPU_OUT / 'WujiDpu.o')
+    compile_cpp(ROOT / 'kits/wuji/WujiDpuPresent.cpp', GPU_OUT / 'WujiDpuPresent.o')
+    gpu_objects.append(GPU_OUT / 'WujiDpuPresent.o')
+    # The NativeAdreno ABI v2 user client (kits/wuji/WujiAdrenoUserClient.cpp, from UniXNU-pudding's pudding_adreno_uc.cpp); it also
+    # defines pandora_gpu_release_ref, which WujiGpu.c calls.
+    compile_cpp(ROOT / 'kits/wuji/WujiAdrenoUserClient.cpp', GPU_OUT / 'WujiAdrenoUserClient.o')
+    gpu_objects.append(GPU_OUT / 'WujiAdrenoUserClient.o')
+    # UniXNU's staged AGXAccelerator as build-adreno740-accelerator.py leaves it (an earlier archive step; drivers/Adreno740 is in the
+    # tree when board.toml selects the Adreno740 component), and its publication (kits/wuji/WujiAdrenoPublish.cpp, wuji-gpu-metal=1).
+    # Only objects built from the current source are taken.
+    accel = ROOT / 'build/adreno740-accelerator'
+    accel_source = ROOT / 'drivers/Adreno740/NativeAdrenoAccelerator.cpp'
+    accel_objects = [accel / name for name in ('NativeAdrenoAccelerator.late.o', 'original-bindings.o', 'original-addresses.o')]
+    accel_report = accel / 'build-report.json'
+    if (accel_source.is_file() and accel_report.is_file() and all(p.is_file() for p in accel_objects) and
+            json.loads(accel_report.read_text())['source_sha256'].get('drivers/Adreno740/NativeAdrenoAccelerator.cpp') == sha(accel_source)):
+        compile_cpp(ROOT / 'kits/wuji/WujiAdrenoPublish.cpp', GPU_OUT / 'WujiAdrenoPublish.o')
+        gpu_objects += [GPU_OUT / 'WujiAdrenoPublish.o', *accel_objects]
+        print('GPU: staged AGXAccelerator and its publication linked')
+    else:
+        print('GPU: no staged AGXAccelerator (build-adreno740-accelerator.py); Metal discovery is left out')
+    print(f'GPU: {len(gpu_objects)} objects, firmware from {gpu_fw}')
+else:
+    print(f'GPU: firmware not found in {gpu_fw}; the Adreno driver is left out')
+input_objects += gpu_objects
+
+# Panel brightness (kits/wuji/WujiBacklight.cpp): DCS 0x51 on DSI0 as UniXNU-pudding's pudding_dsi_send_bl, published to CoreBrightness
+# as UniXNU-sheng's AppleARMBacklight.cpp. Its metaclass registers through the kernel's own initializers, as the user client's does.
+compile_cpp(ROOT / 'kits/wuji/WujiBacklight.cpp', OUT / 'WujiBacklight.o')
+input_objects.append(OUT / 'WujiBacklight.o')
+# The battery (kits/wuji/WujiSoccp.cpp, WujiBattery.cpp): the SOCCP's battery manager over PMIC GLINK, attached as UniXNU-data-a-live's
+# pandora_adsp.c does, with UniXNU-sheng's SMEM, SMP2P, GLINK and battery manager code. wuji-battery=1 surveys, 2 publishes.
+for stem in ('QcomSmem', 'QcomSmp2p', 'QcomGlink', 'ShengBattmgr'):
+    compile_c(ROOT / 'kits/wuji' / (stem + '.c'), OUT / (stem + '.o'))
+    input_objects.append(OUT / (stem + '.o'))
+for stem in ('WujiSoccp', 'WujiBattery'):
+    compile_cpp(ROOT / 'kits/wuji' / (stem + '.cpp'), OUT / (stem + '.o'))
+    input_objects.append(OUT / (stem + '.o'))
+# The apps RSC DRV 2 owner (kits/wuji/Sm8850Platform/Sm8850Rpmh.c: one lock for every RPMh voter, TouchProbe.cpp, WujiWifi.c,
+# WujiBt.cpp through WujiWcnPower.c, WujiSoccpStart.c, WujiAudioPas.c) over UniXNU-sheng's QcomRpmh.c (639d6a0, byte-identical),
+# and the WCN7860 supply owner both radios share (kits/wuji/WujiWcnPower.c, sheng WcnPower.h shape).
+for rel in ('QcomRpmh.c', 'Sm8850Platform/Sm8850Rpmh.c', 'WujiWcnPower.c'):
+    compile_c(ROOT / 'kits/wuji' / rel, OUT / (Path(rel).stem + '.o'))
+    input_objects.append(OUT / (Path(rel).stem + '.o'))
+# Loading and starting the SOCCP (wuji-battery=3), with the bsd recipe for its firmware file reads.
+compile_c(ROOT / 'kits/wuji/WujiSoccpStart.c', OUT / 'WujiSoccpStart.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
+input_objects.append(OUT / 'WujiSoccpStart.o')
+# wuji audio (kits/wuji/WujiAudio*.{c,cpp}, wuji-f bit 0x4): ADSP PAS start + GLINK/GPR (QcomSmem/QcomSmp2p/QcomGlink/QcomQmp objects
+# already linked above), AW882xx amps over GPI I2C.
+for stem in ('WujiAudioPas', 'WujiAudioI2c', 'WujiAudioAmp'):
+    compile_c(ROOT / f'kits/wuji/{stem}.c', OUT / f'{stem}.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
+    input_objects.append(OUT / f'{stem}.o')
+# AW882xx amp bus: QUP1 SE4 in FIFO mode through UniXNU-sheng's GeniI2c.c (639d6a0, byte-identical)
+compile_c(ROOT / 'kits/wuji/GeniI2c.c', OUT / 'GeniI2c.o')
+input_objects.append(OUT / 'GeniI2c.o')
+compile_c(ROOT / 'kits/wuji/WujiAudioReach.c', OUT / 'WujiAudioReach.o')
+input_objects.append(OUT / 'WujiAudioReach.o')
+compile_cpp(ROOT / 'kits/wuji/WujiAudio.cpp', OUT / 'WujiAudio.o')
+input_objects.append(OUT / 'WujiAudio.o')
+# wuji sensors (kits/wuji/WujiSensors*.c, wuji-f 0x40): SEE client over the ADSP IPC router (needs the ADSP; a status line until then).
+compile_c(ROOT / 'kits/wuji/WujiSensorsCore.c', OUT / 'WujiSensorsCore.o')
+compile_c(ROOT / 'kits/wuji/WujiSensors.c', OUT / 'WujiSensors.o')
+input_objects += [OUT / 'WujiSensorsCore.o', OUT / 'WujiSensors.o']
+# Read-only census for the home indicator / Dock folder crash (kits/wuji/WujiUiProbe.c, wuji-f 0x8000).
+compile_c(ROOT / 'kits/wuji/WujiUiProbe.c', OUT / 'WujiUiProbe.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
+input_objects.append(OUT / 'WujiUiProbe.o')
+# Bluetooth (wuji-f 0x80): UniXNU/QcaBluetooth's qbt core and UART.SK transport (+ patches/QcaBluetooth) over WujiBt.cpp's polled UART,
+# the SE5 clock from kits/wuji/Sm8850Platform (UniXNU's Sm8550GeniUart.c for wrapper 3 SE5), Peach firmware via QcaBtFirmware.c.
+# The QcaBluetooth checkout, in sheng's lookup order: QCA_BLUETOOTH_DIR (e.g. QCA_BLUETOOTH_DIR=~/code/unixnu/refs/QcaBluetooth on the
+# build command line), else the tree's drivers/QcaBluetooth, else the device repository's drivers/QcaBluetooth (a submodule of
+# https://github.com/UniXNU/QcaBluetooth at the components.toml pin a474093, not added yet: set the variable until it is).
+WUJI_DEVICE = (ROOT / 'kits/wuji').resolve().parent   # kits/wuji links the device repository's package/
+BLUETOOTH = Path(os.environ.get('QCA_BLUETOOTH_DIR') or
+                 (ROOT / 'drivers/QcaBluetooth' if (ROOT / 'drivers/QcaBluetooth').is_dir() else WUJI_DEVICE / 'drivers/QcaBluetooth'))
+require((BLUETOOTH / 'include/qbt.h').exists(), 'QcaBluetooth module directory')
+BT_OUT = OUT / 'qca-bluetooth'
+bt_src = BT_OUT / 'src'
+if bt_src.exists():
+    shutil.rmtree(bt_src)
+shutil.copytree(BLUETOOTH, bt_src, ignore=shutil.ignore_patterns('.git'))
+for patch in sorted((WUJI_DEVICE / 'patches/QcaBluetooth').glob('*.patch')):
+    run(['patch', '-p1', '--forward', '--quiet', '-i', patch], cwd=bt_src)
+run([sys.executable, bt_src / 'tools/prepare-linux.py'])   # byte-identical btqca.c/.h, SHA-256 checked, into bt_src/out/linux
+
+
+def data_const_strings(obj):
+    """Move a locked third-party object's __TEXT,__cstring/__const to __DATA_CONST (btqca.c cannot wrap its literals)."""
+    b = bytearray(Path(obj).read_bytes())
+    magic, _, _, filetype, ncmds = struct.unpack_from('<IiiII', b, 0)
+    require(magic == 0xfeedfacf and filetype == 1, f'{obj}: not a 64-bit MH_OBJECT')
+    off = 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from('<II', b, off)
+        if cmd == 0x19:
+            for i in range(struct.unpack_from('<I', b, off + 64)[0]):
+                s = off + 72 + 80 * i
+                if b[s + 16:s + 32].rstrip(b'\0') == b'__TEXT' and b[s:s + 16].rstrip(b'\0') in (b'__cstring', b'__const'):
+                    b[s + 16:s + 32] = b'__DATA_CONST'.ljust(16, b'\0')
+        off += size
+    Path(obj).write_bytes(b)
+
+
+qbt_flags = ['-I', str(bt_src / 'include'), '-I', str(bt_src / 'src'), '-I', str(bt_src / 'shim'), '-I', str(bt_src / 'out/linux'),
+             '-Wno-sign-compare', '-Wno-unused-parameter', '-Wno-shadow']
+# src/qbt_transport.c is the iPadOS front end sheng's build-qca-bluetooth.py selects (UART.SK kernel control and pipe,
+# kern.qbt_boot / kern.qbt_power_on): WujiBt.cpp serves bluetoothd through it. qbt_geni.c stays out (WujiBt.cpp polls the FIFO).
+# It needs the bsd flags (skywalk, kern_control); its literals move to __DATA_CONST like the others, and its 16 KiB of FIFOs are
+# __DATA,__data (the native __DATA had 96 KiB of room before it: scratchpad sw-bt.md).
+for src in ('src/qbt_core.c', 'src/qbt_linux.c', 'src/qbt_transport.c', 'out/linux/btqca.c'):
+    obj = BT_OUT / (Path(src).stem + '.o')
+    compile_c(bt_src / src, obj, 'bsd/DEVELOPMENT/wuji_ufs.o.json', qbt_flags)
+    data_const_strings(obj)
+    input_objects.append(obj)
+for stem in ('Sm8850GeniUart', 'Sm8850Gcc'):
+    compile_c(ROOT / f'kits/wuji/Sm8850Platform/{stem}.c', OUT / f'{stem}.o')
+    input_objects.append(OUT / f'{stem}.o')
+compile_c(ROOT / 'kits/wuji/WujiBtCore.c', OUT / 'WujiBtCore.o')
+compile_c(ROOT / 'kits/wuji/QcaBtFirmware.c', OUT / 'QcaBtFirmware.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
+compile_cpp(ROOT / 'kits/wuji/WujiBt.cpp', OUT / 'WujiBt.o', ['-I', str(bt_src / 'include')])
+input_objects += [OUT / 'WujiBtCore.o', OUT / 'QcaBtFirmware.o', OUT / 'WujiBt.o']
+# UniXNU-sheng's touch core (NvtTouchCore.c) on the GT9976N grid: TouchProbe.cpp's fingers.
+compile_c(ROOT / 'kits/wuji/WujiTouchCore.c', OUT / 'WujiTouchCore.o')
+input_objects.append(OUT / 'WujiTouchCore.o')
+# Wi-Fi the official way (UniXNU docs/zh/porting/network.md; UniXNU-sheng build-gop-legacy-display-27.py:524-546,569-570): the
+# Ath12kWifi component (board.toml [components], pinned 1846d2d in feeds.toml) with wuji's patches (patches/Ath12kWifi: WCN7860 Peach
+# v2 17cb:110e), the board's nw_abi callbacks (kits/wuji/WujiWifiProbe.cpp, sheng WifiProbe.cpp's shape) over the PCIe0/SMMU hardware
+# layer (kits/wuji/WujiWifi.c, bsd recipe), and sheng's WifiNet.cpp verbatim, whose classes register late (WujiWifiProbe.cpp runs its
+# initializer). wuji-f 0x2 survey/link, 0x2|0x20000 the stack. WifiFirmware.c is built by the source-storage recipe, not here.
+# ArmSmmu4K comes with the GPU objects, else it is built below.
+DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT)
+WIFI = Path(os.environ.get('ATH12K_WIFI_DIR') or
+            (ROOT / 'drivers/Ath12kWifi' if (ROOT / 'drivers/Ath12kWifi').is_dir() else DEVICE / 'drivers/Ath12kWifi'))
+require((WIFI / 'include/nw_abi.h').exists(), 'Ath12kWifi module directory (board.toml [components] Ath12kWifi)')
+WIFI_PATCHES = next((p for p in (ROOT / 'patches/Ath12kWifi', (ROOT / 'kits/wuji').resolve().parent / 'patches/Ath12kWifi')
+                     if (p / 'series').is_file()), None)
+require(WIFI_PATCHES, 'patches/Ath12kWifi (WCN7860 support)')
+compile_c(ROOT / 'kits/wuji/WujiWifi.c', OUT / 'WujiWifi.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
+compile_cpp(ROOT / 'kits/wuji/WujiWifiProbe.cpp', OUT / 'WujiWifiProbe.o', ('-I', str(WIFI / 'include'), '-I', str(ROOT / 'kits/wuji')))
+compile_cpp(ROOT / 'kits/wuji/WifiNet.cpp', OUT / 'WifiNet.o', ('-I', str(WIFI / 'include')))
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp',
+     OUT / 'WifiNet.o', OUT / 'WifiNet.late.o'])
+# The component's first build fetches nothing new (deps are locked) but prepares and compiles 128 sources: no 300 s limit here.
+wifi_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(
+    ['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(WIFI), str(OUT / 'ath12k-wifi'), '--patches', str(WIFI_PATCHES)],
+    text=True).splitlines() if line.startswith('OBJ ')]
+require(len(wifi_objects) > 100, 'Ath12kWifi objects')
+input_objects += [OUT / 'WujiWifi.o', OUT / 'WujiWifiProbe.o', OUT / 'WifiNet.late.o', *wifi_objects]
+# The audio service iOS's audio server plug-in opens (UniXNU-sheng 639d6a0 package/ShengAudioService.cpp verbatim, interface
+# ShengAudioAbi.h; the plug-in is sheng's hal/ShengAudioPlugIn.c in the addon). Its classes register late, as WifiNet.cpp's:
+# kits/wuji/WujiAudio.cpp publishService runs the initializer taken out of __mod_init_func. Its literals (class and property names)
+# move to __DATA_CONST like btqca.o's: the kernel's __TEXT has to fit a hole of the original __PRELINK_TEXT.
+compile_cpp(ROOT / 'kits/wuji/ShengAudioService.cpp', OUT / 'ShengAudioService.o')
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp',
+     OUT / 'ShengAudioService.o', OUT / 'ShengAudioService.late.o'])
+data_const_strings(OUT / 'ShengAudioService.late.o')
+input_objects.append(OUT / 'ShengAudioService.late.o')
+# The thermal pressure level for iPadOS's thermalmonitord (kits/wuji/WujiThermalLevel.cpp, wuji-f 0x800000; UniXNU-sheng 639d6a0
+# package/ThermalLevel.cpp with wuji's inputs and iOS units). Its classes register late, as sheng's do: wuji_thermal_level_publish
+# runs the initializer taken out of __mod_init_func, and its literals move to __DATA_CONST like ShengAudioService's.
+compile_cpp(ROOT / 'kits/wuji/WujiThermalLevel.cpp', OUT / 'WujiThermalLevel.o')
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WujiThermalLevel.cpp',
+     OUT / 'WujiThermalLevel.o', OUT / 'WujiThermalLevel.late.o'])
+data_const_strings(OUT / 'WujiThermalLevel.late.o')
+input_objects.append(OUT / 'WujiThermalLevel.late.o')
+if not gpu_objects:
+    for p in sorted((ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c')):
+        compile_c(p, OUT / (p.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json',
+                  ('-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-missing-field-initializers'))
+        input_objects.append(OUT / (p.stem + '.o'))
+
+# The boot logo (kits/wuji/WujiBootLogo.c, drawn by patch 0057 with wuji-console-text=0): the IPSW's applelogo as UniXNU-data-a-live's
+# tools/bootlogo.py writes it (PLOGO: width, height, ARGB over black), kept as one grey byte a pixel in a header in the build
+# directory. It is Apple's: never in the repository. Without the file the header is empty and the panel is only cleared.
+# The 84 KB pixel array lives in __DATA_CONST: the native __TEXT hole is full (USB device mode needed 552 bytes more).
+logo_file = Path(os.environ.get('WUJI_BOOT_LOGO', str(Path.home() / 'code/unixnu/captures/wuji-logo/logo.bin')))
+logo_text = '/* Generated by build-wuji-legacy-display-27.py; Apple\'s logo, not for the repository. */\n#include <stdint.h>\n'
+if logo_file.is_file() and logo_file.read_bytes()[:8] == b'PLOGO\0\0\1':
+    blob = logo_file.read_bytes()
+    lw, lh = int.from_bytes(blob[8:12], 'little'), int.from_bytes(blob[12:16], 'little')
+    grey = bytes(blob[16 + 4 * i] for i in range(lw * lh))   # B of B G R A: the logo is white, R = G = B
+    logo_text += f'static const uint32_t wuji_boot_logo_w = {lw}u, wuji_boot_logo_h = {lh}u;\n'
+    logo_text += 'static const uint8_t wuji_boot_logo_grey[] __attribute__((section("__DATA_CONST,__const"))) = {' + ','.join(str(b) for b in grey) + '};\n'
+    print(f'boot logo: {lw}x{lh} from {logo_file}')
+else:
+    logo_text += 'static const uint32_t wuji_boot_logo_w = 0u, wuji_boot_logo_h = 0u;\nstatic const uint8_t wuji_boot_logo_grey[1] = {0};\n'
+    print(f'boot logo: {logo_file} not found; the panel is only cleared')
+(GPU_OUT / 'wuji_boot_logo.h').write_text(logo_text)
+compile_c(ROOT / 'kits/wuji/WujiBootLogo.c', GPU_OUT / 'WujiBootLogo.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json', ('-I', str(GPU_OUT)))
+input_objects.append(GPU_OUT / 'WujiBootLogo.o')
+
+# wuji USB serial console (kits/wuji/WujiUsb.cpp, wuji-f bit 0x1): the QcomXnuUsbDebug core of UniXNU-pudding/data-a-live over the DWC3.
+for stem in ('WujiUsbDwc3', 'WujiUsbQualify', 'WujiUsbBypass', 'WujiUsbCdc'):
+    compile_c(ROOT / 'kits/wuji' / (stem + '.c'), OUT / (stem + '.o'))
+    input_objects.append(OUT / (stem + '.o'))
+compile_cpp(ROOT / 'kits/wuji/WujiUsb.cpp', OUT / 'WujiUsb.o')
+input_objects.append(OUT / 'WujiUsb.o')
+# wuji USB device mode, milestone 2 (kits/wuji/WujiUsbXdci.cpp, WujiQcomDwc3.cpp; wuji-f bit 0x100): UniXNU-sheng's QcomDwc3Xdci, the
+# native subclass of the original AppleUSBXDCI of this fileset, linked as sheng's build-gop-legacy-display-27.py l.574-623, 640-664,
+# 696-712 link it, device half only (no AppleUSBXHCI). usb-xdci-24A446.json is sheng's, verbatim (same kernelcache).
+usb_abi = json.loads(Path(__file__).resolve().with_name(f'usb-xdci-{BUILD}.json').read_text())
+require(usb_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'USB fixture of the same collection')
+usb_slots = [(int(t, 16), int(d, 16)) for t, d in usb_abi['slots']]
+usb_methods = {int(k): v for k, v in usb_abi['methods'].items()}
+usb_pure = {i for i, (t, _) in enumerate(usb_slots) if t == PURE_TARGET}
+USB_OUT = OUT / 'wuji-xdci'
+USB_OUT.mkdir(parents=True, exist_ok=True)
+usb_names = ({int(k): v for k, v in usb_abi['macros'].items()} if 'macros' in usb_abi else
+             {179: 'XDCI_KEEP_CONFIGURATIONS', 227: 'XDCI_DESIRED_POWER', 267: 'XDCI_TRANSPORT_ACTIVE', 268: 'XDCI_POWER_ON',
+              269: 'XDCI_POWER_OFF', 270: 'XDCI_PARAMETERS', 275: 'XDCI_CONTROLLER_RESET', 277: 'XDCI_PERIODIC_USAGE',
+              278: 'XDCI_PERIODIC_SET'})
+usb_header = '''// Generated from the reviewed AppleUSBXDCI fixture; opaque private storage only.
+#pragma once
+#include <IOKit/IOService.h>
+'''
+for slot, macro in usb_names.items():
+    usb_header += f'#define {macro} {usb_methods[slot]["name"]}\n'
+usb_header += f'''class AppleUSBXDCI : public IOService {{
+ OSDeclareAbstractStructors(AppleUSBXDCI)
+ unsigned char originalPrivate[{usb_abi['instance_size']}-sizeof(IOService)];
+public:
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ IOReturn setProperties(OSObject *) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ bool terminate(IOOptionBits options=0) override;
+ IOWorkLoop *getWorkLoop() const override;
+ IOReturn callPlatformFunction(const OSSymbol *,bool,void *,void *,void *,void *) override;
+ IOReturn setPowerState(unsigned long,IOService *) override;
+ unsigned long maxCapabilityForDomainState(IOPMPowerFlags) override;
+ unsigned long initialPowerStateForDomainState(IOPMPowerFlags) override;
+ IOReturn powerStateWillChangeTo(IOPMPowerFlags,unsigned long,IOService *) override;
+ IOReturn powerStateDidChangeTo(IOPMPowerFlags,unsigned long,IOService *) override;
+'''
+for i in range(usb_abi.get('base_slots', 168), len(usb_slots)):
+    m = usb_methods[i]
+    suffix = '=0' if i in usb_pure else ''
+    usb_header += f' virtual {m["returns"]} {m["name"]}({m["parameters"]}){suffix};\n'
+usb_header += f'}};\nstatic_assert(sizeof(AppleUSBXDCI)=={usb_abi["instance_size"]},"Original controller instance size");\n'
+(USB_OUT / 'OriginalUsbXdciABI.h').write_text(usb_header)
+compile_cpp(ROOT / 'kits/wuji/WujiQcomDwc3.cpp', USB_OUT / 'WujiQcomDwc3.o', ('-I', str(USB_OUT)))
+compile_cpp(ROOT / 'kits/wuji/WujiUsbXdci.cpp', USB_OUT / 'WujiUsbXdci.o')
+usb_raw = (USB_OUT / 'WujiQcomDwc3.o').read_bytes()
+usb_found = object_symbols(usb_raw)
+usb_bindings = {n: int(v, 16) + slide for n, v in usb_abi['bindings'].items()}
+usb_vt = '__ZTV12QcomDwc3Xdci'
+usb_entries = object_vtable(usb_raw, usb_found, usb_vt, len(usb_slots))
+require(all(usb_entries), f'{usb_vt}: at least the {len(usb_slots)} AppleUSBXDCI entries')
+for i, (name, word) in enumerate(usb_entries):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == usb_slots[i][1],
+            f'{usb_vt} slot {i} ({name}) signed with the original diversity {usb_slots[i][1]:#x}')
+    if '12AppleUSBXDCI' in name:
+        require(i not in usb_pure, f'{usb_vt} slot {i} ({name}) implements an abstract original slot')
+        require(usb_bindings.setdefault(name, usb_slots[i][0] + slide) == usb_slots[i][0] + slide, f'{name}: one original address')
+    elif not name.startswith(('__ZN12QcomDwc3Xdci', '__ZNK12QcomDwc3Xdci')):
+        require(i < usb_abi.get('base_slots', 168), f'{usb_vt} slot {i} ({name}) is inherited from IOService')
+usb_slot_by_diversity = {d: i for i, (_, d) in enumerate(usb_slots)}
+for name in sorted({n for n, _, k in usb_found if k == 1 and '12AppleUSBXDCI' in n} - set(usb_bindings)):
+    slot = usb_slot_by_diversity.get(discriminator(name[1:]))
+    require(slot is not None and slot not in usb_pure, f'{name}: an original concrete AppleUSBXDCI slot')
+    usb_bindings[name] = usb_slots[slot][0] + slide
+USB_DATA = {'__ZN12AppleUSBXDCI10gMetaClassE', '__ZTV12AppleUSBXDCI'}
+usb_text, usb_addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(usb_bindings.items()):
+    if name in USB_DATA:
+        usb_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        usb_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        usb_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(USB_OUT / 'usb-bindings.S').write_text(usb_text)
+(USB_OUT / 'usb-addresses.S').write_text(usb_addresses)
+for stem in ('usb-bindings', 'usb-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', USB_OUT / (stem + '.S'), '-o', USB_OUT / (stem + '.o')])
+usb_late = USB_OUT / 'WujiQcomDwc3.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WujiQcomDwc3.cpp',
+     USB_OUT / 'WujiQcomDwc3.o', usb_late])
+input_objects += [usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'WujiUsbXdci.o']
+print(f'USB device: {len(usb_bindings)} original AppleUSBXDCI bindings, {usb_vt} matches the original diversities')
+# Panel standby (kits/wuji/WujiDisplayStandby.cpp, disp-standby=1/2): GopFramebuffer's display power hooks, as UniXNU-sheng PR #183.
+compile_cpp(ROOT / 'kits/wuji/WujiDisplayStandby.cpp', OUT / 'WujiDisplayStandby.o')
+input_objects.append(OUT / 'WujiDisplayStandby.o')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
-     OUT / 'KeyStoreProbe.o', keyevents_late])
+     OUT / 'KeyStoreProbe.o', keyevents_late, *aes_objects, *input_objects])
 
 def source_name(p):
     p = Path(p)
@@ -437,6 +918,14 @@ sources = [
     source,
     keystore_source,
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+    aes_source, ROOT / 'drivers/SoftwareAES/OriginalAESABI.h', aes_probe, aes_fixture,
+    hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', ROOT / 'kits/wuji/WujiTouchCore.c', ROOT / 'kits/wuji/WujiBacklight.cpp',
+    ROOT / 'kits/wuji/WujiDisplayStandby.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
+    ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',
+    ROOT / 'kits/wuji/ShengAudioService.cpp', ROOT / 'kits/wuji/ShengAudioAbi.h', ROOT / 'kits/wuji/WujiAudio.cpp',
+    ROOT / 'kits/wuji/WujiThermalLevel.cpp', ROOT / 'kits/wuji/WujiThermalLevel.h',
+    ROOT / 'kits/wuji/QcomRpmh.c', ROOT / 'kits/wuji/Sm8850Platform/Sm8850Rpmh.c', ROOT / 'kits/wuji/WujiWcnPower.c',
+    WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={source_name(p): sha(p) for p in sources},

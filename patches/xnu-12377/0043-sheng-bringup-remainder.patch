@@ -1,0 +1,404 @@
+sheng (UniXNU): the rest of UniXNU-sheng's zzzz-sheng-ipados27-bringup.patch (639d6a0) that 0013 left out, unchanged
+
+- osfmk/arm64/sleh.c: user PAC-fault mask at T0SZ_USER (the 47-bit user address space of 0013), sampling ring symbols
+- osfmk/arm64/cpu.c: an idle core with SIGPdisabled left set is recovered instead of spinning; the secondary-start data is
+  written back to the point of coherency before PSCI CPU_ON
+- bsd/miscfs/bindfs/bind_vfsops.c: vfs_vget, so LaunchServices resolves bundles seen through a bind mount
+- osfmk/kern/exception.c: user exception dump for launchd and the processes of boot argument exc-name
+- osfmk/kern/sched_clutch.c: the Edge matrix check is advisory
+
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index 199a91b..7ccec6c 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -222,6 +222,8 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 	vfs_setfsprivate(mp, xmp);
+ 	vfs_getnewfsid(mp);
+ 	vfs_setlocklocal(mp);
++	/* Paths from file IDs (fsgetpath, volfs): mount_lookupby_volfsid only finds a mount that says it can. See bindfs_vget. */
++	mp->mnt_kern_flag |= MNTK_PATH_FROM_ID;
+ 
+ 	/* fill in the stat block */
+ 	sp = vfs_statfs(mp);
+@@ -413,13 +415,10 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ 	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
+ 		if (VFSATTR_IS_SUPPORTED(&vfa, f_capabilities)) {
+ 			memcpy(&capabilities, &vfa.f_capabilities, sizeof(capabilities));
+-			/* don't support vget */
+-			capabilities.capabilities[VOL_CAPABILITIES_FORMAT] &= ~(VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID);
+-
++			/* File IDs are the lower file system's and bindfs_vget resolves them, so its persistent object IDs and paths
++			 * from IDs are kept (CoreFoundation gives no file ID, which LaunchServices records bundles by, without them). */
+ 			capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
+ 
+-			capabilities.valid[VOL_CAPABILITIES_FORMAT] &= ~(VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID);
+-
+ 			capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
+ 
+ 			/* dont' support interfaces that only make sense on a writable file system
+@@ -539,6 +538,64 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
+ 	return 0;
+ }
+ 
++/*
++ * Lookup by file ID (fsgetpath, volfs paths). LaunchServices records a bundle's files by volume and file ID and resolves them
++ * back through fsgetpath; without a vfs_vget every bundle seen through a bind mount came back unresolvable, so it was registered
++ * with no platform and its plug-ins with no extension point (a widget extension then looks "restricted" to chronod). bindfs
++ * reports the lower file system's file IDs, so: get the lower vnode, take its path relative to the bound root, and look that
++ * path up from our root -- the vnode returned is ours, named and parented under the mount point, as build_path needs. An ID
++ * outside the bound tree is not found.
++ */
++static int
++bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t ctx)
++{
++	struct bind_mount * bindm = MOUNTTOBINDMOUNT(mp);
++	vnode_t lowervp = NULLVP;
++	char * lowerpath = NULL;
++	char * rootpath = NULL;
++	const char * relative = NULL;
++	size_t rootlen;
++	int len, error;
++
++	*vpp = NULLVP;
++	if (bindm == NULL || bindm->bindm_rootvp == NULLVP || bindm->bindm_lowerrootvp == NULLVP) {
++		return ENOTSUP;
++	}
++	error = VFS_VGET(vnode_mount(bindm->bindm_lowerrootvp), ino, &lowervp, ctx);
++	if (error) {
++		return error;
++	}
++	if (lowervp == bindm->bindm_lowerrootvp) {
++		vnode_put(lowervp);
++		error = vnode_get(bindm->bindm_rootvp);
++		if (error == 0) {
++			*vpp = bindm->bindm_rootvp;
++		}
++		return error;
++	}
++	lowerpath = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
++	rootpath = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
++	len = MAXPATHLEN;
++	error = vn_getpath(lowervp, lowerpath, &len);
++	vnode_put(lowervp);
++	if (error == 0) {
++		len = MAXPATHLEN;
++		error = vn_getpath(bindm->bindm_lowerrootvp, rootpath, &len);
++	}
++	if (error == 0) {
++		rootlen = strlen(rootpath);
++		if (rootlen == 1 && rootpath[0] == '/') {
++			relative = lowerpath + 1;
++		} else if (strncmp(lowerpath, rootpath, rootlen) == 0 && lowerpath[rootlen] == '/') {
++			relative = lowerpath + rootlen + 1;
++		}
++		error = relative && *relative ? vnode_lookupat(relative, VNODE_LOOKUP_NOFOLLOW, vpp, ctx, bindm->bindm_rootvp) : ENOENT;
++	}
++	kfree_data(lowerpath, MAXPATHLEN);
++	kfree_data(rootpath, MAXPATHLEN);
++	return error;
++}
++
+ extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
+ 
+ const struct vnodeopv_desc * bindfs_vnodeopv_descs[] = {
+@@ -552,6 +609,7 @@ struct vfsops bindfs_vfsops = {
+ 	.vfs_root               = bindfs_root,
+ 	.vfs_getattr            = bindfs_vfs_getattr,
+ 	.vfs_sync               = bindfs_sync,
++	.vfs_vget               = bindfs_vget,
+ 	.vfs_init               = bindfs_init,
+ 	.vfs_sysctl             = NULL,
+ 	.vfs_setattr            = NULL,
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 467a593..a82401d 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -141,12 +141,17 @@ uint64_t expecting_ipi_wfe_timeout_mt = 0x0ULL; /* initialized to a non-zero val
+  * loop. The default.
+  */
+ uint32_t idle_proximate_io_wfe_unmasked = 1;
++/* sheng (UniXNU): off Apple silicon the cores belong to a hypervisor that traps WFI and blocks the vCPU but may run WFE in the guest,
++ * so a core awaiting a proximate timer in WFE keeps its physical core awake. Await it in WFI there. */
++/* Measured on the board (2026-10-28): with WFI in the idle path every core went to sleep and nothing woke the system again (boot stalled
++ * 30 s after the data disk started), so the stock WFE polling stays. */
++#define IDLE_PROXIMATE_TIMER_WFE 1
+ #if DEVELOPMENT || DEBUG
+-uint32_t idle_proximate_timer_wfe = 1;
++uint32_t idle_proximate_timer_wfe = IDLE_PROXIMATE_TIMER_WFE;
+ uint32_t idle_proximate_io_wfe_masked = 0;
+ #else
+ /* Issue WFE in lieu of WFI when awaiting a proximate timer. */
+-static uint32_t idle_proximate_timer_wfe = 1;
++static uint32_t idle_proximate_timer_wfe = IDLE_PROXIMATE_TIMER_WFE;
+ /* When recommended, issue WFE with [FI]IRQ masked in the idle loop.
+  * Non-default, retained for experimentation.
+  */
+@@ -381,7 +386,7 @@ cpu_proximate_timer(void)
+ 	return !SetIdlePop();
+ }
+ 
+-#ifdef ARM64_BOARD_CONFIG_T6000
++#if defined(ARM64_BOARD_CONFIG_T6000)
+ int wfe_allowed = 0;
+ #else
+ int wfe_allowed = 1;
+@@ -479,6 +484,9 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
+  *	Routine:	cpu_idle
+  *	Function:
+  */
++extern bool sheng_sigp_recover(cpu_data_t *target_proc);
++volatile uint32_t sheng_idle_sigp_cleared, sheng_idle_sigp_refused, sheng_idle_enter[8], sheng_idle_disallowed[8];
++
+ void __attribute__((noreturn))
+ cpu_idle(void)
+ {
+@@ -490,10 +498,20 @@ cpu_idle(void)
+ 	if (__improbable((!idle_enable))) {
+ 		idle_disallowed = true;
+ 	} else if (__improbable(cpu_data_ptr->cpu_signal & SIGPdisabled)) {
+-		idle_disallowed = true;
++		/* sheng (UniXNU): SIGPdisabled leaves a core only when it takes an IPI, and an idle core is never signalled, so a core that
++		 * missed its start-up self-IPI kept this flag and spun in the idle thread at full speed (every cluster read busy=100% on the
++		 * idle desktop). A started core takes interrupts: clear the flag here instead of refusing to idle. */
++		if (sheng_sigp_recover(cpu_data_ptr)) {
++			sheng_idle_sigp_cleared++;
++		} else {
++			sheng_idle_sigp_refused++;
++			idle_disallowed = true;
++		}
+ 	}
+ 
++	sheng_idle_enter[cpu_data_ptr->cpu_number & 7]++;
+ 	if (__improbable(idle_disallowed)) {
++		sheng_idle_disallowed[cpu_data_ptr->cpu_number & 7]++;
+ 		Idle_load_context();
+ 	}
+ 
+@@ -845,8 +863,10 @@ cpu_data_init(cpu_data_t *cpu_data_ptr)
+ 	pmap_cpu_data_ptr->pv_free_spill_marker = NULL;
+ #if !CONFIG_SPTM
+ 	pmap_cpu_data_ptr->cpu_nested_pmap = (struct pmap *) NULL;
++#if !HAS_16BIT_ASID
+ 	bzero(&(pmap_cpu_data_ptr->cpu_sw_asids[0]), sizeof(pmap_cpu_data_ptr->cpu_sw_asids));
+ #endif
++#endif
+ #endif /* !XNU_MONITOR */
+ 	cpu_data_ptr->halt_status = CPU_NOT_HALTED;
+ #if __ARM_KERNEL_PROTECT__
+@@ -936,6 +956,18 @@ cpu_start(int cpu)
+ 
+ 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
+ 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++		{
++			/* UniXNU: the new core reads these with its MMU off, uncached, from DRAM (reset_vector, start_cpu, common_start):
++			 * written once at boot, they can still be dirty in this core's caches, and a core that reads a stale
++			 * ResetHandlerData, const_boot_args or cpu_ttep finds no cpu data or builds a wrong address space and spins in the
++			 * early vectors. Write them back to the point of coherency, as the cpu data above. */
++			extern boot_args const_boot_args;
++			flush_dcache((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData), FALSE);
++			flush_dcache((vm_offset_t)&const_boot_args, sizeof(const_boot_args), FALSE);
++			flush_dcache((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep), FALSE);
++		}
++#endif
+ #if CONFIG_SPTM
+ 		/**
+ 		 * On SPTM devices, CTRR is configured entirely by the SPTM. Due to this, this logic
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index d6fff49..d8d69a3 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1663,7 +1663,7 @@ user_fault_matches_pac_error_code(vm_offset_t fault_addr, uint64_t pc, bool data
+ 		 * EnhancedPAC2 CPUs don't encode error codes at fixed positions, so
+ 		 * treat all non-canonical address bits like potential poison bits.
+ 		 */
+-		uint64_t mask = fault_addr_bitmask(64 - T0SZ_BOOT, 54);
++		uint64_t mask = fault_addr_bitmask(64 - T0SZ_USER, 54);
+ 		if (!tbi) {
+ 			mask |= fault_addr_bitmask(56, 63);
+ 		}
+@@ -3002,6 +3002,15 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
+ 	__builtin_unreachable();
+ }
+ 
++/*
++ * Sampling profile for the board log (sheng): every interrupt records the interrupted task's pid and PC, user (EL0) or kernel, in a
++ * ring of the last 32K samples, packed as pid << 48 | kernel << 47 | pc & (2^47 - 1). The log writer ranks them per process.
++ */
++#define SHENG_PROF_SAMPLES 1024
++uint64_t sheng_prof_ring[SHENG_PROF_SAMPLES];
++uint32_t sheng_prof_head;
++uint32_t sheng_prof_cpu[8];
++
+ void
+ sleh_irq(arm_saved_state_t *state)
+ {
+@@ -3013,6 +3022,7 @@ sleh_irq(arm_saved_state_t *state)
+ 
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+ 	boot_progress_irq(get_saved_state_pc(state), get_saved_state_cpsr(state), get_saved_state_sp(state));
++	/* per-interrupt sampling off: boots with it and the Edge matrix stalled after the data disk started (cause not isolated) */
+ 
+ #if USE_APPLEARMSMP
+ 	PE_handle_ext_interrupt();
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 29d7dbe..2069301 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -94,6 +94,9 @@
+ #include <string.h>
+ 
+ #include <pexpert/pexpert.h>
++#if __arm64__
++#include <arm/thread.h>
++#endif
+ 
+ #include <os/log.h>
+ #include <os/system_event_log.h>
+@@ -101,6 +104,14 @@
+ #include <libkern/coreanalytics/coreanalytics.h>
+ 
+ #include <sys/code_signing.h> /* for developer mode state */
++#include <vm/vm_protos.h> /* proc_best_name; proc_pid is declared there only for DEVELOPMENT, so the same declaration follows */
++#ifdef MACH_BSD
++extern int proc_pid(struct proc *);
++#endif
++/* The last four user exceptions of the processes exc-name lists, for the board's boot log (the message buffer wraps). */
++struct sheng_exc_record {char name[20]; uint32_t pid, type, esr, frames; uint64_t pc, lr, far, ret[12];};
++struct sheng_exc_record sheng_exc_ring[4];
++volatile uint32_t sheng_exc_count;
+ 
+ bool panic_on_exception_triage = false;
+ 
+@@ -957,9 +968,115 @@ exception_triage(
+ 		/* Note this may consume control flow if it decides the exception is unrecoverable. */
+ 		maybe_unrecoverable_exception_triage(exception, code);
+ 	}
++#ifdef MACH_BSD
++	/* Processes whose exceptions are dumped: launchd, plus the comma-separated names in exc-name. */
++	char sheng_exc_names[96] = "backboardd,chronod,liveactivitiesd";
++	PE_parse_boot_argn("exc-name", sheng_exc_names, sizeof(sheng_exc_names));
++	bool sheng_exc_match = false;
++	if (get_bsdtask_info(task)) {
++		const char *name = proc_best_name(get_bsdtask_info(task));
++		size_t length = strlen(name);
++		for (const char *at = sheng_exc_names; *at;) {
++			const char *end = strchr(at, ',');
++			size_t n = end ? (size_t)(end - at) : strlen(at);
++			if (n == length && !strncmp(at, name, n)) {
++				sheng_exc_match = true;
++			}
++			at += n + (end ? 1 : 0);
++		}
++	}
++	if (get_bsdtask_info(task) && (proc_pid(get_bsdtask_info(task)) == 1 || sheng_exc_match)) {
++		printf("sheng-exc: %s[%d] exception type=0x%x code=0x%llx subcode=0x%llx\n",
++		    proc_best_name(get_bsdtask_info(task)), proc_pid(get_bsdtask_info(task)),
++		    exception, (unsigned long long)code[0], codeCnt > 1 ? (unsigned long long)code[1] : 0ULL);
++#if __arm64__
++		arm_saved_state_t *ss = find_user_regs(thread);
++		if (ss != NULL) {
++			uint64_t pc = get_saved_state_pc(ss);
++			/* The boot log's copy (the message buffer wraps long before a late look at it): the last four, with the frame chain. */
++			{
++				struct sheng_exc_record *rec = &sheng_exc_ring[sheng_exc_count & 3];
++				*rec = (struct sheng_exc_record){};
++				strlcpy(rec->name, proc_best_name(get_bsdtask_info(task)), sizeof(rec->name));
++				rec->pid = (uint32_t)proc_pid(get_bsdtask_info(task));rec->type = (uint32_t)exception;
++				rec->pc = pc;rec->lr = get_saved_state_lr(ss);rec->far = get_saved_state_far(ss);rec->esr = get_saved_state_esr(ss);
++				uint64_t fp = get_saved_state_fp(ss);
++				for (unsigned i = 0; thread == current_thread() && i < 12 && fp && !(fp & 7); i++) {
++					uint64_t frame[2];
++					if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++						break;
++					}
++					rec->ret[i] = frame[1] & 0x00007fffffffffffULL;rec->frames = i + 1;
++					if (frame[0] <= fp) {
++						break;
++					}
++					fp = frame[0];
++				}
++				sheng_exc_count = sheng_exc_count + 1;
++			}
++			printf("sheng-exc: pc=0x%llx lr=0x%llx sp=0x%llx far=0x%llx esr=0x%x\n",
++			    pc, get_saved_state_lr(ss), get_saved_state_sp(ss), get_saved_state_far(ss), get_saved_state_esr(ss));
++			for (unsigned r = 0; r < 29; r += 4) {
++				printf("sheng-exc: x%u=0x%llx 0x%llx 0x%llx 0x%llx\n", r,
++				    get_saved_state_reg(ss, r), get_saved_state_reg(ss, r + 1),
++				    r + 2 < 29 ? get_saved_state_reg(ss, r + 2) : 0ULL, r + 3 < 29 ? get_saved_state_reg(ss, r + 3) : 0ULL);
++			}
++			uint32_t insn[8] = {};
++			if (copyin((user_addr_t)(pc - 16), insn, sizeof(insn)) == 0) {
++				printf("sheng-exc: insn@pc-16 %08x %08x %08x %08x | %08x %08x %08x %08x\n",
++				    insn[0], insn[1], insn[2], insn[3], insn[4], insn[5], insn[6], insn[7]);
++			}
++			/* What the fault address maps to: physical page, managed DRAM or not, cache attributes. */
++			extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
++			extern unsigned int pmap_cache_attributes(ppnum_t);
++			extern boolean_t pmap_valid_page(ppnum_t);
++			ppnum_t pn = pmap_find_phys(get_task_pmap(task), get_saved_state_far(ss));
++			printf("sheng-exc: far page 0x%x managed=%d wimg=0x%x\n", pn, pn ? pmap_valid_page(pn) : -1,
++			    pn ? pmap_cache_attributes(pn) : 0);
++			if (thread == current_thread()) {
++				/* The attributes the MMU uses for this user address (PAR_EL1[63:56] is the MAIR encoding) and SCTLR_EL1. */
++				uint64_t par = 0, sctlr = 0, mair = 0;
++				__asm__ volatile ("at s1e0w, %3\n isb\n mrs %0, par_el1\n mrs %1, sctlr_el1\n mrs %2, mair_el1"
++				    : "=r"(par), "=r"(sctlr), "=r"(mair) : "r"(get_saved_state_far(ss)) : "memory");
++				printf("sheng-exc: par=0x%llx (attr 0x%llx) sctlr=0x%llx mair=0x%llx\n", par, par >> 56, sctlr, mair);
++				void sheng_dump_user_backtrace(const char *tag);
++				sheng_dump_user_backtrace("sheng-exc");
++			}
++		}
++#endif /* __arm64__ */
++	}
++#endif /* MACH_BSD */
+ 	return exception_triage_thread(exception, code, codeCnt, thread);
+ }
+ 
++#if __arm64__
++/* Print the current thread's user registers and frame-pointer chain (launchd bring-up diagnostics). */
++void sheng_dump_user_backtrace(const char *tag);
++void
++sheng_dump_user_backtrace(const char *tag)
++{
++	arm_saved_state_t *ss = find_user_regs(current_thread());
++	if (ss == NULL) {
++		return;
++	}
++	printf("sheng-ubt %s: pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx\n", tag,
++	    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss), get_saved_state_fp(ss),
++	    get_saved_state_reg(ss, 0), get_saved_state_reg(ss, 1), get_saved_state_reg(ss, 2));
++	uint64_t fp = get_saved_state_fp(ss);
++	for (int i = 0; i < 32 && fp != 0 && (fp & 7) == 0; i++) {
++		uint64_t frame[2];
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		printf("sheng-ubt %s: #%d fp=0x%llx ret=0x%llx\n", tag, i, fp, frame[1] & 0x00007fffffffffffULL);
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++}
++#endif /* __arm64__ */
++
+ kern_return_t
+ bsd_exception(
+ 	exception_type_t        exception,
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 9d423cf..fe0f485 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -6596,7 +6596,10 @@ sched_edge_cpu_init_completed(void)
+ 	}
+ 	sched_edge_config_final_push();
+ #if DEVELOPMENT || DEBUG
+-	assert(sched_edge_config_verify());
++	/* The matrix check is advisory: the board's two-cluster matrix (UI buckets stay on P) is reported, not fatal. */
++	if (!sched_edge_config_verify()) {
++		kprintf("warn: sched_edge_config_verify failed; continuing\n");
++	}
+ #endif /* DEVELOPMENT || DEBUG */
+ 	splx(s);
+ }

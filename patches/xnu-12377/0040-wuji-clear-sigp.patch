@@ -1,0 +1,47 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 93f5bc4..7c49712 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -799,6 +799,8 @@ bsd_init(void)
+ 		 * starts, so that a hang there is logged and recovered from. */
+ 		extern void wuji_autoreset_start(void);
+ 		wuji_autoreset_start();
++		extern void wuji_clear_sigp_all(void);
++		wuji_clear_sigp_all();
+ 	}
+ 	{
+ 		/*
+diff --git a/osfmk/arm/wuji_cpu_idle.c b/osfmk/arm/wuji_cpu_idle.c
+index c7a9518..7b6775c 100644
+--- a/osfmk/arm/wuji_cpu_idle.c
++++ b/osfmk/arm/wuji_cpu_idle.c
+@@ -210,3 +210,29 @@ wuji_cpu_stall_text(char *out, size_t size)
+ 		    cd->cpu_stat.irq_ex_cnt, cd->cpu_stat.ipi_cnt, cd->cpu_stat.timer_cnt, (unsigned)cd->cpu_signal);
+ 	}
+ }
++
++/*
++ * 0040: wuji-clear-sigp=1. XNU sends a core no IPI while SIGPdisabled is set in its cpu_signal, and clears it only when that core
++ * takes its first IPI; ArmCpu provokes that with a self-SGI (armcpu-self-ipi), which on SM8850 under Gunyah never arrives, so cores
++ * stayed unwakeable and a thread woken onto one of them ran only at its next timer. On the source-storage boots every thread that
++ * sleeps on a timer then stopped within a second of storage start. As Typeun/myron-device's myron-clear-sigp, clear the bit of every
++ * running core; armcpu-spi-ipi=1 armcpu-ipi-clearpend=1 deliver the IPIs and keep their software-pended SPI from re-firing.
++ */
++void wuji_clear_sigp_all(void);
++void
++wuji_clear_sigp_all(void)
++{
++	uint32_t on = 0;
++	if (!PE_parse_boot_argn("wuji-clear-sigp", &on, sizeof(on)) || on != 1) {
++		return;
++	}
++	unsigned cleared = 0;
++	for (unsigned i = 0; i <= (unsigned)ml_get_max_cpu_number(); i++) {
++		cpu_data_t *cd = (cpu_data_t *)CpuDataEntries[i].cpu_data_vaddr;
++		if (cd != NULL && cd->cpu_running && (cd->cpu_signal & SIGPdisabled)) {
++			os_atomic_andnot(&cd->cpu_signal, SIGPdisabled, relaxed);
++			cleared++;
++		}
++	}
++	printf("wuji-clear-sigp: SIGPdisabled cleared on %u cores\n", cleared);
++}

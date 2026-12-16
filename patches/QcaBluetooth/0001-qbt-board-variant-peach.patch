@@ -1,0 +1,161 @@
+From: wuji bring-up
+Subject: [PATCH] qbt: board firmware names and the BRAHMA/Peach peripheral baud (qbt_boot_variant)
+
+WCN7860 ("Peach", BT side "BRAHMA") runs the WCN7850 protocol; the SM8850 Linux pin
+(Xlie-Electronic-Customs/linux 0eca928) carries it as QCA_WCN7850 with DT firmware-name
+"brhbtnv20" / "brhbtfw20.*", a peripheral-subsystem baud packet (hci_qca.c
+qca_peri_set_baudrate) before the 0xfc48 switch, and host IBS left off at 115200.
+qbt_boot_variant passes board names to the locked qca_uart_setup (its firmware_name /
+rampatch_name arguments) and adds those two behaviours behind peri_baud. qbt_boot is
+unchanged (qbt_boot_variant with NULL); btqca.c stays byte-identical.
+Base: UniXNU/QcaBluetooth a474093 (catalog pin); applies to 745fa87 too.
+Check: tools/test-runtime.py (new variant() case).
+---
+diff --git a/include/qbt.h b/include/qbt.h
+index b34cdae..4d4cef9 100644
+--- a/include/qbt.h
++++ b/include/qbt.h
+@@ -81,6 +81,15 @@ void qbt_rx_wake(struct qbt *);
+ void qbt_fail(struct qbt *, int error);
+ /* address uses display/network order; the Linux adapter converts to bdaddr_t. */
+ int qbt_boot(struct qbt *, uint32_t baud, const uint8_t address[6]);
++/* A controller that runs the WCN7850 protocol under other firmware names, as Linux's DT
++ * firmware-name gives them to qca_uart_setup: rampatch and nvm are relative to qca/; NULL keeps the
++ * WCN7850 name. An nvm without an extension is a stem completed with the board id (.bin or .bNN).
++ * peri_baud: the BRAHMA/Peach (WCN7860) family, whose UART rate belongs to the peripheral subsystem.
++ * The peripheral baud packet then precedes the 0xfc48 switch, and host IBS stays off while the
++ * controller runs at 115200 (hci_qca.c qca_peri_set_baudrate and qca_setup at the SM8850 Linux pin).
++ * qbt_boot is qbt_boot_variant with NULL. */
++struct qbt_variant { const char *rampatch, *nvm; bool peri_baud; };
++int qbt_boot_variant(struct qbt *, uint32_t baud, const uint8_t address[6], const struct qbt_variant *);
+ int qbt_shutdown(struct qbt *);
+ void qbt_get_info(const struct qbt *, struct qbt_info *);
+ void qbt_get_stats(const struct qbt *, struct qbt_stats *);
+diff --git a/src/qbt_linux.c b/src/qbt_linux.c
+index 2f71f32..dba063e 100644
+--- a/src/qbt_linux.c
++++ b/src/qbt_linux.c
+@@ -85,7 +85,30 @@ static int set_speed(struct qbt *q,uint32_t speed,uint8_t baud) {
+     if(!e)qbt_delay(q,QBT_SPEED_SETTLE_MS);
+     if(!e)q->info.baud=speed;return e;
+ }
+-int qbt_boot(struct qbt *q,uint32_t speed,const uint8_t address[6]) {
++/* hci_qca.c qca_peri_set_baudrate (Xlie-Electronic-Customs/linux 0eca928, the SM8850 Linux pin): an IBS
++ * wake indication, 10 ms, then HCI_PERI_COMMAND_PKT 0x31, host 0, opcode 0xfff1, length 2,
++ * HCI_PERI_SET_BAUDRATE 2 and the baud enum. Nothing answers it; 100 ms lets the peripheral switch. */
++static int raw_write(struct qbt *q,const uint8_t *p,size_t n) {
++    uint64_t end=q->ops.now_ns(q->ops.context)+QBT_COMMAND_TIMEOUT;
++    while(n) {
++        q->ops.pump(q->ops.context);
++        size_t used=q->ops.uart_write(q->ops.context,p,n);if(used>n)used=n;
++        p+=used;n-=used;q->stats.tx_bytes+=used;
++        if(!n)break;
++        uint64_t t=q->ops.now_ns(q->ops.context);if(t>=end){q->stats.timeouts++;return -ETIMEDOUT;}
++        q->ops.wait_until(q->ops.context,t+QBT_TX_POLL);
++    }
++    return qbt_drain(q,end);
++}
++static int peri_speed(struct qbt *q,uint8_t baud) {
++    uint8_t packet[7];packet[0]=0x31;packet[1]=0;packet[2]=0xf1;packet[3]=0xff;packet[4]=2;packet[5]=2;packet[6]=baud;
++    uint8_t wake=0xfd;int e=raw_write(q,&wake,1);
++    if(!e){qbt_delay(q,10);e=raw_write(q,packet,sizeof(packet));}
++    if(!e)qbt_delay(q,100);
++    return e;
++}
++int qbt_boot(struct qbt *q,uint32_t speed,const uint8_t address[6]) {return qbt_boot_variant(q,speed,address,NULL);}
++int qbt_boot_variant(struct qbt *q,uint32_t speed,const uint8_t address[6],const struct qbt_variant *variant) {
+     if(!address || !(address[0]|address[1]|address[2]|address[3]|address[4]|address[5]) || (address[0]&1))return -EINVAL;
+     uint8_t baud;
+     switch(speed) {case 115200:baud=QCA_BAUDRATE_115200;break;case 3000000:baud=QCA_BAUDRATE_3000000;break;
+@@ -98,11 +121,12 @@ int qbt_boot(struct qbt *q,uint32_t speed,const uint8_t address[6]) {
+     int e=qca_read_soc_version(&h,&version,QCA_WCN7850);
+     if(!e) {
+         q->info.product=version.product_id;q->info.soc=version.soc_id;q->info.rom=version.rom_ver;q->info.patch=version.patch_ver;
+-        if(speed!=115200)e=set_speed(q,speed,baud);
++        if(speed!=115200 && variant && variant->peri_baud)e=peri_speed(q,baud);
++        if(!e && speed!=115200)e=set_speed(q,speed,baud);
+     }
+-    if(!e)e=qca_uart_setup(&h,baud,QCA_WCN7850,version,NULL,NULL);
++    if(!e)e=qca_uart_setup(&h,baud,QCA_WCN7850,version,variant?variant->nvm:NULL,variant?variant->rampatch:NULL);
+     if(!e) {
+-        q->ibs=true;q->tx_state=QBT_ASLEEP;q->rx_awake=false;
++        q->ibs=!(variant && variant->peri_baud && speed==115200);q->tx_state=QBT_ASLEEP;q->rx_awake=false;
+         bdaddr_t local;for(unsigned i=0;i<6;i++)local.b[i]=address[5-i];e=qca_set_bdaddr(&h,&local);
+     }
+     __atomic_store_n(&startup_owner,NULL,__ATOMIC_RELEASE);q->info.error=e;q->info.state=e?3:2;
+diff --git a/tests/runtime.c b/tests/runtime.c
+index e771f5b..6b19546 100644
+--- a/tests/runtime.c
++++ b/tests/runtime.c
+@@ -13,6 +13,7 @@ struct fixture {
+     bool progress_acks, progress_loss, speed_reply; unsigned progress_sent; uint64_t progress_delay, speed_settle, speed_command_at;
+     unsigned download_mode, failed_opcode; bool missing_replies, missing_wake, board_specific;
+     bool nvm_edited, address_written, wake_armed, hardware_fault, clock_fault, wake_in_stop, uart_stopped;
++    bool variant; unsigned peri_packets, peri_baud;
+     unsigned trace_tx, trace_rx; uint8_t trace_type, trace_bytes[258]; size_t trace_length;
+ };
+ static void put16(uint8_t *p,unsigned v){p[0]=v;p[1]=v>>8;}
+@@ -50,7 +51,7 @@ static void controller(struct fixture *f,const uint8_t *p,unsigned n){
+             assert(f->downloaded_length+bytes<=sizeof(f->downloaded));memcpy(f->downloaded+f->downloaded_length,param+2,bytes);f->downloaded_length+=bytes;
+             if(f->downloaded_length==f->download_size){
+                 if(f->downloaded[0]==2){
+-                    const uint8_t *tag=f->downloaded+4;assert(le16(tag)==17);assert((tag[12]&0x80)&&tag[13]==17);
++                    const uint8_t *tag=f->downloaded+4;assert(le16(tag)==17);assert((tag[12]&0x80)&&tag[13]==(f->variant&&!f->peri_packets?0:17));
+                     tag+=15;assert(le16(tag)==27&&(tag[12]&1));f->nvm_edited=true;
+                 }f->downloaded_length=0;
+             } else if(f->download_mode==1||f->download_mode==3){
+@@ -74,8 +75,15 @@ static void tx_byte(struct fixture *f,uint8_t b){
+         if(b==0xfd){if(!f->missing_wake){uint8_t ack=0xfc;queue(f,&ack,1,200000);}return;}
+         if(b==0xfc){f->tx_acks++;return;}
+         if(b==0xfe)return;
++        if(b==0x31){assert(f->variant);f->tx_frame[f->tx_count++]=b;f->tx_need=7;return;}
+         assert(b==1||b==2);f->tx_need=b==1?4:5;
+     }
++    if(f->tx_frame[0]==0x31){
++        /* hci_qca.c qca_peri_set_baudrate: no reply; it must follow a wake indication and precede 0xfc48. */
++        f->tx_frame[f->tx_count++]=b;if(f->tx_count<7)return;
++        const uint8_t head[]={0x31,0,0xf1,0xff,2,2};assert(!memcmp(f->tx_frame,head,6)&&!f->speed_command_at);
++        f->peri_baud=f->tx_frame[6];f->peri_packets++;f->tx_count=0;return;
++    }
+     assert(f->tx_count<sizeof(f->tx_frame));f->tx_frame[f->tx_count++]=b;
+     if(f->tx_count==(f->tx_frame[0]==1?4u:5u))f->tx_need+=f->tx_frame[0]==1?f->tx_frame[3]:le16(f->tx_frame+3);
+     if(f->tx_count==f->tx_need){if(f->tx_frame[0]==1)controller(f,f->tx_frame,f->tx_count);f->tx_count=0;}
+@@ -131,6 +139,11 @@ static void wait_until(void *c,uint64_t deadline){
+ }
+ static int firmware(void *c,const char *name,const uint8_t **p,size_t *n){
+     struct fixture *f=c;f->firmware_gets++;
++    if(f->variant){
++        if(!strcmp(name,"qca/brhbtfw20.tlv")){*p=f->patch;*n=sizeof(f->patch);return 0;}
++        if(!strcmp(name,"qca/brhbtnv20.bin")){*p=f->nvm;*n=sizeof(f->nvm);return 0;}
++        assert(!strcmp(name,"qca/brhbtnv20.b1234"));return -ENOENT;
++    }
+     if(!strcmp(name,"qca/hmtbtfw20.tlv")){*p=f->patch;*n=sizeof(f->patch);return 0;}
+     if(!strcmp(name,"qca/hmtnv20.bin")){*p=f->nvm;*n=sizeof(f->nvm);return 0;}
+     assert(!strcmp(name,"qca/hmtnv20.b1234"));return -ENOENT;
+@@ -177,6 +190,20 @@ static void speed_settle(void){
+     make(f,3);f->speed_settle=50000000;
+     assert(!boot(f));assert(f->address_written);destroy(f);free(f);
+ }
++/* A board variant (Peach/BRAHMA): its own firmware names, the peripheral baud packet before the
++ * 0xfc48 switch, and no host IBS while the controller stays at 115200. */
++static void variant(void){
++    static const struct qbt_variant peach={"brhbtfw20.tlv","brhbtnv20",true};
++    const uint8_t address[]={2,2,3,4,5,7};
++    struct fixture *f=calloc(1,sizeof(*f));make(f,3);f->variant=true;f->board_specific=true;
++    assert(!qbt_boot_variant(f->q,3200000,address,&peach));
++    assert(f->peri_packets==1&&f->peri_baud==0x11 /* QCA_BAUDRATE_3200000 */&&f->speed==3200000&&f->firmware_gets==3&&f->nvm_edited&&f->address_written&&f->q->ibs);
++    destroy(f);
++    make(f,3);f->variant=true;
++    assert(!qbt_boot_variant(f->q,115200,address,&peach));
++    assert(!f->peri_packets&&!f->speed_command_at&&!f->speed&&f->firmware_gets==2&&f->address_written&&!f->q->ibs);
++    destroy(f);free(f);
++}
+ static void failures(void){
+     struct fixture *f=calloc(1,sizeof(*f));make(f,3);f->failed_opcode=0xfc17;assert(boot(f)==-EIO&&f->q->info.state==3);
+     uint8_t packet[]={1,3,12,0};assert(qbt_transmit(f->q,packet,sizeof(packet))==-ENETDOWN);destroy(f);
+@@ -355,4 +382,4 @@ static void refused_write(void){
+     qbt_get_stats(f->q,&stats);assert(stats.tx_refused==5);
+     destroy(f);free(f);
+ }
+-int main(void){initialization();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts("PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes and bounded discovery trace callbacks");}
++int main(void){initialization();variant();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts("PASS: original Linux WCN7850 setup, board firmware names and peripheral baud, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes and bounded discovery trace callbacks");}

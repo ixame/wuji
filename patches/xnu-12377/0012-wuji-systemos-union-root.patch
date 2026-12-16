@@ -1,0 +1,43 @@
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index 8027993..868c296 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -2095,6 +2095,38 @@ wuji_var_tmpfs_init(proc_t p)
+ 		    pb_rc, cmnt_rc, dsc_rc);
+ 	}
+ 
++	/*
++	 * Official UniXNU union mode (offline-owner-systemos-mount.patch with XNU_OWNER_UNION_SYSTEMOS,
++	 * as UniXNU-sheng runs iPadOS 27): once libignition is skipped, dyld looks for the shared cache
++	 * only under /System/Library/Caches/com.apple.dyld of the root and does not follow
++	 * /System/Cryptexes/OS. Mount SystemOS read-only with MNT_UNION on /: its System/ and usr/ trees
++	 * sit over the sealed root, lookups that miss continue in the root below (lookup_traverse_union),
++	 * and checkdirs() moves rootvnode and the process directories to the union. The volume is
++	 * already mounted twice above; apfs_mount() shares the open device. wuji-union=0 skips this.
++	 */
++	if (wuji_ufs.win[1].valid && wuji_ufs.win[1].blocks > 0) {
++		int union_on = 1, union_rc = ENXIO, union_cache = ENOENT;
++		vnode_t old_root = rootvnode, uvp = NULLVP;
++
++		(void)PE_parse_boot_argn("wuji-union", &union_on, sizeof(union_on));
++		if (union_on) {
++			char devpath[] = "/dev/wujiufs1";
++
++			union_rc = kernel_mount("apfs", NULLVP, NULLVP, "/", devpath, strlen(devpath) + 1,
++			    MNT_RDONLY | MNT_UNION | MNT_DONTBROWSE, KERNEL_MOUNT_NOAUTH, ctx);
++			if (union_rc == 0) {
++				union_cache = vnode_lookup(
++				    "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e", 0, &uvp, ctx);
++				if (uvp != NULLVP) {
++					vnode_put(uvp);
++					uvp = NULLVP;
++				}
++			}
++		}
++		printf("wuji_union: SystemOS on / union=%d rc=%d root %s dyld_cache rc=%d\n",
++		    union_on, union_rc, rootvnode != old_root ? "switched" : "unchanged", union_cache);
++	}
++
+ 	(void)mach_vm_deallocate(get_task_map(current_task()), scratch, PAGE_SIZE);
+ #if DEVELOPMENT || DEBUG
+ 	{

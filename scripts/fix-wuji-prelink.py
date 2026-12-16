@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Post-prelink fixup for iPadOS 27.0.1 (24A446) on wuji:
 1. com.apple.security.sandbox: remap 1 unmapped GOT slot -> _thread_tid
-2. com.apple.filesystems.tmpfs: remap 11 mis-bound vnop_*_desc slots -> new kernel _vnop_*_desc
+2. com.apple.filesystems.tmpfs (when it is prelinked; board.toml no longer selects it): remap 11 mis-bound vnop_*_desc slots -> new
+   kernel _vnop_*_desc
+3. com.apple.filesystems.apfs (prelinked for UniXNU's source storage, 0036): the same 6 descriptors, 28 slots, and
+   the same unmapped GOT slot as sandbox -> _thread_tid
 """
 import os, re, shutil, struct, subprocess, sys
 from pathlib import Path
@@ -84,9 +87,13 @@ def patch_kernel(km: Path):
     entries = parse_fileset_entries(buf)
     sandbox_slots = 0
     tmpfs_vnop_slots = 0
+    apfs_vnop_slots = 0
+    apfs_tid_slots = 0
+    apfs_present = any(name == "com.apple.filesystems.apfs" for name, _, _ in entries)
+    tmpfs_present = any(name == "com.apple.filesystems.tmpfs" for name, _, _ in entries)
 
     for name, _, eoff in entries:
-        if name == "com.apple.security.sandbox":
+        if name in ("com.apple.security.sandbox", "com.apple.filesystems.apfs"):
             for segname, _, _, foff, fsize in entry_segments(buf, eoff):
                 if segname != "__DATA_CONST":
                     continue
@@ -96,8 +103,11 @@ def patch_kernel(km: Path):
                     if (val & 0xFFFFFFFFF) == unmapped_off:
                         new_val = (val & ~0xFFFFFFFFF) | tid_off
                         struct.pack_into("<Q", buf, pos, new_val)
-                        sandbox_slots += 1
-        elif name == "com.apple.filesystems.tmpfs":
+                        if name == "com.apple.security.sandbox":
+                            sandbox_slots += 1
+                        else:
+                            apfs_tid_slots += 1
+        if name in ("com.apple.filesystems.tmpfs", "com.apple.filesystems.apfs"):
             for segname, _, _, foff, fsize in entry_segments(buf, eoff):
                 if segname != "__DATA_CONST":
                     continue
@@ -107,13 +117,20 @@ def patch_kernel(km: Path):
                     if low in vnop_map:
                         new_val = (val & ~0xFFFFFFFFF) | vnop_map[low]
                         struct.pack_into("<Q", buf, pos, new_val)
-                        tmpfs_vnop_slots += 1
+                        if name == "com.apple.filesystems.tmpfs":
+                            tmpfs_vnop_slots += 1
+                        else:
+                            apfs_vnop_slots += 1
 
-    print(f"fix-wuji-prelink: sandbox_slots={sandbox_slots} tmpfs_vnop_slots={tmpfs_vnop_slots}")
+    print(f"fix-wuji-prelink: sandbox_slots={sandbox_slots} tmpfs_vnop_slots={tmpfs_vnop_slots} apfs_vnop_slots={apfs_vnop_slots}")
     if sandbox_slots != 1:
         raise RuntimeError(f"Expected 1 sandbox slot, patched {sandbox_slots}")
-    if tmpfs_vnop_slots != 11:
+    if tmpfs_present and tmpfs_vnop_slots != 11:
         raise RuntimeError(f"Expected 11 tmpfs vnop slots, patched {tmpfs_vnop_slots}")
+    if apfs_present and apfs_tid_slots != 1:
+        raise RuntimeError(f"Expected 1 apfs thread_tid slot, patched {apfs_tid_slots}")
+    if apfs_present and apfs_vnop_slots != 28:
+        raise RuntimeError(f"Expected 28 apfs vnop slots, patched {apfs_vnop_slots}")
     km.write_bytes(buf)
 
 

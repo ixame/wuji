@@ -1,0 +1,26 @@
+{
+  "repository": null,
+  "commit": null,
+  "source": "/vendor/firmware (gen80200_sqe.fw, gen80200_gmu.bin, gen80200_aqe.fw); gen80200_zap.mbn recorded as /odm/firmware",
+  "prefix": "wuji-gpu",
+  "consumer": "scripts/build-wuji-legacy-display-27.py embeds them as wuji_gpu_fw.h (WUJI_GPU_FW)",
+  "files": {
+    "gen80200_aqe.fw": {
+      "bytes": 25880,
+      "sha256": "ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68"
+    },
+    "gen80200_gmu.bin": {
+      "bytes": 112510,
+      "sha256": "95c6774eb42e883a45da2f07192d86cb2ba1aefc7839df3657ab151b67e7cdb1"
+    },
+    "gen80200_sqe.fw": {
+      "bytes": 121172,
+      "sha256": "1f1c7bae8050a9910902ec42b3d741ff3a68bc21114dea966a502ade2a9b606d"
+    },
+    "gen80200_zap.mbn": {
+      "bytes": 12288,
+      "sha256": "b72a056d846f4f1ca52169993d0a42af735864bf2b6bbed059ec7474d231b67b"
+    }
+  },
+  "provenance": "Pulled read-only from the TB324ZC (wuji) stock Android on 2026-12-15. gen80200_sqe.fw and gen80200_aqe.fw equal UniXNU-pudding 6571dfc proprietary-files.txt; gen80200_gmu.bin and gen80200_zap.mbn are this tablet's own. Never committed."
+}

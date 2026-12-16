@@ -1,0 +1,11 @@
+# wuji patches to the Ath12kWifi component (pinned 1846d2d), applied in this order by
+# patches/Ath12kWifi/apply.py to the PREPARED tree out/ath12k-src (-p1, fuzz 0), i.e. after
+# tools/prepare.sh (which ends with the component's own tools/apply-ath12k-patches.py) and
+# before any object is compiled. prepare.sh rebuilds out/ath12k-src from deps/ each run, so
+# apply.py must run after every prepare.sh.
+0001-ath12k-wcn7860-peach.patch
+0002-ath12k-wcn7860-qdss-config.patch
+0003-ath12k-wcn7860-host-cap.patch
+0004-ath12k-awdl-rx-filter-qcc2072-layout.patch
+0005-ath12k-reg-single-pdev-freq-range.patch
+0006-ath12k-dp-rx-purge-incomplete-msdu.patch

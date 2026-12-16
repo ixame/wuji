@@ -1,0 +1,31 @@
+The kernel console leaves the screen to the OS without gc_pause: the video console stops drawing text once
+wuji_console_video_off is set (at the first scanout), and console_write, the log ring and the console mirror keep running.
+kPEDisableScreen sets disableConsoleOutput, which returns from console_write before the mirror; apfs-22..30 lost every
+log line from the first scanout on.
+
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 26b7fa4..c8dcbbb 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1232,10 +1232,21 @@ gc_update_color(int color, boolean_t fore)
+ 	gc_ops.update_color(color, fore);
+ }
+ 
++/*
++ * wuji: set once the OS draws the panel (the first scanout, LegacyDisplaySupport27.cpp). The video console then stops drawing
++ * text and nothing else changes: console_write still runs, so the log ring and console mirror keep every line. gc_pause
++ * (kPEDisableScreen) would also set disableConsoleOutput, which returns from console_write before the mirror, and the boots that
++ * took it lost their logs at the first scanout (apfs-22..30).
++ */
++volatile uint32_t wuji_console_video_off;
++
+ void
+ vcputc_options(char c, __unused bool poll)
+ {
+ 	if (boot_progress_active()) { boot_progress_putc(c); return; }
++	if (__improbable(wuji_console_video_off)) {
++		return;
++	}
+ 	if (gc_initialized && gc_enabled) {
+ 		VCPUTC_LOCK_LOCK();
+ 		if (gc_enabled) {

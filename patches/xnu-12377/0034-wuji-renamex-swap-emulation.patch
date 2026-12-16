@@ -1,0 +1,102 @@
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+index 8cdb314..b3f4f82 100644
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -277,6 +277,12 @@ wuji_strace(struct proc *p, int code, int error, const uint64_t *args)
+ 	if (error == ERESTART || error == EJUSTRETURN || error == EINTR || error == EAGAIN || error == ETIMEDOUT) {
+ 		return;
+ 	}
++	/* Expected answers seen on the 01a758c boot: mkdir of an existing directory, the cross-arch trap, gettid without a
++	 * per-thread identity, csops with a short buffer and close of a closed descriptor. */
++	if (error == EEXIST || code == 38 || code == 286 || ((code == 169 || code == 170) && error == ERANGE) ||
++	    (code == 6 && error == EBADF)) {
++		return;
++	}
+ 	if (wuji_strace_names_count < 0) {
+ 		char list[128] = "containermanagerd,containermanagerd_system,usermanagerd";
+ 		(void)PE_parse_boot_argn("wuji-strace", list, sizeof(list));
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index e9548ab..d880070 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -10446,6 +10446,65 @@ rename(__unused proc_t p, struct rename_args *uap, __unused int32_t *retval)
+ 	           AT_FDCWD, uap->to, UIO_USERSPACE, 0);
+ }
+ 
++/*
++ * wuji bring-up: RENAME_SWAP and RENAME_EXCL on a file system without VNOP_RENAMEX support (the tmpfs that holds
++ * /private/var on wuji, where UniXNU's Data volume is APFS). Foundation's atomic write puts the new bytes in a side file
++ * and swaps it in with renamex_np(RENAME_SWAP); on the 01a758c boot usermanagerd's keybags/persona.kb and
++ * usersession.kb writes failed with ENOTSUP there, so no persona was saved and containermanagerd answered no container.
++ * renameat_internal has already checked the flag's precondition (both exist for SWAP, the target is absent for EXCL)
++ * before the file system refused. EXCL is a plain rename; SWAP is three renames through a temporary name beside the
++ * target (not atomic: a crash between them leaves the temporary name).
++ */
++static int
++wuji_renamex_emulate(struct renameatx_np_args *uap)
++{
++	vfs_context_t ctx = vfs_context_current();
++	u_int keep = uap->flags & (RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH);
++	if (!(uap->flags & RENAME_SWAP)) {
++		return renameat_internal(ctx, uap->fromfd, uap->from, uap->tofd, uap->to, UIO_USERSPACE, keep);
++	}
++	char *from = zalloc(ZV_NAMEI);
++	char *to = zalloc(ZV_NAMEI);
++	char *side = zalloc(ZV_NAMEI);
++	from[0] = to[0] = side[0] = '\0';
++	size_t len = 0;
++	int error = copyinstr(uap->from, from, MAXPATHLEN, &len);
++	if (error == 0) {
++		error = copyinstr(uap->to, to, MAXPATHLEN, &len);
++	}
++	if (error == 0) {
++		static SInt32 serial;
++		int n = snprintf(side, MAXPATHLEN, "%s.wuji-swap.%d.%d", to, proc_getpid(vfs_context_proc(ctx)),
++		    (int)OSIncrementAtomic(&serial));
++		if (n <= 0 || n >= MAXPATHLEN) {
++			error = ENAMETOOLONG;
++		}
++	}
++	if (error == 0) {
++		/* target -> side, source -> target, side -> source */
++		error = renameat_internal(ctx, uap->tofd, CAST_USER_ADDR_T(to), uap->tofd, CAST_USER_ADDR_T(side), UIO_SYSSPACE, keep);
++		if (error == 0) {
++			error = renameat_internal(ctx, uap->fromfd, CAST_USER_ADDR_T(from), uap->tofd, CAST_USER_ADDR_T(to),
++			    UIO_SYSSPACE, keep);
++			if (error != 0) {
++				(void)renameat_internal(ctx, uap->tofd, CAST_USER_ADDR_T(side), uap->tofd, CAST_USER_ADDR_T(to),
++				    UIO_SYSSPACE, keep);
++			} else {
++				error = renameat_internal(ctx, uap->tofd, CAST_USER_ADDR_T(side), uap->fromfd, CAST_USER_ADDR_T(from),
++				    UIO_SYSSPACE, keep);
++			}
++		}
++	}
++	static int reported;
++	if (reported++ < 8) {
++		printf("wuji-renamex: swap %s -> %s emulated: %d\n", from, to, error);
++	}
++	zfree(ZV_NAMEI, from);
++	zfree(ZV_NAMEI, to);
++	zfree(ZV_NAMEI, side);
++	return error;
++}
++
+ int
+ renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t *retval)
+ {
+@@ -10457,8 +10516,12 @@ renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t
+ 		return EINVAL;
+ 	}
+ 
+-	return renameat_internal(vfs_context_current(), uap->fromfd, uap->from,
+-	           uap->tofd, uap->to, UIO_USERSPACE, uap->flags);
++	int error = renameat_internal(vfs_context_current(), uap->fromfd, uap->from,
++	    uap->tofd, uap->to, UIO_USERSPACE, uap->flags);
++	if (error == ENOTSUP && (uap->flags & (RENAME_EXCL | RENAME_SWAP))) {
++		error = wuji_renamex_emulate(uap);
++	}
++	return error;
+ }
+ 
+ int

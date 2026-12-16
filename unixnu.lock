@@ -1,5 +1,8 @@
 # Resolved git sources, written by "unixnu fetch". Local sources are never recorded.
 
+[source."Ath12kWifi"]
+commit = "1846d2db2bc0adba9ce5a3de7283a958544ef94c"
+
 [source."AvailabilityVersions"]
 commit = "149b1777f3e8c2133042d8e188f72e3adf6a7110"
 
@@ -8,6 +11,12 @@ commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
 
 [source."IOStorageFamily"]
 commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
+
+[source."ShengUfs"]
+commit = "8f7ea0f20edef952a62233275c2e1ac659f281e2"
+
+[source."Sm8550Platform"]
+commit = "a9f45dc60c035084b95463781538380f4c3606c9"
 
 [source."corecrypto-2023"]
 commit = "11fba65b12d8830630e248dfa8344caf8b065f26"

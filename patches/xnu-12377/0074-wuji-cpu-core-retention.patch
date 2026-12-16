@@ -1,0 +1,300 @@
+wuji P6 step 1 (b11): the DT's core "ret" state in place of WFI on cpus 1-5, opt-in by wuji-f 0x400000.
+
+data-a-live 0215 ran pandora_idle_wfi in place of WFI in cpu_idle on the same SoC (SM8850, PSCI 1.1, CPU_SUSPEND features
+0x3; PLAN.md:462, no refusal, little cores 10-20 ms per entry). wuji's 0011 copied osfmk/arm/wuji_cpu_idle.c but not the
+osfmk/arm64/cpu.c hunk, so every "PANDORA IDLE" line read zero and the start line "core retention on" was false. This
+patch adds the hunk and rewrites the 0215 block:
+
+- wuji-f bit 0x400000 (WUJI_F_CPU_RETENTION) turns it on; unset = WFI as before (the command line is full; 0215's
+  pandora_idle= still overrides if ever given). The start line prints the real mode and the mask.
+- cpus 1-5 only (PIDLE_MASK 0x3e): cluster 0 without the boot CPU, which takes the device SPIs, runs the logging and
+  the Gunyah watchdog ping, and is the safety net (UniXNU-aston's boot-core rule; never widen the mask to cpu0
+  without new evidence). The big cores are left out (data-a-live: 0.1 ms per entry there).
+- state DT "ret" CPU_SUSPEND(0x4), bit 30 clear: a standby state (no entry point, no context loss), entered only
+  when the CPU's next timer pop is at least min-residency away (560 us cluster 0, 686 us cluster 1).
+- per CPU counters on 128-byte lines: entries, time, WFIs, near (timer too close), short (< min-residency), late
+  wake-ups (> 1 ms after the timer) for retention and, as the baseline, for WFI, the latest late retention wake-up.
+  A second line each governor line: "PANDORA IDLE: near short late-ret late-wfi max-late-us: ... | late stops N".
+- stop rules: three retention wake-ups more than 50 ms after the timer (UniXNU-aston) or 8 refusals (0215): WFI from
+  then on, for every CPU.
+- PIDLE_NO_POP (EndOfAllTime) checks are a no-op in practice (rtcPop is capped at DECREMENTER_MAX once a timer is
+  armed) and are kept as a harmless guard.
+- PSCI_FEATURES(CPU_SUSPEND) labels fixed: bit 0 OS-initiated mode, bit 1 extended state ids (Linux, pudding ArmCpu).
+- 0039's stall report adds ret=1 for a CPU inside CPU_SUSPEND.
+- new formats live in __DATA_CONST (as wuji_cpu.c's CPU_LOG): wuji_cpu_idle.o __cstring 652 -> 236 bytes.
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -74,6 +74,7 @@
+ #include <libkern/section_keywords.h>
+ 
+ extern boolean_t        idle_enable;
++extern void pandora_idle_wfi(unsigned cpu, uint64_t pop);   /* osfmk/arm/wuji_cpu_idle.c (0215, 0074) */
+ extern uint64_t         wake_abstime;
+ 
+ #if WITH_CLASSIC_S2R
+@@ -628,7 +629,9 @@
+ 		typhoon_prepare_for_wfi();
+ #endif
+ 		__builtin_arm_dsb(DSB_SY);
+-#if HAS_RETENTION_STATE
++#if 1 /* wuji SM8850 (0074, data-a-live 0215): the DT's core "ret" state when the next timer is far enough, else WFI */
++		pandora_idle_wfi(cpu_data_ptr->cpu_number, cpu_data_ptr->rtcPop);
++#elif HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
+ #else
+ 		__builtin_arm_wfi();
+diff --git a/osfmk/arm/wuji_cpu_idle.c b/osfmk/arm/wuji_cpu_idle.c
+--- a/osfmk/arm/wuji_cpu_idle.c
++++ b/osfmk/arm/wuji_cpu_idle.c
+@@ -56,23 +56,49 @@
+ /*
+  * Patch 0215: the cores' idle state. The phone's DT (idle-states, entry-method "psci") gives each core one
+  * state, "ret": medium-cluster0-c4 for cpu 0-5 and large-cluster1-c4 for cpu 6-7, arm,psci-suspend-param 0x4
+- * (PSCI's original format, bit 16 clear: a standby state, the core keeps its context), no local-timer-stop
+- * (the timer keeps running), min-residency 560 us (0x230) and 686 us (0x2ae). Linux cpuidle-psci enters it as
+- * CPU_SUSPEND(0x4) with no entry point and its governors choose it when the next wake-up is at least that far
+- * off. Here cpu_idle (osfmk/arm64/cpu.c) calls pandora_idle_wfi in place of WFI, as Apple's chips call
+- * arm64_retention_wfi there: it takes "ret" when the CPU's next timer pop is at least min-residency away and
+- * WFI otherwise; an interrupt ends either. The cluster and system states (ret-pll-off 0x1000054, apps-pc
+- * 0x200c354) need PSCI's OS-initiated mode and are not used yet. Boot-arg pandora_idle=0: WFI only, as before.
+- * Until pandora_idle_start runs (bsd/dev/pandora_cpu.c, 3 s after boot) every idle is WFI.
++ * (bit 30 clear in the extended format this firmware uses, PSCI_FEATURES(CPU_SUSPEND) bit 1: a standby state,
++ * the core keeps its context), no local-timer-stop (the timer keeps running), min-residency 560 us (0x230) and
++ * 686 us (0x2ae). Linux cpuidle-psci enters it as CPU_SUSPEND(0x4) with no entry point and its governors choose
++ * it when the next wake-up is at least that far off. Here cpu_idle (osfmk/arm64/cpu.c) calls pandora_idle_wfi in
++ * place of WFI, as Apple's chips call arm64_retention_wfi there: it takes "ret" when the CPU's next timer pop is
++ * at least min-residency away and WFI otherwise; an interrupt ends either. The cluster and system states
++ * (ret-pll-off 0x1000054, apps-pc 0x200c354) need PSCI's OS-initiated mode and are not used yet.
++ * Until pandora_idle_start runs (bsd/dev/wuji_cpu.c, 3 s after boot) every idle is WFI.
++ *
++ * 0074 (wuji P6): data-a-live ran 0215 on all 8 cores of the same SoC (no refusal; little cores 10-20 ms per
++ * entry, big cores 0.1 ms). wuji takes it opt-in: wuji-f bit 0x400000 (WUJI_F_CPU_RETENTION), cpus 1-5 only
++ * (cluster 0 without the boot CPU, which takes the device interrupts; the big cores woke after 0.1 ms there).
++ * Per CPU, on a cache line of its own: entries, time, WFIs, opportunities lost to a near timer, entries shorter
++ * than min-residency, wake-ups more than 1 ms after the timer (for WFI too, as the baseline). Three retention
++ * wake-ups more than 50 ms after the timer (UniXNU-aston's rule) or 8 refusals: WFI from then on.
+  */
+ 
+-#define PIDLE_CPUS      8
+-#define PIDLE_STATE_RET 0x4u
++#define PIDLE_CPUS              8
++#define PIDLE_STATE_RET         0x4u
++#define WUJI_F_CPU_RETENTION    0x00400000u   /* b11 P6: core "ret" on the cpus of PIDLE_MASK */
++#define PIDLE_MASK              0x3eu         /* cpus 1-5 */
++/*
++ * EndOfAllTime. A no-op in practice, kept as a harmless guard: only CPU init (rtclock_init, cpu_data_init) stores it in
++ * rtcPop; every setPop after that goes through deadline_to_decrementer, which caps at DECREMENTER_MAX, so rtcPop is at
++ * most now + ~89 s once the CPU has armed its first timer, long before pandora_idle_start (3 s).
++ */
++#define PIDLE_NO_POP            0xFFFFFFFFFFFFFFFFULL
++/* Formats in __DATA_CONST, as wuji_cpu.c's CPU_LOG: the kernel's __TEXT has to fit a hole of the original __PRELINK_TEXT. */
++#define PIDLE_FMT(name, text)   static const char name[] __attribute__((section("__DATA_CONST,__const"))) = text
+ 
++struct pidle_cpu {
++	uint64_t ret, ret_time, wfi, near, shortr, late_ret, late_wfi, fail;
++	uint64_t late_max;                     /* mach time, retention only */
++	uint32_t in_ret;                       /* 1 between CPU_SUSPEND and its return (stall report) */
++} __attribute__((aligned(128)));
++
++static struct pidle_cpu pidle_cpu[PIDLE_CPUS];
+ static uint64_t pidle_res[2];          /* min-residency in mach time: [0] cpu 0-5, [1] cpu 6-7 */
++static uint64_t pidle_late, pidle_stop_late;   /* 1 ms, 50 ms in mach time */
++static uint32_t pidle_mask;
++static uint32_t pidle_late_stops;
+ static int pidle_mode;                 /* 0 = WFI, 1 = core retention */
+ static int32_t pidle_error;            /* the last PSCI error */
+-static uint64_t pidle_ret[PIDLE_CPUS], pidle_ret_time[PIDLE_CPUS], pidle_wfi[PIDLE_CPUS], pidle_fail[PIDLE_CPUS];
+ 
+ /* SMCCC 1.0 as SweetCPU's CPU_ON: x0 is the signed PSCI result; x1-x17 do not survive. */
+ static int32_t
+@@ -90,8 +116,9 @@
+ 
+ /*
+  * 0220: what the firmware's PSCI offers, asked as Linux's psci_probe and cpuidle-psci-domain ask it, before the cluster
+- * and system states (they need OS-initiated mode): the version, CPU_SUSPEND's feature flags (bit 1 OS-initiated mode,
+- * bit 0 the extended state id format), and whether SET_SUSPEND_MODE and STAT_RESIDENCY exist. Nothing is changed.
++ * and system states (they need OS-initiated mode): the version, CPU_SUSPEND's feature flags (bit 0 OS-initiated mode,
++ * bit 1 the extended state id format: Linux PSCI_1_0_OS_INITIATED, PSCI_1_0_FEATURES_CPU_SUSPEND_PF_MASK), and whether
++ * SET_SUSPEND_MODE and STAT_RESIDENCY exist. Nothing is changed.
+  */
+ static int32_t
+ pidle_psci(uint64_t fn, uint64_t arg)
+@@ -113,74 +140,131 @@
+ 	const int32_t suspend = pidle_psci(0x8400000au, 0xc4000001u);              /* PSCI_FEATURES(CPU_SUSPEND) */
+ 	const int32_t set_mode = pidle_psci(0x8400000au, 0x8400000fu);             /* PSCI_FEATURES(SET_SUSPEND_MODE) */
+ 	const int32_t residency = pidle_psci(0x8400000au, 0xc4000010u);            /* PSCI_FEATURES(STAT_RESIDENCY) */
+-	printf("PANDORA IDLE: PSCI %u.%u; CPU_SUSPEND features %#x (OS-initiated mode %s, extended state ids %s); "
+-	    "SET_SUSPEND_MODE %d, STAT_RESIDENCY %d\n", version >> 16, version & 0xffff, (uint32_t)suspend,
+-	    suspend >= 0 && (suspend & 2) ? "yes" : "no", suspend >= 0 && (suspend & 1) ? "yes" : "no", set_mode, residency);
++	PIDLE_FMT(fmt, "PANDORA IDLE: PSCI %u.%u; CPU_SUSPEND features %#x (OS-initiated mode %s, extended state ids %s); "
++	    "SET_SUSPEND_MODE %d, STAT_RESIDENCY %d\n");
++	printf(fmt, version >> 16, version & 0xffff, (uint32_t)suspend,
++	    suspend >= 0 && (suspend & 1) ? "yes" : "no", suspend >= 0 && (suspend & 2) ? "yes" : "no", set_mode, residency);
+ }
+ 
+ void pandora_idle_start(void);
+ void
+ pandora_idle_start(void)
+ {
+-	int mode = 1;
++	uint32_t f = 0;
+ 	pidle_psci_probe();
+-	PE_parse_boot_argn("pandora_idle", &mode, sizeof(mode));
++	(void)PE_parse_boot_argn("wuji-f", &f, sizeof(f));
++	int mode = (f & WUJI_F_CPU_RETENTION) ? 1 : 0;
++	PE_parse_boot_argn("pandora_idle", &mode, sizeof(mode));   /* 0215's override, if ever given */
+ 	nanoseconds_to_absolutetime(560 * 1000ull, &pidle_res[0]);
+ 	nanoseconds_to_absolutetime(686 * 1000ull, &pidle_res[1]);
++	nanoseconds_to_absolutetime(1000 * 1000ull, &pidle_late);
++	nanoseconds_to_absolutetime(50 * 1000 * 1000ull, &pidle_stop_late);
++	pidle_mask = PIDLE_MASK;
+ 	__atomic_store_n(&pidle_mode, mode == 1, __ATOMIC_RELEASE);
+-	printf("PANDORA IDLE: %s (DT \"ret\" 0x%x when the next timer is at least 560 us / 686 us away)\n",
+-	    mode == 1 ? "core retention on" : "WFI only", PIDLE_STATE_RET);
++	PIDLE_FMT(fmt, "PANDORA IDLE: %s (wuji-f 0x%x; DT \"ret\" 0x%x on cpus mask 0x%x when the next timer is at least 560 us / "
++	    "686 us away)\n");
++	PIDLE_FMT(on, "core retention on");
++	PIDLE_FMT(off, "WFI only");
++	printf(fmt, mode == 1 ? on : off, WUJI_F_CPU_RETENTION, PIDLE_STATE_RET, PIDLE_MASK);
+ }
+ 
+-/* In place of WFI, interrupts masked, the CPU's next timer pop at POP (mach time). */
++/* In place of WFI, interrupts masked, the CPU's next timer pop at POP (mach time, EndOfAllTime when none). */
+ void pandora_idle_wfi(unsigned cpu, uint64_t pop);
+ void
+ pandora_idle_wfi(unsigned cpu, uint64_t pop)
+ {
+-	if (cpu < PIDLE_CPUS && __atomic_load_n(&pidle_mode, __ATOMIC_ACQUIRE) == 1) {
++	if (cpu >= PIDLE_CPUS) {
++		__builtin_arm_wfi();
++		return;
++	}
++	struct pidle_cpu *pc = &pidle_cpu[cpu];
++	if (__atomic_load_n(&pidle_mode, __ATOMIC_ACQUIRE) == 1 && (pidle_mask & (1u << cpu))) {
+ 		const uint64_t now = mach_absolute_time();
+ 		const unsigned big = ((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 0xff) != 0;   /* Aff2 1: cpu 6-7 */
+ 		if (pop > now && pop - now >= pidle_res[big]) {
++			pc->in_ret = 1;
+ 			const int32_t r = pidle_cpu_suspend(PIDLE_STATE_RET);
++			const uint64_t back = mach_absolute_time();
++			pc->in_ret = 0;
+ 			if (r == 0) {
+-				pidle_ret[cpu]++;
+-				pidle_ret_time[cpu] += mach_absolute_time() - now;
++				pc->ret++;
++				pc->ret_time += back - now;
++				if (back - now < pidle_res[big]) {
++					pc->shortr++;
++				}
++				if (pop != PIDLE_NO_POP && back > pop + pidle_late) {
++					pc->late_ret++;
++					if (back - pop > pc->late_max) {
++						pc->late_max = back - pop;
++					}
++					if (back - pop > pidle_stop_late &&
++					    __atomic_add_fetch(&pidle_late_stops, 1u, __ATOMIC_RELAXED) >= 3) {
++						__atomic_store_n(&pidle_mode, 0, __ATOMIC_RELAXED);   /* the timer did not wake it: WFI */
++					}
++				}
+ 				return;
+ 			}
+ 			pidle_error = r;
+-			if (++pidle_fail[cpu] >= 8) {
++			if (++pc->fail >= 8) {
+ 				__atomic_store_n(&pidle_mode, 0, __ATOMIC_RELAXED);   /* refused: WFI from now on */
+ 			}
++		} else {
++			pc->near++;
+ 		}
+ 	}
+-	if (cpu < PIDLE_CPUS) {
+-		pidle_wfi[cpu]++;
+-	}
++	pc->wfi++;
+ 	__builtin_arm_wfi();
++	if (pidle_late != 0 && pop != PIDLE_NO_POP && mach_absolute_time() > pop + pidle_late) {
++		pc->late_wfi++;
++	}
+ }
+ 
+-/* Since the last call, per CPU: retention entries with their average length, WFIs, refusals. */
++/*
++ * Since the last call, per CPU: retention entries with their average length, WFIs, refusals; then near / short / late
++ * (retention) / late (WFI) and the latest retention wake-up after its timer.
++ */
+ void pandora_idle_log(void);
+ void
+ pandora_idle_log(void)
+ {
+-	static uint64_t shown_ret[PIDLE_CPUS], shown_time[PIDLE_CPUS], shown_wfi[PIDLE_CPUS];
+-	char line[384];
+-	int at = 0;
+-	for (unsigned c = 0; c < PIDLE_CPUS && at < (int)sizeof(line); c++) {
+-		const uint64_t ret = pidle_ret[c] - shown_ret[c], wfi = pidle_wfi[c] - shown_wfi[c];
+-		uint64_t ns = 0;
+-		absolutetime_to_nanoseconds(pidle_ret_time[c] - shown_time[c], &ns);
+-		shown_ret[c] += ret;
+-		shown_wfi[c] += wfi;
+-		shown_time[c] = pidle_ret_time[c];
+-		at += snprintf(line + at, sizeof(line) - at, " %u: %llu x %llu us / %llu", c, ret, ret ? ns / 1000 / ret : 0, wfi);
++	static struct {
++		uint64_t ret, time, wfi, near, shortr, late_ret, late_wfi;
++	} shown[PIDLE_CPUS];
++	PIDLE_FMT(fmt_cpu, " %u: %llu x %llu us / %llu");
++	PIDLE_FMT(fmt_more, " %u: %llu %llu %llu %llu %llu");
++	PIDLE_FMT(fmt_line, "PANDORA IDLE: ret x average / wfi:%s | mode %d, refused %llu (last %d)\n");
++	PIDLE_FMT(fmt_late, "PANDORA IDLE: near short late-ret late-wfi max-late-us:%s | late stops %u\n");
++	char line[384], more[384];
++	int at = 0, mat = 0;
++	uint64_t fail = 0;
++	for (unsigned c = 0; c < PIDLE_CPUS; c++) {
++		const struct pidle_cpu *pc = &pidle_cpu[c];
++		const uint64_t ret = pc->ret - shown[c].ret, wfi = pc->wfi - shown[c].wfi;
++		const uint64_t near = pc->near - shown[c].near, shortr = pc->shortr - shown[c].shortr;
++		const uint64_t lr = pc->late_ret - shown[c].late_ret, lw = pc->late_wfi - shown[c].late_wfi;
++		const uint64_t time = pc->ret_time;
++		uint64_t ns = 0, late_ns = 0;
++		absolutetime_to_nanoseconds(time - shown[c].time, &ns);
++		absolutetime_to_nanoseconds(pc->late_max, &late_ns);
++		shown[c].ret += ret;
++		shown[c].wfi += wfi;
++		shown[c].near += near;
++		shown[c].shortr += shortr;
++		shown[c].late_ret += lr;
++		shown[c].late_wfi += lw;
++		shown[c].time = time;
++		fail += pc->fail;
++		if (at < (int)sizeof(line)) {
++			at += snprintf(line + at, sizeof(line) - at, fmt_cpu, c, ret, ret ? ns / 1000 / ret : 0, wfi);
++		}
++		if (mat < (int)sizeof(more)) {
++			mat += snprintf(more + mat, sizeof(more) - mat, fmt_more, c, near, shortr, lr, lw,
++			    late_ns / 1000);
++		}
+ 	}
+-	printf("PANDORA IDLE: ret x average / wfi:%s | mode %d, refused %llu (last %d)\n", line, pidle_mode,
+-	    pidle_fail[0] + pidle_fail[1] + pidle_fail[2] + pidle_fail[3] + pidle_fail[4] + pidle_fail[5] + pidle_fail[6] +
+-	    pidle_fail[7], pidle_error);
++	printf(fmt_line, line, pidle_mode, fail, pidle_error);
++	printf(fmt_late, more, pidle_late_stops);
+ }
+-
+ /*
+  * 0039: every CPU's state for the stall report (bsd/dev/wuji_ufs.c wuji_stall_poll), which runs from the UFS read path so that
+  * it needs no timer: the thread it runs, whether that is its idle thread, its next timer deadline against now, and its
+@@ -205,9 +289,11 @@
+ 		processor_t pr = cpu_to_processor((int)i);
+ 		const bool idle = th != THREAD_NULL && pr != PROCESSOR_NULL && th == pr->idle_thread;
+ 		int64_t due = (int64_t)(cd->rtclock_timer.deadline - now);
+-		at += (size_t)snprintf(out + at, size - at, " [%u %s tid=%llu run=%d due=%lldus irq=%llu ipi=%llu tmr=%llu sig=0x%x]",
++		PIDLE_FMT(fmt, " [%u %s tid=%llu run=%d due=%lldus irq=%llu ipi=%llu tmr=%llu sig=0x%x ret=%u]");
++		at += (size_t)snprintf(out + at, size - at, fmt,
+ 		    i, idle ? "idle" : "busy", th ? thread_tid(th) : 0ULL, cd->cpu_running ? 1 : 0, due / 24,
+-		    cd->cpu_stat.irq_ex_cnt, cd->cpu_stat.ipi_cnt, cd->cpu_stat.timer_cnt, (unsigned)cd->cpu_signal);
++		    cd->cpu_stat.irq_ex_cnt, cd->cpu_stat.ipi_cnt, cd->cpu_stat.timer_cnt, (unsigned)cd->cpu_signal,
++		    i < PIDLE_CPUS ? pidle_cpu[i].in_ret : 0u);
+ 	}
+ }
+ 

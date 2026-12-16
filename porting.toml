@@ -1,189 +1,736 @@
 schema_version = 1
 
 [device]
-name = "example"
-soc = "SM8550"
-os_profile = "ipados-17.7.11-21H461"
-summary = "Device template. Complete each area with board-specific inputs and evidence."
+name = "wuji"
+soc = "SM8850"
+os_profile = "ipados-27.0.1-24A446"
+summary = "Lenovo Legion Y700 AI Infinite 5G (TB324ZC, SM8850-AC). RAM-booted on the device: Mu-Silicium UEFI and DarwinBoot, 8-core SMP, 4.58 GiB managed memory, zero-wipe UFS root with APFS and Cryptex, GOP display and /sbin/launchd. The cb97792 build (libignition skip, CPU frequency) has been booted and awaits its screen result."
 
 [[area]]
 id = "configuration"
-status = "planned"
-components = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
-paths = ["board.toml", "feeds.toml", "configs/**", ".gitmodules", ".github/**", ".gitignore"]
-inputs = ["Identify the configuration hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for configuration."]
-procedure = ["Follow the configuration stage in the porting guide and record the actual commands."]
-findings = ["Collect the first configuration observation, its cause when established, and the resulting implementation decision."]
-completion = ["All source pins resolve; every selected component has a record; status shows the intended overrides and patch order."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required configuration inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["ArmDTPlatform"]
+paths = ["board.toml", "feeds.toml", "unixnu.lock", "configs/**", ".github/**", ".gitignore", "local.toml.example"]
+inputs = [
+  "SoC feed sm8850 from https://github.com/Sunshineix/UniXNU-sm8850-common at 01dc053d5bc4a8590b4f66a65761bbb998de8066; UniXNU has no official SM8850 common repository.",
+  "unixnu.lock records the iPadOS 27 sources resolved by unixnu fetch: xnu ac9718fb1af618d5ce8678d0dc6e8a58f252216f (xnu-12377.121.6), mu_basecore cfb93724a06ff86ff5ba971413368a7809ee42a5.",
+  "Firmware checkout uefi-wuji: the uefi-wuji branch of this repository, mirrored by the private ixame/uefi-wuji repository (acca9386f8ca6a9c3e485483a154439b5398ba30).",
+  "Reference repositories: UniXNU-sheng for iPadOS 27; UniXNU-pudding and data-a-live for SM8850 (Canoe).",
+]
+configuration = [
+  "board.toml [board]: name = wuji, soc = SM8850, soc_source = sm8850, os_profile = ipados-27.0.1-24A446, kit = wuji.",
+  "board.toml [components].include = ArmDTPlatform, ArmCpu, XnuPrelink, DarwinBoot, GopFramebuffer, AppleKeyStoreState.",
+  "Default kernel: defconfig wuji_ipados27_defconfig with arch common.config, soc sm8850.config and os ipados.config fragments.",
+  "Patch order: arch:patches/xnu/series, device:patches/xnu-12377/pre-os-series, os:patches/xnu/series, device:patches/xnu-12377/series (99 patches on xnu-12377.121.6; the device series ends with 0018).",
+  "Fallback profile ipados-17.7.11-21H461 via [os_overrides]: wuji_ipados17_defconfig, ADT chip_id 207, SoftwareAES added, 64 MiB payload.",
+  "The package workflow pins UniXNU to 46e733132a52b16fb92f12802cfbe244814e6f2b.",
+]
+procedure = [
+  "python3 ../UniXNU/unixnu fetch -D . --os ipados-27.0.1-24A446",
+  "scripts/package.sh --check --os ipados-27.0.1-24A446",
+  "Run Actions, package, os = 27 on the macos-26 runner with the UNIXNU_UNIQUE_CHIP_ID secret set.",
+]
+findings = [
+  "board.toml adds wuji-autoreset=300 (0035): every boot resets itself after 300 s, 10 s after a crash-loop snapshot or 5 s after a reboot request, and comes back to Android with its console in /data/unixnu/wuji-log.img; scripts/wuji-cycle.sh runs that cycle from the Mac.",
+  "xnu-12377 for arm64e needs Apple Clang (__ptrauth authenticates-null-values), so the iPadOS 27 profile builds on macOS; the iPadOS 17 arm64 profile also builds on Linux.",
+  "On a macOS host the kernel step needs Xcode as the developer directory: the Command Line Tools have no iPhoneOS platform, migcom or iig, and build-firehose.sh needs xcodebuild -runFirstLaunch to have completed. With Xcode 27.2 the kernel step at cb97792 completes locally.",
+  "The private firmware repository cannot be checked out with the default token, so the workflow defaults to the same-repository uefi-wuji branch and accepts uefi_repo with UEFI_REPO_TOKEN.",
+  "The repository is public so the package workflow runs on the free macos-26 runner; caching the RELEASE fileset reference and a shallow firmware checkout cut a run from about 24 to 12 minutes.",
+  "The package workflow pins UniXNU to 46e733132a52b16fb92f12802cfbe244814e6f2b, the main revision used by every package run from 8a3ed37 to cb97792, so upstream changes are adopted deliberately.",
+  "unixnu fetch rewrites unixnu.lock for the selected OS profile; cc7e906 records the iPadOS 27 resolution in place of the iPadOS 17 one.",
+  "The package workflow keys the RELEASE reference cache on the arch, OS, UniXNU and wuji xnu-12377 patches, so a patch change no longer restores a reference under the same key.",
+  "[adt.defaults.u32] kern.maxvnodes = 32768: the 4021aaa boot reached userspace (daemons, Apple logo) and then looped on vnode: table is full (1024 desired) with memorystatus killing daemons for vnode-limit; UniXNU-sheng sets the same value.",
+  "[components] adds SoftwareAES and [kernel] archives component:SoftwareAES before build-wuji-legacy-display-27.py, as UniXNU-sheng's macOS profile does.",
+  "board.toml no longer sets [adt.chosen.u32] ephemeral-storage (shared-iPad storage paths; see storage, 0031).",
+  "board.toml kernel_args set wuji-ufs-dma=3 (map the 128 KiB UFS buffer into the firmware SMMU context, see storage); earlier wuji-ufs-dma=1 (128 KiB UFS data only where the firmware SMMU context maps it one to one, see storage).",
+  "board.toml kernel_args add smp=1, armcpu-spi-ipi=1, armcpu-ipi-clearpend=1 and wuji-clear-sigp=1, without armcpu-self-ipi (see cpu); the payload changes without a kernel rebuild.",
+  "Feature gates: the kernel command line is full and wuji's XNU does not read PE_builtin_boot_args, so board features are bits of one argument, wuji-f (defines in package/*.h and the device patches; a bit freed by a removed out-of-tree set is reused only after a grep shows no reader), instead of the official per-feature arguments. Mapping to the official names: 0x1 USB serial console (QcomXnuUsbDebug-style CDC ACM), 0x100 XDCI with Apple's USB stack (usb=), 0x2 Wi-Fi milestones (wifi=), 0x10000/0x20000 Wi-Fi survey-only/own SMMU context and SBL, 0x4 audio (audio=), 0x400 tone, 0x40000 audio look mode, 0x8 display survey and 0x80000 DPU scanout (dpu=, dpu-scanout=), 0x20 panel standby (disp-standby=2), 0x40 sensors, 0x80 Bluetooth (bluetooth=1), 0x8000 read-only UI census, 0x2000000 WUJI_F_CPU_STATIC_FLOOR (0056, perf B1: turns the activity-following CPU floors off and restores the static floors 11 / 8 with no touch boost; unset by default; the former sleep sub-bit WUJI_F_SLEEP_NO_SLEEP_IN, which left the tree with the sleep test, and no other code reads it), 0x1000000 WUJI_F_AUDIO_SPEAKERS (b10: the audio service with the speakers and no boot tone; clear = dry; the sleep test's former dry-run bit), 0x40000000 WUJI_F_WIFI_POLL_1MS (b10 P7 off switch, unset) and 0x80000000 WUJI_F_GPU_BW_LOW (b10 P8 off switch, unset); both were GPU experiment bits of another worktree and nothing in this tree read them. b11 (bit map checked by grep over package/*.h, every wuji-f reader and the device patches): 0x400000 WUJI_F_CPU_RETENTION (0074, P6 core retention on cpus 1-5; unset = WFI as before), 0x800000 WUJI_F_THERMAL_LEVEL (package/WujiThermalLevel.h, the thermal pressure level for thermalmonitord), 0x20000000 WUJI_F_APPSYNC (b11b, patches 0075/0076: UniXNU-sheng's AppSync runtime mounts and user-app trust; replaces sheng's appsync=1) and 0x10000000 reserved for the microphone; 0x8000000 stays free (the low-battery guard needs no bit) and 0x10 is kept back. gpu-hyper (package/WujiGpu.c, grep over package/*.h, every wuji-f reader and the device patches showed neither bit read): 0x10 WUJI_F_GPU_GOV (the GPU's own former DCVS bit: governor without pandora_gpu_perf, step test with it) and 0x8000000 WUJI_F_GPU_LEGACY_TABLE (rollback to the 18+off GX / 4+off GMU table and the old behaviour). The word now has no free bit: 0x200, 0x1000, 0x10000 and 0x8000 are still read (XDCI dry run, USB audit, Wi-Fi survey, UI census), so the next feature needs a second word. Like b10's, these were bits of the out-of-tree realign-gpu DCVS set (wuji-wifi WujiGpuPerf.h: 0x400000 GPU_NO_SERIAL, 0x800000 GPU_NO_FAST, 0x8000000 GPU_NO_IRQ, 0x10000000 GPU_DCVS), which must move to other bits if it is ever revived. With them the word is nearly full: the next feature needs a reclaimed investigation bit (0x200, 0x1000, 0x10000, 0x8000) or a second word. Patch numbers: 0074 P6 core retention, 0075 and 0076 reserved for sheng's AppSync runtime and user trust, 0077 the thermal look's cache. A fallback value is the current word OR the bit (0x52200af | 0x40000000 = 0x452200af, | 0x80000000 = 0x852200af). backlight and disp-standby default on in code. The f4c38b8 test set is wuji-f=0x000a1 (USB console, standby, Bluetooth).",
+]
+completion = [
+  "unixnu fetch resolves every source pin and scripts/package.sh --check passes for ipados-27.0.1-24A446.",
+  "The package workflow uploads boot.img, kernel.macho and package.manifest.json for os = 27.",
+]
+limits = [
+  "The SM8850 SoC feed is a community repository outside the UniXNU organization.",
+  "unixnu.lock reflects the last fetched profile; an iPadOS 17 fetch rewrites it.",
+]
+next_action = [
+  "Advance the UniXNU pin only together with a green package run, and record the new revision here.",
+]
+evidence = [
+  { kind = "source", reference = "board.toml", result = "Board identity, component selection, kernel inputs and OS overrides." },
+  { kind = "source", reference = "feeds.toml", result = "SM8850 SoC feed pin." },
+  { kind = "source", reference = "unixnu.lock", result = "Resolved iPadOS 27 source pins." },
+  { kind = "source", reference = ".github/workflows/package.yml", result = "Pinned UniXNU checkout and cached CI build." },
+]
 
 [[area]]
 id = "firmware"
-status = "planned"
-components = []
-paths = ["proprietary-files.txt", "scripts/extract-files.py", "scripts/gen-touch-firmware.py"]
-inputs = ["Identify the firmware and boot hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for firmware and boot."]
-procedure = ["Follow the firmware and boot stage in the porting guide and record the actual commands."]
-findings = ["Collect the first firmware and boot observation, its cause when established, and the resulting implementation decision."]
-completion = ["Firmware image builds, enters UniXNU, publishes the framebuffer and preserves the documented memory reservations."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required firmware and boot inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["DarwinBoot"]
+paths = ["proprietary-files.txt"]
+inputs = [
+  "Unlocked bootloader; images are tested RAM-only with fastboot boot. Boot, userdata and other persistent partitions are never flashed.",
+  "uefi-wuji (Mu-Silicium) acca9386f8ca6a9c3e485483a154439b5398ba30, platform Platforms/Lenovo/wujiPkg/wuji.dsc producing SILICIUM_UEFI.fd.",
+  "UEFI FD at 0xC6900000, size 0x00300000.",
+]
+configuration = [
+  "board.toml [firmware]: config = wuji, dsc = Platforms/Lenovo/wujiPkg/wuji.dsc; defines ENABLE_SECUREBOOT = 0, MEMORY_PROTECTION = TRUE, SHIP_MODE = FALSE, BUILDID_STRING = wuji-bringup.",
+  "Boot image header_version 0 with the payload as ramdisk; [bootimg] adds /reserved-memory/splash_region (cont_splash_region, 0xFC800000, 0x2B00000) to kits/wuji/wuji.dtb.",
+  "[payload]: volume WUJIESP, loader = firmware, timeout = 3.",
+]
+procedure = [
+  "Build the firmware and boot image with scripts/package.sh --os ipados-27.0.1-24A446 --uefi ../uefi-wuji.",
+  "adb reboot bootloader, then fastboot boot boot.img over the bottom USB-C port.",
+]
+findings = [
+  "The TB324ZC ABL drops the ramdisk of a boot_img v4 header, so the board uses header_version 0.",
+  "Only the bottom USB-C port enumerates in ABL fastboot; the side port works for adb under Android and drops in fastboot.",
+  "Observed on the device (docs/HANDOFF.md): uefi-wuji acca938 with SimpleFbDxe, UniXNURamDiskDxe and DarwinBoot hands off to XNU, which reaches the native kPETextScreen console.",
+  "Crashing SPMI/PmicDxe blobs were removed; the firmware uses open-source Silicium/Mu DXEs only.",
+]
+completion = [
+  "fastboot boot boot.img enters DarwinBoot, publishes the GOP framebuffer and hands off to XNU with the documented reservations.",
+]
+limits = [
+  "Device results are summarized in docs/HANDOFF.md without per-image console captures, so the area stays implemented rather than device-verified.",
+  "Secure boot is disabled for bring-up.",
+]
+next_action = [
+  "Capture the console of the next booted image with its commit and add a device evidence entry.",
+]
+evidence = [
+  { kind = "source", reference = "board.toml", result = "Firmware, boot image and payload settings." },
+  { kind = "source", reference = "docs/HANDOFF.md", result = "Device boot results through the XNU console." },
+]
 
 [[area]]
 id = "cpu"
-status = "planned"
-components = []
-paths = ["package/CpuFreq*", "scripts/*armcpu*"]
-inputs = ["Identify the cpu and interrupts hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for cpu and interrupts."]
-procedure = ["Follow the cpu and interrupts stage in the porting guide and record the actual commands."]
-findings = ["Collect the first cpu and interrupts observation, its cause when established, and the resulting implementation decision."]
-completion = ["Every enabled CPU reaches its entry checkpoint and timer/IPI handling works on each enabled CPU."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required cpu and interrupts inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["ArmCpu"]
+paths = ["patches/xnu*/0002-*", "patches/xnu*/0003-*", "patches/xnu-12377/0005-*", "patches/xnu-12377/0011-*", "patches/xnu-12377/0014-*", "patches/xnu-12377/0015-*", "patches/xnu-12377/0040-*", "patches/xnu-12377/0041-*", "patches/xnu-12377/0042-*", "patches/xnu-12377/0043-*", "patches/xnu-12377/0074-*", "patches/xnu-12377/0077-*", "patches/ArmCpu/*", "scripts/build-wuji-armcpu.py"]
+inputs = [
+  "8 Oryon cores: cpu0..cpu5 with Aff2 = 0 (MPIDR 0x0..0x500) and cpu6..cpu7 Prime with Aff2 = 1 (0x10000, 0x10100).",
+  "PAC (paca, pacg) is active, which permits the arm64e iPadOS 27 profile.",
+  "XNU runs at EL1 under Gunyah.",
+  "SCMI performance domains through pdp-sram@81f08000 (checked against the live DTB).",
+]
+configuration = [
+  "dts/wuji.dts enables cpu0..cpu7.",
+  "Kernel arguments include pandora_cpu=2, smp=1, armcpu-spi-ipi=1, armcpu-ipi-clearpend=1, wuji-clear-sigp=1 and armcpu-idle-latency-us=50 (no armcpu-self-ipi).",
+  "Patches 0041 (UniXNU-sheng zzzzzzzzzz-sheng-sigp-reinit-assert, unchanged) and 0042 (Gunyah watchdog armed before PE_init_iokit).",
+  "Patches 0002 (DT interrupt null guards), 0003 (Aff2 MPIDR mask 0xFFFFFF), 0005 (virtual timer only) and 0011 (SM8850 CPUFreq: bsd/dev/wuji_cpu.c and osfmk/arm/wuji_cpu_idle.c).",
+  "Patch 0074 (b11 P6): cpu_idle calls pandora_idle_wfi in place of WFI; with wuji-f 0x400000, cpus 1-5 enter the DT core state \"ret\" (PSCI CPU_SUSPEND 0x4, standby) when their next timer is at least 560 us away. Patch 0077 keeps the temperatures of each wuji_cpu thermal look in wuji_cpu_thermal_now for the thermal level service.",
+]
+procedure = [
+  "Boot and read the PANDORA CPU frequency report and per-CPU entry lines on the console.",
+]
+findings = [
+  "Cross-core wakeups: with armcpu-self-ipi=1 alone, 8 of 11 source-storage boots stopped within a second of storage start: every thread that sleeps on a timer (the Gunyah watchdog pinger, BootLog, the console mirror, the autoreset thread) never ran again while APFS kept reading; smp=0 ran 10 minutes clean. XNU sends no IPI to a core while SIGPdisabled is set and clears it at the core's first IPI, which the self-SGI never delivers here (ICC_SGI1R_EL1 generates nothing under Gunyah). As Typeun/myron-device (SM8850) runs it: armcpu-spi-ipi=1 (software-pended SPIs 1008+core), armcpu-ipi-clearpend=1 (patches/ArmCpu/wuji-ipi-clearpend.patch: GICD_ICPENDR after each SPI IPI, else it re-fires) and wuji-clear-sigp=1 (0040: SIGPdisabled cleared on every running core), and no armcpu-self-ipi. armcpu-spi-ipi alone still hung 1 of 2 boots. scripts/build-wuji-armcpu.py replaces the tree's ArmCpu link with the patched copy before component:ArmCpu.",
+  "The first boot without armcpu-self-ipi (spi-ipi, clearpend, clear-sigp) stopped before the console mirror's first write and stayed there for 900 s: nothing pings or arms a watchdog before bsd_init. 0013 took UniXNU-sheng's sheng_sigp_recover without its companion zzzzzzzzzz-sheng-sigp-reinit-assert: a recovery that enables a core still on its way through processor_cpu_reinit trips assert_ml_cpu_signal_is_enabled(false), live in this DEVELOPMENT kernel, before any log exists. 0041 applies that patch unchanged and 0040 counts its clears as recoveries; 0042 arms the Gunyah watchdog (30 s) before PE_init_iokit so such a stop returns to Android. With them 3 of 3 boots ran the full 600 s (apfs-14-sigpassert) with no PANDORA THERMAL warning; the armcpu-self-ipi boots logged hot cores up to 105 C.",
+  "0043 takes the rest of UniXNU-sheng's zzzz-sheng-ipados27-bringup.patch that 0013 left out, unchanged: the user PAC-fault mask at T0SZ_USER (sleh.c), idle-time SIGPdisabled recovery and the secondary-start write-back (arm64/cpu.c), bindfs vfs_vget, the exc-name user exception dump and the advisory Edge matrix check. 3 of 3 boots ran full length (apfs-15-shengrest); the DockFolderViewService, chronod and duetexpertd exits are unchanged. The dump shows DockFolderViewService faulting on a NULL base (far 0x10, ESR 0x92000005) at one shared-cache PC on every launch: a user-space null dereference, not a kernel fault decision.",
+  "XNU masks MPIDR to Aff1:Aff0; the Prime cores differ only in Aff2, so 0003 widens the mask to Aff2:Aff1:Aff0.",
+  "0003 only widens the MPIDR masks; it does not start cores. Without smp=1 ArmCpu::probe declines every secondary /cpus nub, so the e832e2c boot showed cpu1..cpu7 and defaults busy and unmatched in IOKit (IOKit busy 2) after launchd started, and the PANDORA CPU lines report only the device-tree topology. smp=1 lets ArmCpu claim the nubs and start the cores with PSCI CPU_ON, and armcpu-self-ipi=1 sends each starting core its own SGI 0, as UniXNU-sheng (iPadOS 27) and UniXNU-pudding (SM8850, 8 of 8 cores online) run.",
+  "Under Gunyah the kernel uses the virtual timer only (0005).",
+  "pandora_cpu_inited only range-checked the CPU number, so the frequency thread bound itself to cpu6 before it ever started and stayed blocked (no at 3 s line after PANDORA IDLE). 0014 also requires the processor state to be idle to running, as UniXNU-pudding does; 0013 recovers a started core whose SIGPdisabled flag was left set.",
+  "wuji_cpu.c was compiled out by an #if defined(PANDORA) guard, leaving pandora_cpu_init() unresolved for bsd_init.c; cb97792 builds it unconditionally and the kernel links.",
+  "On the 6938096 boot the governor ran (both domains set) and logged busy, frequency and temperature lines every 2 s, which pushed every other line off the console. 0015 sets the interval from boot argument pandora_cpu_log (seconds, default 60).",
+  "Expected frequency domains: domain 0 (cpu0-5) 384 MHz to 3.63 GHz, domain 1 (cpu6-7) 768 MHz to 4.61 GHz.",
+  "armcpu-idle-latency-us=50 registers a 50 us power-gate latency with ArmCpu, so short deadlines spin instead of arming timers; UniXNU-pudding on SM8850 measured inter-processor interrupts falling from 4746 to 2407 with it.",
+  "Idle before b11: 0011 carried data-a-live 0215's osfmk/arm/wuji_cpu_idle.c but not its cpu.c hunk, so cpu_idle ran plain WFI, every PANDORA IDLE line read zero and the start line \"core retention on\" was false (apfs-130 to apfs-132). The firmware answers PSCI 1.1, CPU_SUSPEND features 0x3 (OS-initiated mode and the extended state id format; 0215 printed the two bits swapped), SET_SUSPEND_MODE 0 and no STAT_RESIDENCY, as on data-a-live's SM8850 phone, where 0215's CPU_SUSPEND(0x4) idle ran on all 8 cores with no refusal (little cores 10-20 ms an entry, big cores 0.1 ms). UniXNU-pudding (SM8850) stays WFI only; UniXNU-aston's SM8550 PSCI idle made no request on its boot 9.",
+  "0074 (b11 P6 step 1, not booted yet) adds the cpu.c hunk with UniXNU-aston's safety rules: opt-in by wuji-f 0x400000, cpus 1-5 only (cpu0 takes the device SPIs, the logging and the Gunyah watchdog ping, so it stays WFI as the safety net; the mask never includes it without new evidence), state ret only (bit 30 clear: no entry point or context loss under Gunyah), per-CPU counters on their own cache lines, and WFI for good after 8 refusals or 3 retention wake-ups more than 50 ms after their timer. Its formats live in __DATA_CONST (wuji_cpu_idle.o __cstring 652 to 236 bytes). Known blind spot: IPIs are software-pended SPIs here, not data-a-live's SGIs, so a lost IPI to a core in ret would show as a stall with ret=1 in 0039's report.",
+]
+completion = [
+  "Every enabled CPU reaches its entry checkpoint, timer and IPI handling work on each CPU, and both frequency domains report their tables.",
+]
+limits = [
+  "CPU frequency scaling (0011) is built into cb97792 but its device output has not been read yet.",
+  "Core retention (0074) is host-checked only: compiled with the kernel's recipe and applied on a fresh tree; no boot has run it. Cluster (ret-pll-off) and APSS (apps-pc) states are not used: they need OS-initiated mode and, for apps-pc, the HLOS RPMh sleep/wake flush.",
+]
+next_action = [
+  "Read the PANDORA CPU report on the screen of the cb97792 image and record both domain tables.",
+  "B11a: boot A wuji-f 0x5e200af (retention and thermal level) and control B 0x5a200af (thermal level only) from one image; record the PANDORA IDLE ret/near/short/late counters and late stops per CPU.",
+]
+evidence = [
+  { kind = "source", reference = "patches/xnu-12377/0003-wuji-smp-oryon-aff2.patch", result = "Aff2 SMP support." },
+  { kind = "source", reference = "patches/xnu-12377/0011-wuji-sm8850-cpufreq.patch", result = "SM8850 8-core Oryon CPU frequency driver, built unconditionally since cb97792." },
+  { kind = "source", reference = "docs/HANDOFF.md", result = "8-core SMP result on the device." },
+]
 
 [[area]]
 id = "memory"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["dts/**", "package/*Smmu*", "package/*Memory*", "scripts/*smmu*", "scripts/*memory*"]
-inputs = ["Identify the memory and dma hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for memory and dma."]
-procedure = ["Follow the memory and dma stage in the porting guide and record the actual commands."]
-findings = ["Collect the first memory and dma observation, its cause when established, and the resulting implementation decision."]
-completion = ["All handoff regions are accounted for and each enabled DMA engine accesses its allocated range with the documented cache policy."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required memory and dma inputs before implementation."]
-evidence = []
+paths = ["dts/**", "package/wuji.dtb", "patches/xnu-12377/0013-*"]
+inputs = [
+  "16 GB SKU (MemTotal 15,584,684 kB).",
+  "HLOS_XNU kernel window 0xE0000000-0xF3800000 (312 MiB).",
+  "TZ_XPU_Gap 0xD8800000-0xE0000000 is protected.",
+  "Display_Reserved 0xFC800000, size 0x02B00000.",
+  "apps-smmu@15000000 (qcom,qsmmu-v500), UFS stream ID 0x60; SMMUv2 under Gunyah with 122 stream match registers and 81 context banks (wuji wifi survey: idr0 0x4c017e7a idr1 0x60000051); the boot loaders leave SMRs 0-6 valid.",
+  "Adreno SMMU (kgsl smmu, separate from the apps SMMU): 24 stream match registers, none valid at boot (sCR0 0x00210406, ID0 0x4c017e18).",
+]
+configuration = [
+  "dts/wuji.dts memory@0 reg = <0x8 0xc0000000 0x1 0x40000000> (high bank 0x8C0000000, 5 GiB).",
+  "[payload.adt] owned_memory_size = 0x130000000.",
+  "dts/wuji.dts sets apps_smmu status = okay.",
+]
+procedure = [
+  "Compare the UEFI memory map with the ADT memory nodes and the page count XNU reports on each firmware change.",
+]
+findings = [
+  "An access at FAR 0xD887C000 raised an external abort; the TZ XPU range is unusable, so the kernel load window starts at 0xE0000000.",
+  "The memory node dram-base is aligned to the 0xE0000000 HLOS_XNU window (be35b97).",
+  "Observed on the device (docs/HANDOFF.md): with uefi-wuji acca938 exposing 5 GiB at 0x8C0000000, XNU manages pages=0x1256a1 (about 4.58 GiB).",
+  "The e832e2c boot reached launchd, which then exited with SIGSEGV (initproc failed to start, exit reason namespace 2 subcode 0xb). wuji lacked UniXNU-sheng's 47-bit user address space: arm64e user code expects pointer authentication codes above bit 46 (libobjc strips isa with a 43-bit mask), so a native 4K kernel needs four-level user tables at T0SZ_USER 17 and VM_USER_STRIP_MASK from it. 0013 carries those hunks of zzzz-sheng-ipados27-bringup.patch unchanged; 16-bit ASIDs (HAS_16BIT_ASID) stay off until Gunyah's ID_AA64MMFR0_EL1 is checked.",
+  "Apps SMMU stream ownership (SID/mask -> SMR -> S2CR -> context bank, SCTLR.M, owner; read back on the f4c38b8 boot apfs-112 and on apfs-110/111). Gunyah leaves the stream mapping and the context banks to the kernel: wuji has written SMRs, S2CRs and a bank (apfs-104 bank 4, Wi-Fi bank 79) and read them back without a fault, so ownership is a kernel-side convention, not a hypervisor rule.",
+  "SID 0x60 (UFS) -> SMR 0 (0x80000060) -> S2CR 0 -> bank 0, SCTLR.M 0 (translation off). Owner: boot firmware. wuji only reads it (0006/0025/0027: wuji-vud prints dma arg 3 smmu conflict bank 0 off, so the 128 KiB buffer in the high bank needs no mapping); the d46712d boot printed bank 8 with an older firmware.",
+  "SID 0x40 (USB DWC3) -> SMR 5 (0x80000040) -> S2CR 0x4 -> bank 4 (CBAR 0x1f000, CBA2R 0x1, SCTLR 0xe0: M 0). Owner: boot firmware, reused in place by WujiUsb/WujiQcomDwc3 (smmu result 0 stage 0 bank 4 slot 5); apfs-104 rewrote bank 4 to an identity context once and xDCI ran with sGFSR 0.",
+  "SID 0xb6 (QUP GPI DMA, gpi_dma1) -> SMR 3 (0x800000b6) -> S2CR 0x3 -> bank 3 (CBAR 0x1f000, SCTLR 0xe0: M 0, one to one). Owner: boot firmware; read by WujiAudioI2c.c (apfs-111) and used as the template S2CR for touch and audio.",
+  "SIDs 0x536 and 0x523 (touch SPI, QUP SE/GPI) -> SMR 7 and SMR 8 written by TouchProbe.cpp (mode 3) -> S2CR 0x3 copied from SID 0xb6 -> bank 3, M 0. Owner: wuji touch. The 9 valid SMRs Wi-Fi counts later are firmware 0-6 plus these two.",
+  "SID 0x1401 (WCN7860 on PCIe0, iommu-map RID 0x100) -> unmatched at boot; WujiWifi.c (wuji-f 0x20000) takes the first free SMR (9) and a free bank (79 of 81) with ArmSmmu4K stage-1 tables, ASID 1, IOVA 0x20000000 + 0x920000 (apfs-110). M 1. Owner: wuji Wi-Fi. On apfs-111 the 9.1 MiB physically contiguous arena failed (ENOMEM) after the SMR and bank were chosen.",
+  "SIDs 0x1001/0x80 and 0x1041/0x20 (ADSP audio buffers, msm-audio-ion) -> the first free SMRs, S2CR copied from SID 0xb6 (bank 3, M 0), written by WujiAudio.cpp only after the ADSP is running: never executed on the device yet. The DSP takes PA | (SID & 0xf) << 32; the period buffer is 64 KiB at 0xAF000000 (below 4 GiB, inside Android's HLOS /memory range).",
+  "SID 0x800/0x2 (MDSS, qcom,handoff-smrs) -> SMR 2 (sid 0x800 mask 0x2) -> S2CR 0x2 -> bank 2, the boot-firmware context the GOP framebuffer scans through (TouchProbe.cpp SMR dump, apfs-108 to apfs-112: 2:800/2>2; the bank 2 SCTLR is not logged). WujiDpu.c (wuji-f 0x80000) would give it its own ArmSmmu4K bank and a free ASID; never run on the device. Not touched: 0x1005 (ADSP FastRPC sensors domain), 0x4c3 (QUP3 Bluetooth UART DMA: Bluetooth runs FIFO mode).",
+  "Other boot-firmware SMRs in the same dump (sid/mask>S2CR), identified from the Android devicetree iommus: SMR 1 0x540 (sdhc_2, SD card) -> bank 1; SMR 4 0xa3 (qupv3_1 GENI SE wrapper) -> bank 3, shared with gpi_dma1 0xb6; SMR 6 0xc0 (qcedev crypto engine; 0xc1 not matched) -> bank 5. wuji does not touch them.",
+  "Adreno SMMU (not the apps SMMU): GMU stream 5 -> slot 2 (0x80000005) -> S2CR 0x1 -> bank 1, own tables (4111 leaves); GPU stream 0 -> slot 3 (0x80000000) -> S2CR 0 -> bank 0, own tables (42 leaves), ACTLR 0x32b, SCTLR 0x167 (M 1). Owner: WujiGpu.c through the catalog ArmSmmu4K kit 83969cd.",
+  "No lock serialises the apps-SMMU writers (TouchProbe.cpp, WujiWifi.c, WujiUsb.cpp, WujiQcomDwc3.cpp, WujiAudio.cpp, WujiAudioI2c.c, WujiDpu.c): each picks a free SMR or bank by read-then-write, and only the staged feature start (40 s, then one feature every 5.5 s) and Wi-Fi's wait on the touch state keep them apart. apfs-110 and apfs-111 both chose SMR 9 / bank 79 for Wi-Fi only because of that timing.",
+]
+completion = [
+  "All handoff regions are accounted for, and each enabled DMA engine accesses its allocated range with the documented cache policy.",
+  "Every apps-SMMU stream wuji uses has one owner, and the writers take one lock.",
+]
+limits = [
+  "SMMU translation for UFS DMA is exercised by the root mount but not measured separately.",
+  "The context-bank registers (SCTLR, TTBR) of the firmware banks 1, 2 and 5 (SD card, MDSS, crypto engine) are not logged; only the SMR/S2CR pairs are.",
+]
+next_action = [
+  "Record the kernel physical memory map printed at boot and compare it with the UEFI map.",
+  "Add an apps-SMMU lock (sm8850_apps_smmu_lock/unlock, sheng AppsSmmuLock.h shape) taken by every writer above, and log the bank 2 (MDSS 0x800) SCTLR/TTBR0 in the display survey before WujiDpu.c replaces it.",
+]
+evidence = [
+  { kind = "source", reference = "dts/wuji.dts", result = "Memory, reservation and SMMU nodes." },
+  { kind = "source", reference = "docs/HANDOFF.md", result = "Managed page count on the device." },
+  { kind = "source", reference = "package/TouchProbe.cpp", result = "Touch streams 0x536/0x523 mapped to the GPI 0xb6 S2CR (mode 3)." },
+  { kind = "source", reference = "package/WujiWifi.c", result = "Own SMR and context bank for SID 0x1401." },
+  { kind = "source", reference = "package/WujiAudio.cpp", result = "ADSP streams 0x1001/0x1041 and the 0xAF000000 period buffer." },
+  { kind = "source", reference = "package/WujiDpu.c", result = "MDSS stream 0x800 and the optional scanout bank." },
+]
 
 [[area]]
 id = "storage"
-status = "planned"
-components = []
-paths = ["drivers/ShengUfs", "scripts/*ufs*", "scripts/*storage*", "scripts/*userdata*", "scripts/*root*"]
-inputs = ["Identify the storage and root hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for storage and root."]
-procedure = ["Follow the storage and root stage in the porting guide and record the actual commands."]
-findings = ["Collect the first storage and root observation, its cause when established, and the resulting implementation decision."]
-completion = ["Host: register, clock, link and SMMU facts match the board inventory.", "Reads: SCSI capacity, GPT and known blocks are correct; OS/SystemOS windows stay within userdata.", "Root: the configured volume mounts and launchd starts. Persistence: writes survive reboot within the allocated Data region."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required storage and root inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["AppleKeyStoreState", "RamBlock", "VerifiedRoot", "VirtioMmioBlock"]
+paths = ["patches/xnu-12377/0006-*", "patches/xnu-12377/0007-*", "patches/xnu-12377/0008-*", "patches/xnu-12377/0009-*", "patches/xnu-12377/0012-*", "patches/xnu-12377/0022-*", "patches/xnu-12377/0023-*", "patches/xnu-12377/0025-*", "patches/xnu-12377/0027-*", "patches/xnu-12377/0031-*", "patches/xnu-12377/0033-*", "patches/xnu-12377/0034-*", "patches/xnu-12377/0036-*", "patches/ShengUfs/*", "package/Source*.cpp", "package/Boot*", "package/Wifi*", "package/Bluetooth*", "package/CpuFreqSnapshot.h", "package/FairPlayDiagExport.h", "package/ShengAudioAbi.h", "package/TouchTrace.h", "package/Wn8030.h", "package/WujiSourceDefaults.c", "scripts/build-wuji-source-storage.py", "scripts/wuji-vud.py", "scripts/wuji-vroot-table.py", "scripts/read-sheng-log.py", "scripts/policies/ipados-27.0.1-24A446/OS/*", "scripts/policies/ipados-27.0.1-24A446/SystemOS/*", "configs/wuji_ipados27_defconfig", "package/KeyStoreProbe.cpp"]
+inputs = [
+  "ufshc@1d84000, ufsphy@1d80000, SMMU stream 0x60.",
+  "GPT LUN0 userdata: LBA 5661992-123871226, 4096-byte LBAs (/dev/block/sda14).",
+  "Root image /data/unixnu/ipados27-root.img: an F2FS pinned file of 126 extents on sda14, so Android and its data are untouched.",
+]
+configuration = [
+  "board.toml [userdata] first_lba, last_lba, lba_bytes.",
+  "Kernel argument rd=wujiufs0; CONFIG_XNU_NATIVE_UFS is not set.",
+  "Patches 0006 (UFS 4.0 root over the 126 pinned extents), 0007 (read-only BSD APFS), 0008 (Cryptex mount), 0009 (/private/var and /private/preboot tmpfs).",
+  "Kernel arguments aks=1, aks-sls=3, owner-dataprotect=1.",
+  "0009 disabled.plist also disables com.apple.chronod and com.apple.announced.",
+  "0012 mounts /dev/wujiufs1 (SystemOS) read-only with MNT_UNION on / after the Cryptex mounts, as the official offline-owner-systemos-mount.patch does with XNU_OWNER_UNION_SYSTEMOS on UniXNU-sheng iPadOS 27; boot argument wuji-union=0 skips it.",
+]
+procedure = [
+  "Boot with rd=wujiufs0 and confirm the root mount, the Cryptex mount and the launchd start on the console.",
+]
+findings = [
+  "Persistent Data as UniXNU-sheng runs it (data-persist=2; data-reset=1 for a fresh install): RamBlock serves a Data disk above 2 GiB only through the persistent store, and make-data-seed.py makes at least 3 GiB, so RAM-only Data refused every write (containermanagerd: SQLITE_IOERR_FSYNC, usermanagerd: no persona manifest). The store is the pinned file /data/unixnu/wuji-data.img (8200 MiB) mapped just below the 1 GiB reserve of the virtual userdata disk (scripts/wuji-vud.py DATA.json, 284 segments), writable like the log. With it /private/var holds the system containers and SpringBoard, Dock folders and Control Center extensions run (smp=0 boot, 10 minutes). package/BootReset.c no longer probes the SM8550 SPMI arbiter unless reset-probe=1; wuji returns through PSCI and the Gunyah watchdog.",
+  "Observed on the device (docs/HANDOFF.md): wujiufs0 (9168 MiB SHNGROOT) mounts Rave24A446.J817J818J820J821OS with 223,361 files and no errors.",
+  "A 4 MiB tmpfs on /private/preboot with /dev/wujiufs1 mounted on /private/preboot/Cryptexes/OS makes the native /System/Cryptexes/OS link resolve; dyld_cache returns 0.",
+  "Mirroring the sealed /private/var recursively overflowed the 16 KiB kernel stack; 0009 uses a heap queue breadth-first copy (dirs=118 files=59 links=11 bytes=668198 on the device), swap turns on and /sbin/launchd starts without a panic.",
+  "A prelinked com.apple.filesystems.apfs collides with the built-in apfs VFS name and mis-binds vnop_*_desc in vfs_fsadd, so the prelink roots omit it.",
+  "AppleKeyStoreState is ready with aks=1 aks-sls=3.",
+  "The 01a758c snapshot (0032) named the cause of the container failures: usermanagerd's renameatx_np of keybags/persona.kb.writing and usersession.kb.writing returned ENOTSUP. Foundation's atomic write swaps its side file in with RENAME_SWAP, which APFS supports and the tmpfs on /private/var does not, so no persona or user session was saved and containermanagerd had no user to give containers to. 0034 emulates RENAME_SWAP (three renames through a temporary name) and RENAME_EXCL (plain rename after renameat_internal's own existence check) when the file system answers ENOTSUP, and leaves expected answers (EEXIST, crossarch trap, gettid, csops ERANGE, close EBADF) out of the wuji-strace list.",
+  "0036 switches wuji to UniXNU's iPadOS 27 storage path as UniXNU-sheng runs it (native-source-storage=1 native-ufs-root=1 log=1): ShengUfs publishes the OS and SystemOS windows through the source IOBlockStorageDevice, Apple's prelinked APFS mounts them (root matched by the OS volume UUID 2F8E6EED-...), SystemOS is union-mounted by the owner cache mount, RamBlock serves the Data seed (make-data-seed.py, 8 GiB sparse, volume B55C5379-...) and the owner Data mount puts it on /private/var with the anonymous owner 99. wuji keeps Android's data: the root image, its hash tables and the log are pinned files of /data joined by extent tables into a virtual userdata disk (scripts/wuji-vud.py -> bsd/dev/wuji_vud.h; block 0 a version 2 manifest in /data/unixnu/wuji-vroot.img, blocks 1.. the untouched root file, then the OS.vroot and SystemOS.vroot tables, and the last 8192 blocks the log file). patches/ShengUfs/wuji-transport.patch (WUJI_TRANSPORT) moves ShengUfs's blocks through the kernel's wuji UFS transport (vread, vwrite only into the log file's extents, vsync) and takes that disk's geometry instead of a GPT partition; everything above it is the official code. wuji's OS and SystemOS windows are byte-identical to UniXNU-sheng's (image SHA-256 8a12cdad... and d5b4873d...), so the tables computed from the decrypted IPSW images match the signed sheng policy headers (scripts/wuji-vroot-table.py checks both digests) and the official policies and anchor are used unchanged. rd=wujiufs0 still boots wuji's own path (0007 VFS, tmpfs /private/var); with native-source-storage=1 0007's built-in apfs is unregistered before Apple's loads.",
+  "Building it: scripts/build-wuji-source-storage.py stages the official builder's device directory (the catalog's ShengUfs plus the wuji patch, and UniXNU-sheng's storage and log sources in package/) and adds package/WujiSourceDefaults.c, zero weak definitions for the sheng-only components those sources import. The kernel __DATA must fit below the retained Libm data (0x1e8000 bytes): 0036 shrinks 0017's console history from 256 to 16 KiB. Apple APFS needs the same 6 vnop_*_desc rebinds as tmpfs (28 slots) and the sandbox thread_tid slot, done by scripts/fix-wuji-prelink.py and allowed in wuji-prelink-regression.json. 0019 is dropped: UniXNU-sheng's BootUiTraceProbe.c defines boot_kthread_report_nth. The UniXNU panic screen no longer fits the kernel entry padding (0xa47 of 0xa30 bytes) and is off for now. persistent_data = true keeps /chosen/ephemeral-storage off, as on sheng; without data-persist nothing of Data is written back.",
+  "0023 was regenerated without 0021: the governor no longer prints the APFS read statistics or the wuji-ufs DMA status line every 2 s; the UFS 128 KiB DMA option itself is unchanged.",
+  "0033 mounts the /private/var tmpfs owners off (MNT_IGNORE_OWNERSHIP, owner and group 99) after the mirror, the semantics of UniXNU's iPadOS Data volume (seed written owners off, APFS mounted with anonymous owner 99): every Data item reads as owned by a caller that is not root. On the 1456b83 boot the mobile daemons got no container from containermanagerd with the sealed owners kept. wuji-var-owners=1 keeps ownership enforced.",
+  "0031 replaces /chosen/ephemeral-storage with UniXNU's Data skeleton in the tmpfs mirror: no staged_system_apps directory, keybags, db/dslocal nodes, PersonaVolumes, containers/Data/Application, mobile Library/Caches/Logs, Documents and Media (uid 501), tmp 1777, and CAEnable* preferences for root and mobile where none exist.",
+  "The 3bb8326 boot measured the dyld cache stall: launchd read(2) 2615 calls, 2.645 GB in 185.6 s; apfs data 2601 calls at about 14 MB/s, metadata 84 calls in 110 ms, no lock waits. Reusing the firmware request list leaves 8 KiB of data per UFS command (dma_blocks 2), each polled with cache maintenance and two copies. 0023 adds boot argument wuji-ufs-dma=1: after the SMMU bypass, a 128 KiB contiguous data buffer below 4 GiB (dma_blocks 32), descriptors unchanged; off by default until the device confirms it. wuji-ufs-dma=2 also enables it without the bypass (may reset). The 74b5134 boot with wuji-ufs-dma=1 read at the same 14 MB/s and its probe lines scrolled away, so the chosen path is now printed with each governor log (wuji-ufs:).",
+  "The e8815b5 boot printed wuji-ufs: arg 1 smmu conflict blocks 2: the UFS stream 0x60 is matched by the firmware's SMR into its own translating context, so the controller reaches only what that context maps (hence the reset a fresh buffer once caused). 0025 walks that context's stage-1 tables read-only and enables the 128 KiB buffer only where it maps the buffer one to one; wuji-ufs-dma=1 is now the default.",
+  "On the 8460520 boot the firmware context did not map the buffer, so 128 KiB stayed off. 0027 (wuji-ufs-dma=3) adds the buffer one to one to that context: missing tables are new zeroed pages below 4 GiB, leaf entries copy the attributes of the firmware's own mapping of its UFS list, the context TLB is invalidated, and the identity check must then pass before the buffer is used.",
+  "The 8460520 boot printed wuji-ufs: arg 1: no 128 KiB buffer below 4 GiB: XNU manages almost only the high bank at 0x8C0000000, so no contiguous low memory exists. In mode 3 the buffer and the new table pages may now lie anywhere below the context's IOVA width; the PRDT carries the 64-bit address.",
+  "Observed on the device (dma3-f717473, wuji-ufs-dma=3): the multi-minute stall before launchd's boot tasks is gone and boot proceeds at once; wuji-ufs-dma=3 is the default. The d46712d boot printed wuji-ufs: arg 3 smmu conflict bank 8 off: the firmware's UFS context bank 8 has translation off, so any address is reachable and the buffer at 0x8cab25000 (high bank) needed no mapping; mode 1 failed only for lack of low memory.",
+  "SpringBoard aborted three times with NSInternalInconsistencyException Got nil for _systemAppInfo. In the 24A446 dyld cache -[SBApplicationController initWithTelephonyStateProvider:] asks FBSApplicationLibrary for FBSystemAppBundleID and asserts on nil, so LaunchServices had no usable record for SpringBoard.app. build_path() returns ENOENT for a vnode without a name, and apfs_vget made vnodes with neither name nor parent, so file IDs never resolved to paths (fsgetpath). 0022 names and parents such a vnode from its inode parent and the parent directory records, as UniXNU-sheng does for bindfs.",
+  "With /private/var in tmpfs the Data volume is ephemeral. usermanagerd and keybagd read hw.ephemeral_storage before initializing persistent state; on 21H461 UniXNU-pudding saw usermanagerd abort with failed to load persona manifest until the value was 1.",
+  "Observed on the device with cb97792 (docs/HANDOFF.md, IMG_1843): with dyld_flags bit 3 libignition is skipped and launchd fails with Library not loaded: /usr/lib/libSystem.B.dylib (no such file, no dyld cache), because dyld then looks for the shared cache only under the root. The official non-union mode instead passes DYLD_SHARED_CACHE_DIR to launchd, which AMFI may refuse for a platform binary; 0012 follows the union mode sheng ships on iPadOS 27.",
+  "In UniXNU-pudding runs SpringBoard blocked on a synchronous call to chronod (14 of 14 boots without chronod progress stalled, 15 of 15 with it reached the desktop) and announced drove an IPI storm; 0009 disables both.",
+]
+completion = [
+  "SCSI capacity, GPT and known blocks read correctly; the root volume mounts and launchd starts; writes survive reboot within the Data region.",
+]
+limits = [
+  "This deviates from official UniXNU: UniXNU-sheng and UniXNU-pudding prelink com.apple.filesystems.apfs and mount /private/var from a RamBlock Data seed (Payloads/scratch-data.img, sparse DBRDISK1 APFS).",
+  "APFS is read-only and /private/var is tmpfs, so Data does not persist across reboots.",
+]
+next_action = [
+  "If SpringBoard, ContainerManager or MobileInstallation reject tmpfs, restore the prelinked com.apple.filesystems.apfs (rebind its 4 vnop_*_desc slots), drop the 0007 and 0009 tmpfs paths and boot from RamBlock with a seed from make-data-seed.py and seed-data-skip-setup.py.",
+]
+evidence = [
+  { kind = "source", reference = "patches/xnu-12377/0006-wuji-sm8850-ufs-root.patch", result = "SM8850 UFS root driver." },
+  { kind = "source", reference = "patches/xnu-12377/0009-wuji-var-tmpfs.patch", result = "Writable /private/var and /private/preboot tmpfs." },
+  { kind = "source", reference = "docs/HANDOFF.md", result = "Root, Cryptex and launchd results on the device." },
+]
 
 [[area]]
 id = "display"
-status = "planned"
-components = []
-paths = ["package/*Display*", "package/*Framebuffer*", "package/*Backlight*", "package/AppleARMBacklight.cpp", "package/GeniI2c*", "scripts/*display*", "scripts/*gop*", "scripts/*framebuffer*"]
-inputs = ["Identify the display hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for display."]
-procedure = ["Follow the display stage in the porting guide and record the actual commands."]
-findings = ["Collect the first display observation, its cause when established, and the resulting implementation decision."]
-completion = ["A known frame appears with correct geometry and colors, then userland presentation and backlight controls work."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required display inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["GopFramebuffer"]
+paths = ["patches/xnu*/0001-*", "scripts/build-wuji-legacy-display-27.py", "scripts/legacy-display-24A446.json", "package/LegacyDisplayProbe.cpp"]
+inputs = [
+  "Tianma RM693A0 AMOLED, DSC command mode, 1600x2560.",
+  "UEFI GOP framebuffer at 0xFC800000, 32 bpp, stride 6400.",
+]
+configuration = [
+  "CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y; archive build-wuji-legacy-display-27.py.",
+  "Kernel arguments offline-legacy-gop=1, offline-legacy-unit-scale=2, vsync=120, vsync-fixed=1 (vsync=60 before b04cce5).",
+  "Patch 0001 adds the wuji_fbcon text console (scale 2, 100x80).",
+  "Panel standby: package/WujiDisplayStandby.cpp on GopFramebuffer f39d82b (WUJI_GOP_DIR / --local-module until the catalog pin moves past 2bb3503); disp-standby=2 when wuji-f has 0x20.",
+]
+procedure = [
+  "Boot and confirm the console, then SpringBoard presentation on the GOP framebuffer.",
+]
+findings = [
+  "Observed on the device (docs/HANDOFF.md): IOMobileFramebufferLegacy::start succeeds and the default IOSurface is 1600x2560, stride 6400, 16384000 bytes.",
+  "native_legacy_display_late_probe starts the software AES provider (wuji_software_aes_probe) before the keystore probe, so AppleImage4 can finish on defaults.",
+  "build-wuji-legacy-display-27.py no longer defines an empty boot_kthread_report_nth; the kernel provides it (0019).",
+  "LegacyDisplaySupport27 uses the exact 24A446 request layout offsets and concrete stubs for optional GPU, DPU and trace hooks.",
+  "GopFramebuffer f39d82b (until the catalog pin moves past 2bb3503: --local-module driver:GopFramebuffer=<clone>) calls the display standby hooks sheng_display_standby_notify/wait_awake on setPowerState(0/1), on the blank transfer and before each flip; package/WujiDisplayStandby.cpp implements them as UniXNU-sheng PR #183 (same FSM and hook names), armed from native_legacy_display_late_probe after the backlight. disp-standby=2 (default when wuji-f has 0x20) is Stage 1C for the RM693A0: DCS 28/10 off and 11/29 on through the backlight's DSI0 command FIFO; disp-standby=1 audits only; Stage 1D (DISP_CC gating) is not ported on SM8850.",
+  "WujiPower.cpp and xnu patch 0061 (the request_power_change sniffer) are removed. WujiBacklight.cpp starts on backlight=1 (default 1; this kernel does not read PE_builtin_boot_args) and fills native_backlight_stats in sheng's layout, so BootLog prints the L / L path / L2 rows (st=4 published, xerr=0).",
+  "Observed on the device with f4c38b8 (apfs-112, wuji-f 0x000a1): wuji backlight: published as AppleARMBacklight, dsi0 1f5 cmd, level 393/fff; then wuji disp standby: disp-standby=2: mode 2, stage 3, err 0, dsi0 ctrl 1f5 (backlight stage 4). At 87.1 s a blank frame armed the FSM (display off (blank frame, 1 offs), mode 2) and 90 ms later a frame cancelled it (display on (frame or power state 1, 1 offs)); the 500 ms debounce held, so no panel DCS was sent. The L row read st=4 req=301 lvl=16 xerr=0 done=227: brightness reaches the panel through DCS 0x51. A power-key lock (DCS 28/10 off, 11/29 on) has not been exercised on that image.",
+  "Display survey (WujiDpu.c read-only, wuji-f 0x8; apfs-108 to apfs-111): MDSS DPU v13, CTL0 drives INTF1 in command mode with DSC, both VIG pipes fetch the GOP buffer at 0xfc800000 (stride 0x1900), INTF1 autorefresh 80000002. The INTF1 frame counter advanced 8 in 136 ms (about 59 transfers/s, one every second tear effect: autorefresh 80000002), so the tear effect runs near 118 Hz while the panel is refreshed at about 60 Hz; the survey's own 66 Hz estimate misreads the tear line. vsync=120 therefore overstates the presentation rate.",
+]
+completion = [
+  "The panel shows the console and the iPadOS UI at 1600x2560 without tearing or offset.",
+  "Locking with the power key turns the panel off (DCS 28/10) and unlocking turns it on (11/29) with the standby FSM in mode 2 and no fault.",
+]
+limits = [
+  "Presentation is CPU-driven on the GOP framebuffer at about 60 transfers/s; DPU direct scanout (wuji-f 0x80000) has not run on the device.",
+  "Panel standby needs GopFramebuffer f39d82b; the catalog pin 2bb3503 lacks the hooks, so CI images link the standby probe but never call it.",
+  "Stage 1D of PR #183 (DISP_CC gating) is not ported to SM8850.",
+]
+next_action = [
+  "Lock and unlock with the power key on a disp-standby=2 image and record the panel off/on lines; then set vsync to the measured rate (60) or derive native_legacy_refresh_hz from the survey until INTF1 autorefresh runs every tear effect.",
+]
+evidence = [
+  { kind = "source", reference = "scripts/build-wuji-legacy-display-27.py", result = "iPadOS 27 legacy display archive." },
+  { kind = "source", reference = "docs/HANDOFF.md", result = "Legacy framebuffer start on the device." },
+  { kind = "source", reference = "package/WujiDisplayStandby.cpp", result = "Panel standby FSM (UniXNU-sheng PR #183 hooks) with the RM693A0 DCS sequence." },
+  { kind = "source", reference = "package/WujiBacklight.cpp", result = "AppleARMBacklight over DSI0 DCS 0x51." },
+]
 
 [[area]]
 id = "input"
 status = "planned"
 components = []
-paths = ["drivers/ShengHidInput", "drivers/ShengNovatekTouch", "package/*Touch*", "package/*Button*", "scripts/*touch*", "scripts/*hid*"]
-inputs = ["Identify the input hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for input."]
-procedure = ["Follow the input stage in the porting guide and record the actual commands."]
-findings = ["Collect the first input observation, its cause when established, and the resulting implementation decision."]
-completion = ["Touches map to the display, simultaneous contacts keep stable IDs, release events arrive, and buttons produce expected HID reports."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required input inputs before implementation."]
+paths = ["firmware/touch/**", "package/*Touch*", "package/*Hid*", "patches/**/*touch*"]
+inputs = [
+  "Goodix gt9976n_thp on QUPv3 SPI at 30 MHz (vendor 0x27c6, product 0x0200 touch, 0x0210 stylus); reset GPIO 7, interrupt GPIO 158 (0x9e), coordinate range 16000x25600.",
+  "Touch configuration goodix_config.cfgb (56 KiB) extracted from the device.",
+  "vol_up on TLMM GPIO 101, active low; power and vol_down on PMK8850 PON.",
+]
+configuration = ["Kernel argument offline-key-events=1."]
+procedure = ["Port the SPI touch driver into IOHIDFamily using data-a-live pandora_touch.c and the UniXNU-sheng hid-device-24A446.json layout, then the PON and GPIO keys after UniXNU-pudding pudding_keys.c."]
+findings = ["The touch GPIOs and coordinate range were checked against the live DTB; no input driver is selected yet."]
+completion = ["Touch contacts and the volume and power keys reach the HID event system with correct coordinates."]
+limits = ["The touch configuration is not committed or listed with a hash in proprietary-files.txt."]
+next_action = ["Add goodix_config.cfgb with its SHA-256 to proprietary-files.txt and start the SPI touch driver."]
 evidence = []
 
 [[area]]
 id = "gpu"
-status = "planned"
-components = []
-paths = ["package/*Gpu*", "package/*Gmu*", "package/*Adreno*", "scripts/*adreno*", "scripts/*gpu*", "scripts/*metal*", "scripts/*turnip*", "scripts/*air*"]
-inputs = ["Identify the gpu hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for gpu."]
-procedure = ["Follow the gpu stage in the porting guide and record the actual commands."]
-findings = ["Collect the first gpu observation, its cause when established, and the resulting implementation decision."]
-completion = ["GPU submissions complete, mapping/fence handling is correct, a known image renders, and the selected Metal client presents it."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required gpu inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["Adreno740", "AdrenoFirmware", "AdrenoPM4", "ArmSmmu4K", "Sm8550Platform"]
+paths = ["firmware/gpu/**", "package/*Adreno*", "package/adreno/**", "package/WujiGpu*", "package/QcomQmp.*", "patches/**/*gpu*"]
+inputs = [
+  "Adreno 840v2 (qcom,kgsl-3d0@3d00000, chipid 0x44050a01, ubwc-mode 6, kgsl_3d0_irq SPI 300 = INTID 332, cx_host_irq SPI 80, qcom,actlr 0x32b).",
+  "GMU at 0x3d37000, HFI SPI 0x130, GMU SPI 0x131.",
+  "Firmware from the tablet (proprietary-files.txt GPU section, firmware/gpu/manifest.json): gen80200_sqe.fw 121172 bytes and gen80200_aqe.fw 25880 bytes, byte-identical to UniXNU-pudding's pins; gen80200_gmu.bin 112510 bytes, a different build from pudding's; gen80200_zap.mbn 12288 bytes, signed for this tablet.",
+]
+configuration = [
+  "CONFIG_XNU_NATIVE_ADRENO is not set. Adreno740 is selected only for the late-staged AGXAccelerator (embedded_components); the Adreno 840 hardware is package/WujiGpu.c (UniXNU-pudding pudding_gpu.c) with the user client WujiAdrenoUserClient.cpp (NativeAdreno ABI v2).",
+  "build-wuji-legacy-display-27.py embeds the four firmware files as wuji_gpu_fw.h (WUJI_GPU_FW, default a local capture directory outside the repository) in the build directory; without them the GPU objects are left out. ArmSmmu4K is the catalog kit (kits/ArmSmmu4K 83969cd) instead of the former copy in package/adreno.",
+  "Kernel arguments pudding_gpu=15, wuji-gpu-metal=1, gpu-addon=1, fb-gpu=1, fb-bgra=1, pandora_gpu_perf=9; the GPU interrupt is on by default and pandora_gpu_irq=0 keeps polling.",
+]
+procedure = [
+  "Build with the four firmware files present, boot, and read the [PUGPU] level lines up to level 14 and the wuji gpu: interrupt and submit counters.",
+]
+findings = [
+  "Observed on the device with f4c38b8 (apfs-112): Adreno 840v2 engine starting (target level=15); GMU fw init result 00000100 BOOTED, HFI READY, perf and bandwidth tables ACKED; GMU stream 5 and GPU stream 0 on their own Adreno SMMU banks (see memory); zap shader (PAS 13 at 0x9959a000) -> 0; level 14 (user interface, zap=1, hw_init=1) done.",
+  "GPU interrupt (WujiGpuPerf.c, armcpu_spi_attach as sheng GpuPowerProbe.cpp): wuji gpu: interrupt 332 attached (readback 0xa003, router 0), [PUGPU]: interrupt on (stale status 00100000 cleared); after 500 submits 497 fences arrived by interrupt (empty 0, storms 0, state 2), waits slept 435, missed 0. Fence waits now sleep until the interrupt instead of polling.",
+  "The user client still logs short fence poll timeouts: on apfs-112 the counter, shared by clients 0 to 3 and logged every 1000, reached 12001 by 267 s (13 lines). The user-client short poll is separate from the kernel fence wait above.",
+  "apfs-112 votes GX at 500 MHz (HFI GX vote 500 MHz, 2136718 KBps ACKED) and logs no DCVS line: the GPU runs at one level. DCVS that reached 578 MHz or more reset the tablet before ACD was enabled (apfs-71..78). The DCVS experiments of the former wuji-f 0x10 sub-bits are kept out of the tree.",
+  "b10 (perf P8): the fixed level's DDR vote is the DT bus-min of that level (qcom,gpu-pwrlevels-1, bin 0xfc; gpu_opp_bw_min), so 500 MHz votes index 2 (5285156 KBps) instead of index 1 (2136718 KBps, under the level's DT range 2..5). The official boards (myron, sheng) vote the level's bus-freq (3 here); bus-min is the smaller step until the busy row and the SUBMIT split show DDR starvation. The GX level and corner are unchanged; pandora_gpu_bw still overrides and wuji-f 0x80000000 (WUJI_F_GPU_BW_LOW) returns to index 1.",
+  "b10 (perf P11): with a fixed level (pandora_gpu_perf) a read-only thread sets up the GMU XO busy counter with the three writes the DCVS thread makes and logs [PUGPU] BUSY rows every 30 s (busy share, busiest second, seconds over 50 % and 90 %, submissions); it never votes and DCVS stays off.",
+  "Reset history re-read (gpu-hyper): a fixed 578 MHz ran 360 s to autoreset (apfs-85, bw index 1) and DCVS confined to 578..1200 MHz ran 360 s (apfs-86), while DCVS runs died 97 s (apfs-88, last line a GX_BW_PERF_VOTE ack), 563 s (apfs-87) and 1567 s (apfs-92, <= 500 MHz) in; fixed 500 MHz ran 1800 s (apfs-93). So the trigger is GMU level votes (GX and DDR together), not the 578 MHz corner; the risk per vote rises with frequency.",
+  "gpu-hyper: UniXNU ios-hyper (drivers/board/adreno_gen8.c, APSL-2.0, same SM8850/Adreno 840v2, runs 222..1050 MHz with a governor) differs from wuji in the GMU perf table: 15 GX levels + off (KGSL legacy gx_votes[16]; 191, 282, 461 MHz dropped) and 2 GMU levels + off (475/0x38, 700/0x80; a6xx_hfi.h cx_votes[4]; UniXNU-myron sends the same 2), ACV perfmode only from 10687500 KBps, no ACD/CLX. wuji sent 18 GX + off and the DT's 4 GMU levels + off (one more than cx_votes[4] holds) with ACV perfmode on every level. apfs-135: that full profile (WUJI_GPU_VARIANT 7) reset at a fixed 500 MHz after ~165 s while the legacy control ran 600 s, so the default build is legacy again (WUJI_GPU_VARIANT 0, compile time; parts 1 ACV threshold, 2 two GMU levels, 4 the 15-level GX table); apfs-136-gpu-A/B/C bisect parts 1/2/4 one at a time. wuji-f 0x8000000 forces the legacy profile whatever was built. pandora_gpu_perf keeps the legacy index (9 = 500 MHz) and maps to the active table.",
+  "gpu-hyper governor (wuji-f 0x10 without pandora_gpu_perf): ios-hyper gov_thread's rules (look 16 ms, wake 902 MHz after idle, rest 222 MHz after 300 ms idle, 422 MHz floor while drawing, 50 % load target, 85 % jump, down after 200 ms, 4 ms frame rule, 5 s stuck guard), busy from the GMU XO counter, frame time from the fence interrupt, ceiling 1050 MHz under wuji_cpu's GPU caps, bandwidth = DT bus-freq; [PUGPU] gov lines every 30 s and per 500/578 crossing (first 200). With pandora_gpu_perf set, 0x10 runs the step test instead (578/646/726 MHz GX-only steps at 120/180/240 s, back at 300 s, 500<->578 toggles 330-390 s, 500<->646 with DDR 420-480 s, then the fixed level). Not booted yet.",
+]
+completion = ["The GMU starts, the CP runs the SQE firmware and a submitted command buffer signals its fence.", "Fences complete by interrupt with no missed wake-ups over a full boot."]
+limits = [
+  "The firmware is read from a local capture directory by the build script, not from .cache/firmware through extract-files.py.",
+  "The GPU runs at one level (500 MHz) by default; the gpu-hyper governor (wuji-f 0x10) and step test are not booted yet.",
+]
+next_action = [
+  "Read the firmware from .cache/firmware/wuji-gpu (extract-files.py with the GPU section) and check it against firmware/gpu/manifest.json before embedding.",
+]
+evidence = [
+  { kind = "source", reference = "package/WujiGpu.c", result = "Adreno 840v2 bring-up (pudding_gpu.c) with the zap PAS load and the interrupt filter." },
+  { kind = "source", reference = "package/WujiGpuPerf.c", result = "GPU interrupt attach on SPI 300." },
+  { kind = "source", reference = "scripts/build-wuji-legacy-display-27.py", result = "Firmware embedding and GPU object build." },
+  { kind = "source", reference = "UniXNU ios-hyper drivers/board/adreno_gen8.c (melvincarroz/ios-hyper 37ab547, APSL-2.0)", result = "Credit: the KGSL-shaped perf table (gpu_speeds/gmu_speeds), ACV perfmode threshold (bus_table_fill) and governor (gov_thread) adapted in package/WujiGpu.c with an APSL-2.0 attribution comment. drivers/board/Peach* (GPL-2.0-only) not used." },
+]
 
 [[area]]
 id = "network"
+status = "implemented"
+components = ["Ath12kWifi"]
+paths = ["package/*Wifi*", "patches/**/*wifi*", "patches/Ath12kWifi/*", "firmware/peach/**", "scripts/build-ath12k-wifi.py", "scripts/stage-wifi-firmware.py", "scripts/build-wifi-userspace.py", "scripts/stage-wifi-runtime.py"]
+inputs = [
+  "Qualcomm WCN7860 Peach v2 Wi-Fi/Bluetooth combo (PCI 17cb:110e; Android cnss-peach supported-ids 0x110e) on PCIe0, pcie@1c00000 (parf 0x1c00000, dm_core 0x4_0000_0000, MEM32 0x40300000 + 0x3d00000); iommu-map RID 0x100 -> apps SMMU SID 0x1401; msi0 = GIC SPI 141, msi-map to gic_its.",
+  "Board wiring from wuji's Android devicetree, equal to UniXNU-pudding's Xiaomi 17 (same SM8850 + WCN7860): WLAN_EN TLMM 16, sw-ctrl 18, wlan-sw-ctrl 19, host-sol 204, dev-sol 205, PERST 102, CLKREQ 103, WAKE 104; rails on apps RSC DRV 2: L3G_E0, L3K_E1, L2G_E0, S2J_E1, S8F_E0, S7F_E0, S1J_E1.",
+  "Firmware in the cnss layout from the tablet's /vendor/firmware_mnt/image/peach (firmware/peach/manifest.json, proprietary-files.txt Wi-Fi section): amss20.bin, phy_ucode20.elf, aux_ucode20.elf, bdwlan.elf and 72 bdwlan.eXX board files, regdb.bin, Data20.msc, qdss configs. Not in linux-firmware. The factory wlan_mac.bin (peach_v2) is the device identity and is never listed or staged.",
+]
+configuration = [
+  "Ath12kWifi pinned at 1846d2d (feeds.toml) with patches/Ath12kWifi (WCN7860 definition from the official SoC tree xlie-linux 738c22f), built -Os by scripts/build-ath12k-wifi.py.",
+  "Board: package/WujiWifiProbe.cpp (nw_abi callbacks, sheng WifiProbe.cpp shape) over package/WujiWifi.c (UniXNU-pudding pudding_wifi.c sequence, GPL-2.0-only: power, PCIe0, own SMMU context on the catalog ArmSmmu4K kit, DMA arena from single pages); network side: UniXNU-sheng WifiNet.cpp verbatim; /arm-io/wlan from dts/wuji.dts.",
+  "Gate: wuji-f 0x2 (survey/link) and 0x20000 (the Ath12kWifi stack); 0x10000 stops before the first write. Started from the staged feature thread of package/LegacyDisplayProbe.cpp through wuji_wifi_probe.",
+  "Userspace (sheng/aston payload.runtime wifi_tool, wifi_launchd_cache, wifi_bin_prefix = wifi-bin), staged by hand until the board adopts payload.runtime: scripts/stage-wifi-runtime.py runs scripts/build-wifi-userspace.py (sheng verbatim without the WCN7850 firmware download), merges org.unixnu.wifi.supplicant into the 24A446 launchd cache with build-boot-runtime.py merge_launchd_cache/sign_launchd_cache, adds wifi-bin, etc/wifi, daemons and xpc with addon-add-dir.py and appends the two CDHashes with trust-append-module.py; the result is passed as WUJI_GPU_ADDON (combined with the GPU, Peach and Bluetooth firmware). Patch 0062 mounts /private/var/ngpu/xpc and /private/var/ngpu/wifi-bin.",
+  "no-lc=1, as sheng and aston: the owner-trusted supplicant passes AMFI launch constraints.",
+]
+procedure = [
+  "Power, PCIe0 link and BAR0 (milestone 1), BHI and the own SMMU context (milestone 2a) on WujiWifi.c; then the official stack: MHI, QMI, firmware ready, scan. Wi-Fi takes the WCN supplies from package/WujiWcnPower.c (shared with Bluetooth 0x80), then drives WLAN_EN.",
+]
+findings = [
+  "Observed on the device (apfs-110, wuji-f 0x10280eb): rails on, WLAN_EN high; PCIe Gen3 x2, PARF LTSSM 0x111; bus 1 device 0: vendor 0x17cb device 0x110e; BAR0 0x40400000; BHI ee 0 (PBL); milestone 1 PASS: WCN7860 0x110e17cb on PCIe0. Then SID 0x1401 -> bank 79 slot 9 ASID 1, IOVA 0x20000000/0x920000 at pa 0x912238000; firmware stage 0: 7471168 bytes, 14 AMSS segments; BHI SBL download 0; 20 ms after BHI: ee 1 MHI state 1; milestone 2a PASS: Peach in SBL.",
+  "apfs-111 (every feature on, Wi-Fi at about 145 s): milestone 1 passed again, then stopped in own SMMU context for SID 0x1401 (phase 3): 12. The 9.1 MiB physically contiguous arena failed: vm_page_find_contiguous(num=2336) scanned 1199434 pages and found none with 456122 pages wired. This is fragmentation late in boot, not an address limit; the context's translation makes physical contiguity unnecessary. The arena is now built from single pages mapped through the own context.",
+  "Core decision (official-vs-ours review of 2026-12-16): the target is the official Ath12kWifi with a WCN7860 hw entry (Linux xlie-linux wifi7 hw.c wcn7860 hw2.0: fw.dir WCN7860/hw2.0, m3_loader driver, download_aux_ucode, qcc2072_ops) carried as a patch and upstreamed; the board fw_get maps amss/m3/aux_ucode/board names to the cnss files (phy_ucode20.elf as m3 is a hypothesis; board-2.bin is built from the bdwlan files as sheng's make-wifi-fw.py does). Go/no-go is one boot reaching QMI WLFW firmware ready and calibration; otherwise the UniXNU-pudding u0er Peach core behind an nw_abi adapter, which reached FW_INIT_DONE, CAL_DONE and passive scans on the same SoC but no association. Decided by apfs-114: the official stack reached firmware ready.",
+  "apfs-112 (f4c38b8, wuji-f 0x000a1) did not run Wi-Fi: Bluetooth was tested alone (see bluetooth).",
+  "wuji's polled RPMh completion (CMD_STATUS issued+completed, 100 ms bound) is kept over sheng's fixed TCS: wuji's apps RSC DRV 2 has three active TCSs shared by Wi-Fi, Bluetooth, touch, audio, SOCCP start and GPU, and the poll is proven on every Wi-Fi and touch vote; the missing part is one lock around pick, write and wait.",
+  "The official stack is built and linked (128 objects, check-mainline-link and check-ath12k-exports pass).",
+  "apfs-114 (e5db09a): firmware ready, WMI up, en0 up for wifid; wifid read caps/power/country but never scanned (no UI client, no known network) and no supplicant held the control channel.",
+  "apfs-117 (0894c3a, with the supplicant userspace and no-lc=1): control owner up, then auto join rounds saw 25 and up to 48 networks; 600 s clean.",
+  "The merge of align/official and wifi/official (Bluetooth, standby, GPU interrupt, 120 Hz, GeniI2c with Wi-Fi) is built but not yet booted.",
+  "b10 (perf P7): without a trusted MSI the stack's worker polled every 1 ms for good (apfs-131: about 25000 rounds and 1.3-2.2 s of CPU per 30 s, frames 0, interrupts 0). It now sleeps until the module's next timer, at most 10 ms (20 ms after 30 s quiet), while the interface is up, the station is off or idle, no teardown is draining, the scan count has not moved and no step was busy for 2 s; msiWait returns at once on an MSI or sheng_wifi_wake (a queued frame, a wifid control request), and scanning, authentication, association or a link go straight back to 1 ms. The 30 s worker row adds back-off ms and waits; wuji-f 0x40000000 (WUJI_F_WIFI_POLL_1MS) keeps the 1 ms loop.",
+]
+completion = ["The interface associates and transfers packets."]
+limits = [
+  "MSI delivery on SPI 141 through Gunyah is unproven (the probe falls back to polling; PCIe0 MSIs go to the GIC ITS).",
+  "The mainline runtime scans only through the supplicant: nw_wifi_scan queues NW_CONTROL_SCAN_REQUEST, which needs a control owner (apfs-114: control owner 0, no scan).",
+  "wifid scans only for interactive clients (Settings > Wi-Fi, Control Center, Setup) or auto-join candidates; an unattended boot with no known network never scans.",
+  "The system cannot save the network password (network.md): every reboot needs a manual join.",
+  "aonsensed respawns every 10 s and reads CARD_CAPABILITIES each time (separate issue).",
+  "Wi-Fi and Bluetooth take the WCN rails and RF clock from one owner (package/WujiWcnPower.c, sheng WcnPower.h shape) on one apps RSC DRV 2 owner (package/Sm8850Platform/Sm8850Rpmh.c over sheng QcomRpmh.c); not yet run together on the device.",
+  "Data persists (data-persist=2) and the addon install only writes files, never deletes: once an image with the userspace layer boots, /private/var/ngpu/xpc (launchd cache + detached signature) and wifi-bin stay on Data. Every later image carrying patch 0062 must therefore carry the same layer, or at least the cache CDHash in its owner trust (the merge is deterministic, so a rebuild from the same OS gives the same cache hash); booting an older 0062 image with addon3/addon4 trust (for example the apfs-114 image) would mount a cache whose signature is not trusted. Images without 0062 do not mount xpc and are unaffected.",
+]
+next_action = [
+  "Boot the merged image (wuji-f 0x2600af, Wi-Fi and Bluetooth together): Wi-Fi scans as apfs-117 and Bluetooth boots its firmware as apfs-118 on one WCN power owner; then join a network by hand in Settings > Wi-Fi.",
+]
+evidence = [
+  { kind = "source", reference = "package/WujiWifi.c", result = "WCN7860 power, PCIe0 link, BAR0, own SMMU context and the DMA arena from single pages." },
+  { kind = "source", reference = "package/WujiWifiProbe.cpp", result = "nw_abi board callbacks for Ath12kWifi." },
+  { kind = "source", reference = "package/WujiWifiPcieData.h", result = "PCIe0 PHY, state-manager and branch sequences from the Android devicetree." },
+  { kind = "source", reference = "patches/Ath12kWifi/series", result = "WCN7860 Peach support patches for the official component." },
+  { kind = "source", reference = "proprietary-files.txt", result = "Wi-Fi firmware paths and SHA-256 digests." },
+]
+
+[[area]]
+id = "bluetooth"
+status = "implemented"
+components = ["QcaBluetooth"]
+paths = ["package/WujiBt*", "package/QcaBtFirmware.c", "package/BluetoothFirmware.*", "package/Sm8850Platform/**", "patches/QcaBluetooth/**", "firmware/bluetooth/**", "dts/wuji.dts", "patches/xnu-12377/0071-sheng-bluetooth-runtime.patch", "scripts/build-bluetooth-userspace.py", "scripts/stage-bluetooth-firmware.py", "scripts/stage-bluetooth-runtime.py", "scripts/stage-launchd-environment.py"]
+inputs = [
+  "The Bluetooth side of the WCN7860 Peach (bt_peach, qcom,peach-bt): HS-UART hsuart0 = QUPv3 wrapper 3 (0x19c0000) SE5 at 0x1994000 (Linux uart18), GIC SPI 587, pins CTS 24, RTS 25, TX 26, RX 27 (function qup3_se5 = 1), sw-ctrl TLMM 18 (read only).",
+  "BT_EN: PMH0104 (SPMI SID 9) GPIO 5, PPID 0x98c on SPMI bus 1 (APID 2226, owner EE 0), not a TLMM pin.",
+  "Supplies on apps RSC DRV 2: S2J_E1, S1J_E1, S7F_E0, S8F_E0, L6K_E1, L3G_E0, L2G_E0; RF clock RPMH_RF_CLK1 (cmd-db C1A_E0). All but L6K_E1 (bt-ant-ldo) are Wi-Fi's too (Wi-Fi's antenna LDO is L3K_E1); package/WujiWcnPower.c owns them.",
+  "UART clock gcc_qupv3_wrap3_s5_clk (vote 0x52018 bit 17, branch 0xa8630) from RCG 0xa8640 in manual mode, GPLL0 even (gcc-kaanapali.c).",
+  "Firmware, chip family BRAHMA, from the tablet's /vendor/bt_firmware/image (firmware/bluetooth/manifest.json, proprietary-files.txt): rampatch brhbtfw20.tlv and NVM brhbtnv20.bin, version BTFW.BRAHMA.2.0.1-00273-PATCHZ-1.",
+]
+configuration = [
+  "wuji-f 0x80 starts package/WujiBt.cpp from the staged feature thread; with Wi-Fi (0x2) too, both take the WCN supplies from package/WujiWcnPower.c.",
+  "Protocol: the official QcaBluetooth core (catalog pin a474093, built from QCA_BLUETOOTH_DIR at 745fa87) with patches/QcaBluetooth/0001-qbt-board-variant-peach.patch (qbt_boot_variant, Peach names, BRAHMA peripheral baud); Linux btqca.c unchanged.",
+  "UART clock: package/Sm8850Platform/Sm8850GeniUart.c, the body of UniXNU-sm8550-common kits/Sm8550Platform Sm8550GeniUart.c (2dc650c) with the SM8850 root 0xa8640; Sm8850Gcc.c votes wrapper 3 and SE5.",
+  "Firmware: package/QcaBtFirmware.c (sheng BluetoothFirmware.c with the Peach names) reads /private/var/ngpu/firmware/qca/<name> from the Data addon prefix firmware/qca.",
+  "Runtime (the official path, UniXNU-sheng 639d6a0): QcaBluetooth src/qbt_transport.c is built into the kernel (UART.SK kernel control and pipe, kern.qbt_boot, kern.qbt_power_on). WujiBt.cpp wuji_bt_early runs at the late probe, before launchd: the BD address from /chosen unique-chip-id (sheng's FNV-1a domain unixnu-bluetooth) on /chosen mac-address-bluetooth0 and /arm-io/bluetooth local-mac-address, an IOService named bluetooth with the node's transport-encoding 1 and transport-speed 3200000 (dts/wuji.dts, sheng's node), qbt_create and qbt_transport_init. The worker touches the hardware only after the feature thread's bluetooth step (after Wi-Fi's), then runs sheng's worker loop polled (power requests with qbt_transport_power_result, qbt_set_service(qbt_transport_active()), RX into qbt, qbt_transport_tx_take into qbt_transmit, qbt_step; power off 0.5 s after bluetoothd closes). The address is never logged.",
+  "Userspace: scripts/build-bluetooth-userspace.py is sheng's verbatim (QcaBluetooth tools/build-userland.py against the OS image's /usr/sbin/bluetoothd, SHA-256 cfd94854..., patch-ios27, build-type0, build-bluetool); scripts/stage-bluetooth-firmware.py is wuji's (local Peach files, no URL). scripts/stage-bluetooth-runtime.py adds bluetooth-bin, bluetooth-lib and firmware/qca to a hand-built addon and appends their CDHashes; scripts/stage-launchd-environment.py --bluetooth-report merges the BlueTool launchd_job_overrides into the one signed xpc/launchd.plist with the Wi-Fi job (build-boot-runtime.py's single merge_launchd_cache call). board.toml [payload.runtime] records bluetooth_tool and bluetooth_target as sheng. patches/xnu-12377/0071 mounts bluetooth-lib over /usr/lib and bluetooth-bin over /usr/sbin, gated on wuji-f 0x80 (sheng gates on bluetooth=1; the command line has no room).",
+]
+procedure = [
+  "Boot with wuji-f 0x80 and read the wuji bt: lines: loopback at 3.2 Mbaud and 115200, SPMI BT_EN, RPMh votes, then the qca<6> download lines and qbt_boot.",
+  "With the runtime addon (stage-bluetooth-runtime.py, then stage-launchd-environment.py --bluetooth-report): before load_init_program 'wuji bt: before launchd: address 1, chosen 1, node 1, service 1; transport 0' and '[bluetooth-runtime] library=5/0 executables=5/0'; after the bluetooth step '[bluetooth] power=1 result=0 baud=3200000', '[bluetooth sk] ctl_register ... error=0', '[bluetooth sk] connect', 'channel spec', 'TIOCSETA ... accepted'; BootLog [bluetooth proc] shows bluetoothd started once. Then Settings > Bluetooth on and scan.",
+]
+findings = [
+  "apfs-110 and apfs-111 stopped at step 4: SE5 RCG 0xa8640 was in manual mode at XO (cfg 0x100000, dfs 0x8020, bit 0 clear), so the DFS-level picker found no 115200 rate. Programming the root by hand as Sm8550GeniUart does (M/N/D, GPLL0 even) fixed it.",
+  "Observed on the device with f4c38b8 (apfs-112, wuji-f 0x000a1): SE5 RCG 0xa8640 for 115200 baud -> 0 (cfg 0x2601 m 0x180, 7372800 Hz) and for 3200000 baud -> 0 (51200000 Hz); loopback 16 of 16 bytes at both rates; SPMI arbiter v8, BT_EN PPID 0x98c (bus 1) -> APID 2226; eight RPMh votes on TCS0 done=1; supply and clock votes -> 0.",
+  "Then QCA Product ID 0x21, SOC Version 0x40210200, ROM 0x200, Patch 0x6d58; brhbtfw20.tlv (299212 bytes) and brhbtnv20.bin (13818 bytes) downloaded; QCA FW build version BTFW.BRAHMA.2.0.1-00273-PATCHZ-1_DEF; QCA setup on UART is completed; qbt_boot 115200 baud -> 0 (state 2); qbt stats: commands 1297, timeouts 0, malformed 0, hw errors 0; milestone 2 -> 0, controller left powered.",
+  "The controller is driven in polled FIFO mode with no interrupt, DMA or SMMU stream; QcaBluetooth's qbt_geni (SE DMA, SPI 587, IBS wake on TLMM 27, QUP3 stream 0x4c3) is the next transport step.",
+  "BT_EN is a PMIC GPIO on SPMI bus 1, which the official BluetoothProbe (TLMM enable) cannot express: WujiBt.cpp carries a bus-aware SPMI v8 access (data-a-live pandora patches 0247/0252/0255).",
+  "apfs-131: bluetoothd powered the chip (THIRD_PARTY_DONGLE over UART, firmware v36724, LMP 14) at 102.2 s, reached PoweredOn at 102.8 s and LE-scanned with real advertisements to the end of the log; Apple vendor commands, host flow control and hardware scan filters are refused without effect. The [bluetooth scan] and [bluetooth ibs] rows read zero because nothing filled them: b10 fills them in WujiBt.cpp's 1 s stats tick as sheng BluetoothProbe.cpp:492-503 does (IBS counts, discovery commands sent/replied/status, inquiry results, LE and extended reports); the unarmed, cancel-timeout and wake columns stay 0 (sheng's GENI interrupt path).",
+]
+completion = [
+  "The controller boots its firmware at 115200 and switches to the operating rate.",
+  "The native stack scans and pairs; Wi-Fi and Bluetooth run together under one WCN power owner.",
+]
+limits = [
+  "The UART.SK transport, the patched bluetoothd and the runtime mount are built and host-checked but unbooted; the first boot must show whether BlueTool's kern.qbt_power_on (about 83 s on apfs-126, 30 s wait) is answered by the bring-up after the bluetooth step (about 100-104 s with 20 ms pacing) or only by a later Settings toggle.",
+  "RX is polled (1 ms while bluetoothd has the transport, 10 ms otherwise) with RFR flow control; no UART interrupt, no IBS wake interrupt: enough for HCI and scanning, not tuned for A2DP throughput.",
+  "The shared WCN power owner (package/WujiWcnPower.c) has not run on the device with both radios yet.",
+  "Package CI builds QcaBluetooth only when QCA_BLUETOOTH_DIR is set; the drivers/QcaBluetooth submodule at a474093 is not added.",
+]
+next_action = [
+  "Boot the runtime addon (wuji-f 0x80 with Wi-Fi), check Settings > Bluetooth (power, scan, pairing), then move to qbt_geni (SE DMA, the UART interrupt, IBS wake on TLMM 27) for throughput.",
+]
+evidence = [
+  { kind = "source", reference = "package/WujiBt.cpp", result = "Peach power, SPMI BT_EN, RPMh votes and the qbt platform callbacks." },
+  { kind = "source", reference = "package/Sm8850Platform/Sm8850GeniUart.c", result = "SE5 UART root programmed as Sm8550GeniUart with root 0xa8640." },
+  { kind = "source", reference = "patches/QcaBluetooth/0001-qbt-board-variant-peach.patch", result = "QcaBluetooth board variant for the Peach names." },
+  { kind = "source", reference = "firmware/bluetooth/manifest.json", result = "Sizes and SHA-256 of the Peach Bluetooth firmware." },
+]
+
+[[area]]
+id = "appsync"
+status = "implemented"
+components = ["AppSync"]
+paths = ["patches/xnu-12377/0075-sheng-appsync-runtime.patch", "patches/xnu-12377/0076-sheng-appsync-user-trust.patch", "scripts/stage-appsync-runtime.py", "package/WujiUsbXdci.h"]
+inputs = [
+  "UniXNU scripts/appsync (AppSync Unified 235aca6 port, GPL-3.0-or-later): UniXNUAppSync.dylib (AppSync.m, Signing.m, BacklightMode.m), libunixnu-ldid.dylib from the ldid/OpenSSL/libplist sources pinned in signer-sources.json, unixnu-appinst.",
+  "The 24A446 installd, backboardd, MobileInstallationHelperService and SpringBoard, read from the OS image at staging time; build.py refuses any whose SHA-256 differs from its pins (they match wuji's image). Never in git.",
+  "USB device mode: wuji-f 0x100 (WujiUsbXdci.cpp + WujiQcomDwc3.cpp with Apple's USB stack); lockdownd pairing and installation_proxy.",
+]
+configuration = [
+  "wuji-f 0x20000000 (WUJI_F_APPSYNC) replaces sheng's appsync=1 in the runtime mounts (0075) and the four trust sites (0076); payload.runtime.appsync = true documents sheng's key with the table off.",
+  "scripts/stage-appsync-runtime.py runs build-boot-runtime.py's AppSync path (465-481, trust 560-583) on wuji's hand-built addon, after stage-bluetooth-runtime.py and stage-launchd-environment.py.",
+  "The b11b test set is wuji-f=0x25a201ae (0x1 off, 0x100 on) with wuji-autoreset=900; the USB console (0x1) and XDCI (0x100) exclude each other.",
+]
+procedure = [
+  "Mac: idevicepair pair (tap Trust), idevicepair validate, then ideviceinstaller -i App.ipa (unsigned or fakesigned, decrypted arm64); the app appears on the Home Screen and launches.",
+]
+findings = [
+  "The SHA-256 of the four 24A446 executables in wuji's OS image equals UniXNU scripts/appsync/build.py PINS (b11 design check), so build.py runs unchanged.",
+  "wuji's 0059 (wuji-vmm-hide=1: backboardd reads vmm-present 0) and BacklightMode.m (initBLControl: 3 -> 1) choose the same physical backlight control; with both, BacklightMode.m sees mode 1 and changes nothing. 0059 stays (it works without AppSync).",
+]
+completion = [
+  "An unsigned IPA installs from the Mac, launches, stays up, and is still installed and launchable after a reboot with the bit set.",
+]
+limits = [
+  "Not booted on wuji. apfs-104 proved pairing with wuji-f 0x100 alone; b11b is the first 0x100 boot next to Wi-Fi, Bluetooth and audio.",
+  "With 0x100 the USB console is off: evidence comes from BootLog on UFS and idevicesyslog on the Mac.",
+  "FairPlay-encrypted (App Store) apps do not run. Apps installed through AppSync fail to launch on boots without 0x20000000 (no trust), and work again when it is back.",
+]
+next_action = [
+  "Boot b11b: pair, validate, install the test IPA, launch; then re-check the installed app on a console boot (0x25a200af).",
+]
+evidence = [
+  { kind = "source", reference = "patches/xnu-12377/0075-sheng-appsync-runtime.patch", result = "sheng 639d6a0 runtime mounts, gate wuji-f 0x20000000." },
+  { kind = "source", reference = "patches/xnu-12377/0076-sheng-appsync-user-trust.patch", result = "sheng 639d6a0 user trust (ubc_cs_blob_add registration, exec platform clear), gate wuji-f 0x20000000." },
+]
+
+[[area]]
+id = "cellular"
 status = "planned"
 components = []
-paths = ["drivers/Ath12kWifi", "package/*Wifi*", "package/MhiBoot*", "scripts/*wifi*", "scripts/*mhi*"]
-inputs = ["Identify the network hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for network."]
-procedure = ["Follow the network stage in the porting guide and record the actual commands."]
-findings = ["Collect the first network observation, its cause when established, and the resulting implementation decision."]
-completion = ["Scanning, association, address configuration and sustained receive/transmit traffic pass with the selected firmware."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required network inputs before implementation."]
+paths = ["package/*Modem*", "package/*Qmi*"]
+inputs = ["The 5G SKU has a modem; its firmware and interfaces are not yet recorded."]
+configuration = ["No cellular component is selected."]
+procedure = ["Identify the modem firmware partitions and QRTR services."]
+findings = ["No cellular work has started."]
+completion = ["The modem boots, registers on a network and carries a data session."]
+limits = ["Outside the current bring-up scope."]
+next_action = ["Record the modem firmware partitions of TB324ZC."]
 evidence = []
 
 [[area]]
 id = "audio"
+status = "implemented"
+components = []
+paths = ["firmware/adsp/**", "firmware/audio/**", "package/*Audio*", "package/GeniI2c.*", "scripts/stage-audio-firmware.py", "patches/xnu-12377/0068-sheng-audio-addon-mount.patch", "patches/xnu-12377/0069-wuji-audio-quiesce.patch", "patches/xnu-12377/0070-wuji-audio-stale-bundle.patch", "patches/xnu-12377/0073-unixnu-realtime-computation-clamp.patch", "package/ButtonProbe.cpp", "hal/**", "scripts/build-sheng-audio-hal.py", "scripts/stage-audio-runtime.py", "scripts/stage-launchd-environment.py"]
+inputs = [
+  "ADSP (LPASS Q6) firmware from the tablet's /vendor/firmware_mnt/image: adsp.mdt with adsp.b00-b54 and adsp_dtb.mdt with adsp_dtb.b00-b02 (PAS images), plus the adsp*.jsn service-registry files (proprietary-files.txt ADSP section, firmware/adsp/manifest.json).",
+  "Two Awinic AW882xx smart amplifiers on i2c@a90000 (QUP SE4, SDA/SCL GPIO 36/37): 0x34 (channel 0, reset GPIO 114) and 0x37 (channel 1, reset GPIO 69); supplies L1G_E0 1.2 V and L12B_E0 1.8 V; speakers fed from the primary MI2S (GPIO 122 SCK, 123 DATA0, 124 DATA1, 125 WS).",
+  "ADSP numbers: SMEM pid 2, SMP2P items 443 in / 429 out, crash item 423, IPCC client 3 (LPASS) on SPI 246; audio streams SID 0x1001/0x80 and 0x1041/0x20 (see memory).",
+]
+configuration = [
+  "No audio component is selected. wuji-f 0x4 starts package/WujiAudio.cpp (the GLINK/SMEM engine of WujiSoccp.cpp, itself sheng AdspProbe.cpp, plus sheng AudioProbe.cpp's GPR/APM commands) last in the staged feature thread; 0x40000 is the read-only look mode, 0x400 the tone (once per boot, battery >= 30 %: both amplifiers loaded from their scripts, powered with Awinic's start sequence and unmuted 12 dB below the acf's volume while zeros stream, a 1 s 1 kHz -24 dBFS tone on the primary MI2S SD1, the DSP's return of zero periods required before the power-up and the unmute, the amplifiers' status read every 50 ms, muted and down before the graph stops), 0x4000000 32-bit I2S slots (the board's 48 kHz 2 x 32-bit format; the tone boot is wuji-f 0x42204af).",
+  "WujiAudioPas.c loads the ADSP with SCM PAS from /private/var/ngpu/firmware/qcom/adsp/; WujiAudioAmp.c replays the register scripts aw882xx-34.txt/aw882xx-37.txt from /private/var/ngpu/firmware/audio/. scripts/stage-audio-firmware.py OUT stages both for the Data addon (addon-add-dir.py IN.bin OUT.bin firmware OUT/firmware): the ADSP files checked against firmware/adsp/manifest.json and adsp.mdt (bss segments 29 and 53 have no file), and the scripts derived from the tablet's aw882xx_acf.bin Music profile (channel 0 = 0x34, 1 = 0x37; 106 registers 0x03-0x89 in Android's load order with aw_dev_reg_value_check's masks, so a replay leaves the amp powered down and muted; pinned in firmware/audio/manifest.json). The kernel takes 0x03-0x7f (96) and never writes the test, trim and efuse registers among them (0x2f, 0x30, 0x6f-0x75: read and compared only).",
+  "Period buffer: 64 KiB at 0xAF000000 (below 4 GiB, Device mapping), 48 kHz stereo, 480-frame periods, 4 in flight.",
+  "Service (b8, the official way): UniXNU-sheng 639d6a0 package/ShengAudioService.cpp verbatim (built as a late object, literals moved to __DATA_CONST) with ShengAudioAbi.h; WujiAudio.cpp brings the path up once (pathUp), publishes ShengAudio after SPF ready and serves the plug-in with sheng AudioProbe.cpp's serve logic (ring periods cleared as taken, 300 ms lead floor, 5 s keep) and wuji's AW88480 ladder at each start; wuji-f 0x4 alone serves dry (amplifiers never powered, same ladder timing, lock-sound press at 260 s), 0x4 | 0x400 with the speakers (-6 dB clamp). patches/xnu-12377/0068 mounts /private/var/ngpu/audio over /System/Library/Audio/Plug-Ins/HAL (sheng zzyd, context regenerated after 0062); 0069 calls wuji_audio_quiesce (amplifier resets low) on reboot(2), wuji-autoreset's reset and panic.",
+  "iOS side (sheng verbatim): hal/ShengAudioPlugIn.c and hal/Info.plist, built by scripts/build-sheng-audio-hal.py OUT arm64e-apple-ios27.0 (ad-hoc signed ShengAudio.driver, transport Thunderbolt, loaded by audiomxd). scripts/stage-audio-runtime.py IN OUT --os-image <24A446 system dmg> is build-boot-runtime.py's payload.runtime audio path by hand (board.toml [payload.runtime], enabled = false, records audio_tool/audio_target/audio_system_plugins as sheng): addon-add-dir audio/ShengAudio.driver (audio_system_plugins = [] on wuji: the union keeps the OS's plug-ins visible), only the missing CDHashes appended with trust-append-module.py; it checks the NGPUADD2 header and the 64 MiB cap, re-parses every trust module and runs codesign --verify --strict on the bundle as extracted from the addon before writing OUT.",
+]
+procedure = [
+  "Stage the audio firmware (scripts/stage-audio-firmware.py) into the Data addon, boot with wuji-f 0x42204af and read the audio: lines (expected ladder: amplifiers loaded -> ADSP started -> SPF ready -> SMMU -> PRM 3072000 Hz -> graphs -> on (muted) -> unmuted -> tone done -> down). Back to look mode: 0x2600af.",
+]
+findings = [
+  "Observed on the device (apfs-109, apfs-111, look mode): audio: adsp survey items 0x30c sk 0xffffffff ours 0 theirs 0, so the boot loaders leave the ADSP off and wuji must start it; no PAS, ARC or BCM line has been logged yet.",
+  "Amplifier bus on apfs-111: SE4 fw 0x301 if_disable 0 dma_mode 0 (FIFO interface not fused off, so Android drives this SE in FIFO or SE-DMA mode), GPI stream 0xb6 one to one, then ev type=0x22 code=16 on 0x34 and gpii 1 ch 0 timeout on 0x37: amplifiers answering 0. Look mode never releases the reset GPIOs 114 and 69, so the NACK proves nothing about the parts.",
+  "The SCM path wuji's ADSP start uses (one global lock and WAITQ handling) is the one the GPU zap load runs on every boot (zap shader (PAS 13) -> 0); on SM8850 two concurrent SCM callers wedged TrustZone in data-a-live's pandora bring-up.",
+  "Same-SoC reference: data-a-live pandora (Xiaomi 17 Pro, SM8850) reached speaker output with the ADSP carveout write-combined, an LP0 BCM vote, amplifier I2C in FIFO mode and no IPCRTR; wuji keeps its Device-mapped carveout stores until the ADSP start is measured.",
+  "apfs-125/126: audiomxd loaded BTAudioHALPlugin twice (11 plug-ins, audioID 1 and 2) because 0068's union lists the OS's HAL directory below /private/var/ngpu/audio (UniXNU native-union-readdir-eof), so a carried copy is a duplicate; the second instance's listeners spun on launchd error 37 (~12k/s) until jetsam killed audiomxd at 75 MB every ~100 s. Dropping the bundle from the addon (audio_system_plugins = []) was not enough: the addon extractor never deletes, so apfs-125's copy stayed on Data. Patch 0070 removes it after the Data mount (4 unlinks, 2 rmdirs, 'wuji-data: stale BT bundle N removal E'; 2 on later boots); drop 0070 once a Data pull shows the directory gone.",
+  "apfs-127: audiomxd's plug-in Initialize ran at 63.96 s (the mlock of ShengAudio's 0xc000 __TEXT) before ShengAudio existed (published 130.08 s after SPF ready), so it never connected (opens=0, loads=0, no trace) and the HAL never called StartIO, even at the 260 s lock press. Sheng's plug-in connects at Initialize and the HAL builds the device from what it reads then (latency/safety offset 14400/15360; 960/1920 unconnected); sheng's service is up before launchd because its ADSP firmware comes from 'modem:' in the kernel, wuji's from the Data addon (~58 s). b8e: WujiAudio.cpp publishes ShengAudio at ~52 s (wuji_audio_publish, the feature thread's first step, no hardware: the shared page and the service), keeps the plug-in and ShengAudioService.cpp verbatim, remembers starts asked for before serving (served through the full ladder once the path is up; refused once the bring-up ends: dead). Chosen over a plug-in watcher (late connect) because that changes sheng's plug-in, rebuilds the addon trust, leaves the HAL's device built unconnected and cannot undo an early failed StartIO.",
+  "b10 (apfs-131 unified log, scratchpad b10-verify.md): audiomxd routes system sounds to ShengAudioDevice (87.1 s, SpringBoard's ConnectedToPower chime SSID 1106: StartIO on the plug-in), but its IO thread was refused real time: configure_thread_for_realtime thread_policy_set failed, Thread Parameters 1638400 1200000 1638400 (computation 1200000 ticks = 62.5 ms at 19.2 MHz, over max_rt_quantum 960000 = 50 ms), and the IO context stopped after 0 frames. patches/xnu-12377/0073-unixnu-realtime-computation-clamp.patch carries UniXNU's macOS-DroidVM 0041 hunk verbatim (osfmk/kern/thread_policy.c: a computation past max_rt_quantum is held to it when the constraint allows); sheng, aston and pudding carry no such change.",
+  "b10: the 260 s lock press never reached backboardd in any decoded boot (no 0xC/0x30 event, while Home 0xC/0x40 from the same report did): iOS's IOHIDKeyboardFilter (IOHIDFamily processLockKeyDelay, kLockKeyDelayMS 150) delays Consumer Power from a keyboard-conforming service by 150 ms and drops the press if the release comes inside the delay; the synthetic press was 150 ms. ButtonProbe.cpp now holds every power report (physical and sheng_buttons_press) at least 300 ms, the iOS form of sheng's macOS 420 ms hold (PR 154), and the lock press asks 300 ms. The dry boots' press=1 requests=0 therefore never tested audio routing.",
+  "b10: wuji-f 0x1000000 (WUJI_F_AUDIO_SPEAKERS) serves with the speakers and no boot tone: the scripts are loaded once after SPF ready and before pathUp (the tone's order), and every start runs the AW88480 ladder under the b6/b8 rules (battery >= 30 %, all-or-none ON and UNMUTE, -6 dB kernel clamp, status every 50 ms with the largest gap logged, DOWN before the graph stops on every path, a latched amplifier fault also drives both reset pins low through wuji_audio_quiesce, which the reboot and panic paths call through 0069); the lock press runs as in the dry mode. board.toml sets 0x52200af; clearing the bit (0x42200af) is the dry fallback.",
+]
+completion = ["The ADSP reaches SPF ready, both amplifiers answer, and the tone plays through the primary MI2S.", "Playback and capture work through the DSP route and the official audio service."]
+limits = [
+  "The ADSP has never been started on wuji and no sound has played.",
+  "The tablet's aw882xx_acf.bin (sha256 adb968a5...) differs from the public vendor-tree copy (8db79c0e...) in BSTCTRL14 0x42 (0x81a0, not 0x89a0): only the device file is pinned and used.",
+  "The kernel side of the official service is in place but unbooted; the HAL plug-in bundle (sheng hal/, build-sheng-audio-hal.py) and its addon/trust staging (stage-audio-runtime.py) are built and host-checked but unbooted. No microphone path: the plug-in's input reads silence.",
+]
+next_action = [
+  "Drive SE4 in FIFO mode (sheng GeniI2c.c) with the amplifier reset GPIOs released, then start the ADSP (QcomMdt parse, one SCM owner, RPMh lock plus the LP0 BCM vote) and wait for SPF ready.",
+]
+evidence = [
+  { kind = "source", reference = "package/WujiAudio.cpp", result = "ADSP GLINK/GPR engine, SMMU streams and the tone." },
+  { kind = "source", reference = "package/WujiAudioPas.c", result = "ADSP PAS loader and firmware paths." },
+  { kind = "source", reference = "package/WujiAudioAmp.c", result = "AW882xx identity and register replay." },
+  { kind = "source", reference = "firmware/adsp/manifest.json", result = "Sizes and SHA-256 of the ADSP firmware." },
+]
+
+[[area]]
+id = "sensors"
 status = "planned"
 components = []
-paths = ["package/*Adsp*", "package/*Audio*", "package/*Gpr*", "package/QcomGlink*", "package/QcomMdt*", "package/QcomSmem*", "package/QcomSmp2p*", "scripts/*adsp*", "scripts/*audio*", "scripts/*gpr*"]
-inputs = ["Identify the audio hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for audio."]
-procedure = ["Follow the audio stage in the porting guide and record the actual commands."]
-findings = ["Collect the first audio observation, its cause when established, and the resulting implementation decision."]
-completion = ["Each declared route carries the selected audio format through playback or capture and handles start/stop correctly."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required audio inputs before implementation."]
-evidence = []
+paths = ["package/WujiSensors*"]
+inputs = [
+  "Motion and light sensors sit on the sensor subsystem inside the ADSP (adspslpi_region@a1400000, ADSP and SLPI merged); no accelerometer, gyroscope or light sensor is on an APPS bus in wuji.dts.",
+  "The ADSP IPC router declares the sensor service (qcom,no-wake-svc 0x190: QMI service 400, SNS_CLIENT); the FastRPC sensors static domain is compute-cb@3 (pd-type 3, SMMU SID 0x1005); the service-registry files name the domains: adspr.jsn root_pd, adsps.jsn sensor_pd, adspua.jsn audio_pd, adspuo.jsn ois_pd.",
+]
+configuration = [
+  "wuji-f 0x40 starts package/WujiSensors.c, which waits for whoever owns the IPC router to hand it service 400 (wuji_sensors_attach / wuji_sensors_receive), then streams the accelerometer at 10 Hz through the SEE protobuf codec in WujiSensorsCore.c.",
+]
+procedure = [
+  "Start the ADSP (audio), bring up IPCRTR and the service locator (sheng QcomQrtr.c, ShengQrtr.c with the domain table checked against Android's servreg), then run the sensors static domain and enable wuji-f 0x40.",
+]
+findings = [
+  "Observed on the device (apfs-109, apfs-111): wuji sensors: on, waiting for the ADSP's sensor service 400 (needs ADSP boot, IPCRTR, sensor_pd); nothing follows, because the ADSP is not started.",
+  "WujiSensorsCore.c duplicates the QMI header and TLV code of sheng QcomQrtr.c; the SEE protobuf codec has no official counterpart.",
+  "The sensors static domain (FastRPC sensorspd and its remote reads of the sensor registry) has no owner in wuji or in the references; Android's sscrpcd creates it.",
+]
+completion = ["Accelerometer samples arrive at 10 Hz and the device orientation reaches backboardd through a HID service."]
+limits = [
+  "Needs the ADSP start, IPCRTR, the service locator and the sensors static domain, none of which run yet.",
+]
+next_action = [
+  "After the ADSP reaches SPF ready, add QcomQrtr.c/ShengQrtr.c with larger IPCRTR receive intents for SEE jumbo reports and make WujiSensors a QRTR client of service 400.",
+]
+evidence = [
+  { kind = "source", reference = "package/WujiSensors.c", result = "Service 400 client and orientation." },
+  { kind = "source", reference = "package/WujiSensorsCore.c", result = "QMI framing and the SEE protobuf codec." },
+]
 
 [[area]]
 id = "power"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["package/*Battery*", "package/*Battmgr*", "package/*Power*", "package/*PlatformPower*", "package/QcomQmp*", "package/QcomRpmh*", "package/QcomScm.h", "scripts/*power*", "scripts/*battery*", "scripts/*pmgr*"]
-inputs = ["Identify the power hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for power."]
-procedure = ["Follow the power stage in the porting guide and record the actual commands."]
-findings = ["Collect the first power observation, its cause when established, and the resulting implementation decision."]
-completion = ["Declared power controls and battery readings match observations; each claimed sleep/resume transition restores its dependent peripherals."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required power inputs before implementation."]
-evidence = []
+paths = ["patches/xnu*/arm64-sleep-hook.patch", "patches/xnu-12377/platform-power-hook.patch", "package/WujiBattery.cpp", "package/WujiThermalLevel.*", "package/tests/wuji_thermallevel_host.c", "patches/xnu-12377/0077-*", "package/WujiSoccp*", "package/ShengBattmgr.*", "package/QcomGlink.*", "package/QcomSmem.*", "package/QcomSmp2p.*", "package/QcomScm.h", "package/ShengAdsp.h"]
+inputs = [
+  "PMK8850 PON for the power key; volume-up on TLMM GPIO 101.",
+  "Battery and charger behind the SOCCP (the PMIC router remote processor, SMEM pid 19) over GLINK channel PMIC_RTR_SOCCP_APPS with the qti battery-manager ids; IPCC client 13 on SPI 246.",
+]
+configuration = [
+  "[adt.defaults.u32] sleep-disabled = 1.",
+  "Kernel argument disable-watchdogd=1; 0009 also disables com.apple.watchdogd through disabled.plist.",
+  "arm64-sleep-hook.patch and platform-power-hook.patch provide the hooks ArmCpu and the boot-progress patch link against.",
+  "wuji-battery=2: package/WujiSoccp.cpp (sheng AdspProbe.cpp without the start, SOCCP numbers) attaches to the SOCCP the boot loaders started; WujiBattery.cpp (sheng ShengBattery shape) with ShengBattmgr.c publishes the battery. WujiSoccpStart.c (wuji-battery=3) would start the SOCCP itself and is unused.",
+  "wuji-f 0x800000: package/WujiThermalLevel.cpp publishes AppleSMCSensorDispatcher with the one key mTPL at the late probe, before launchd (UniXNU-sheng ThermalLevel.cpp with wuji's inputs and iOS units); package/tests/wuji_thermallevel_host.c is its host test.",
+  "The low-battery guard in WujiBattery.cpp has no switch; its thresholds (3 %, 3450 mV, 60 s grace, 10 s sync bound, 120 s minimum uptime) are constants there.",
+]
+procedure = ["Boot and read the wuji soccp: and wuji battery: lines; the BootLog battery row follows the published values."]
+findings = [
+  "Sleep and watchdogd are disabled for bring-up; the hooks only satisfy link requirements.",
+  "Panel standby follows GopFramebuffer's display power hooks (display area: WujiDisplayStandby.cpp, disp-standby=2); system sleep/wake darkening (sheng) is deferred until wuji has platform sleep.",
+  "Observed on the device with f4c38b8 (apfs-112): wuji soccp: doorbells by interrupt (attach 0); slave-kernel 0x206; GLINK version agreed after 0 ms; channel PMIC_RTR_SOCCP_APPS up at 36.1 s; wuji battery: cycle 1 (ids qti) status=4 capacity=10000 (answers 21, errors 0, timeouts 0); published: 100%, 4502 mV, 40 mA, plugged in. The SOCCP channel came up the same way on apfs-106 to apfs-111, and apfs-111 kept answering (cycle 3: 57 answers, 0 errors).",
+  "The SOCCP was always running at attach, so its start path (WujiSoccpStart.c) has never been needed; the SOCCP firmware is therefore not listed in proprietary-files.txt.",
+  "CPU frequency (SCMI/CPUCP) and thermal caps live in patch 0011 (cpu area); the GPU votes one level (gpu area).",
+  "Thermal pressure for iPadOS (b11, not booted yet): the 24A446 thermalmonitord reads mTPL from AppleSMCSensorDispatcher (J820AP-Info.plist usesSMCSensorExchange) once a second and posts com.apple.system.thermalpressurelevel with the value unchanged, so it must be in iOS units (OSThermalNotification.h: 20 moderate, 30 heavy, 40 trapping), not sheng's macOS 1-4. Inputs are wuji_cpu's last thermal look (0077 cache; the service never reads the tsens registers) plus sheng's battery input; sheng's charger input (battmgr battery property 10) is logged but has no trips here, because with wuji's Qualcomm numbering it is BATT_CHG_CTRL_LIM (Linux qcom_battmgr.c), the charge limit level a host thermal service writes, which iPadOS never writes (it could only hold Android's leftover value, not yet read on wuji); trips 95/105/112 C (hysteresis 5/5/4) on the cores, 95/105 C on the GPU, i.e. wuji_cpu's step-down, the DT thermal-hal trip and wuji_cpu's pause. The value is capped at 30 for the first boot (Trapping may raise SpringBoard's thermal UI); mTLL (backlight, app termination, restart mitigations) is not published.",
+  "Low-battery guard (b11, not triggered yet): an orderly shutdown is not available on iPadOS here (launchd's halt, opt 0x8, is held by 0016 and warm-reset by 0035; reboot_kernel's unmount pass panics in vnode_rele_ext: wuji 6d639da, UniXNU-aston boot 5, UniXNU-sheng porting.toml). WujiBattery.cpp therefore ends a boot at an empty battery the way every boot ends: no external power, discharging, uptime >= 120 s and <= 3 % with the cell below 3800 mV (a gauge glitch at a healthy voltage never counts; a real 3 % cell is near 3.5 V) on two refreshes or <= 3450 mV on three (refresh every 10 s while <= 10 % or < 3600 mV on battery), a 60 s grace that external power cancels, kernel sync() on its own thread waited for at most 10 s, then 0035's reset request (wuji_autoreset_note_reboot: log flush and PSCI SYSTEM_RESET2 5 s later); Android then shuts down at its own empty point. AtCriticalLevel stays sheng's <= 2 %. On a USB-console boot the tablet is plugged in, so the guard only logs its row.",
+]
+completion = ["Battery level is reported and sleep and wake work."]
+limits = [
+  "No platform sleep: sleep-disabled = 1 and the power key only drives panel standby.",
+  "Charger control and battery health are read-only through battmgr; nothing is written back.",
+  "There is no real power-off: the low-battery guard and Settings > Shut Down both end in 0035's warm reset to Android. A real shutdown waits for UniXNU-aston's read-only unmount patch to be proven on wuji in its own boot.",
+]
+next_action = [
+  "Implement platform sleep (the official platform-sleep path) after the buttons move to interrupts, and record the suspend and resume lines.",
+]
+evidence = [
+  { kind = "source", reference = "package/WujiSoccp.cpp", result = "SOCCP GLINK link with IPCC doorbells by interrupt." },
+  { kind = "source", reference = "package/WujiBattery.cpp", result = "Battery publication over the SOCCP battery manager." },
+]
 
 [[area]]
 id = "packaging"
-status = "planned"
-components = []
-paths = ["scripts/*payload*", "scripts/*image*", "scripts/*flash*", "patches/**", "package/Kit.toml"]
-inputs = ["Identify the image assembly hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for image assembly."]
-procedure = ["Follow the image assembly stage in the porting guide and record the actual commands."]
-findings = ["Collect the first image assembly observation, its cause when established, and the resulting implementation decision."]
-completion = ["Kernel and prelink succeed, payload contains all declared inputs, and the boot image matches the bootloader format and size limit."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required image assembly inputs before implementation."]
-evidence = []
+status = "implemented"
+components = ["XnuPrelink", "SoftwareAES"]
+paths = ["scripts/package.sh", "scripts/gen-software-aes-24A446.py", "scripts/software-aes-24A446.json", "package/SoftwareAesProbe.cpp", "scripts/fix-wuji-prelink.py", "scripts/build-wuji-fileset-ref.py", "scripts/policies/**", "patches/xnu/series", "patches/xnu-12377/series", "patches/xnu-12377/pre-os-series", "patches/xnu-12377/0004-*", "patches/xnu-12377/0010-*", "package/.gitkeep"]
+inputs = [
+  "iPadOS 27.0.1 24A446 IPSW; the trust cache bundle holds StaticTrustCache (3547 entries) and Cryptex1,SystemTrustCache (130 entries).",
+  "ADT identity iPad17,3 (J820AP), chip_id 0x8142; platform seed from UNIXNU_UNIQUE_CHIP_ID.",
+]
+configuration = [
+  "CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y; CONFIG_XNU_CRYPTO_BOOTSTRAP = source.",
+  "[os_overrides.\"ipados-27.0.1-24A446\".kernel.prelink] roots without com.apple.filesystems.apfs; regression_policy = scripts/policies/ipados-27.0.1-24A446/wuji-prelink-regression.json.",
+  "[payload] size_mib = 144 (128 until b11b: the AppSync runtime brought the payload files to 132 MiB; sheng sets 176); [payload.adt] unique_chip_id = required.",
+  "Patches 0004 (the official 24A446 kernel stack alignment and _unixnu_kernel_stack_shift) and 0010 (Darwin 26 ABI after UniXNU-sheng: psa_from_darwin26, security.mac.lockdown_mode_state_public, 16K dyld pager on the 4K kernel, IOUserClient2022, hw.pagesize sandbox exemption, wuji-exit: process exit log).",
+  "0009 seeds five skip-setup plists, disabled.plist and disabled.migrated, and sets commpage dyld_flags |= 8 to skip libignition.",
+]
+procedure = [
+  "scripts/package.sh --os ipados-27.0.1-24A446 --uefi ../uefi-wuji --trust-cache <bundle>",
+  "python3 scripts/fix-wuji-prelink.py kernel.macho, rebuild the payload with unixnu payload, then fix-wuji-prelink.py --splice boot.img payload.img.",
+  "For boot-argument, trust cache or slot-only changes, rebuild the payload with unixnu payload and splice it into the boot.img ramdisk slot instead of rebuilding the kernel.",
+]
+findings = [
+  "After prelink, com.apple.security.sandbox keeps one unmapped GOT slot and com.apple.filesystems.tmpfs keeps 11 mis-bound vnop_*_desc slots; fix-wuji-prelink.py rebinds them to _thread_tid and the kernel descriptors.",
+  "Package runs failed from 21b13fc to 12c57e4; cb97792 restored the build, and its CI run 49304638752 produced the image that was booted.",
+  "The same sequence completes on a macOS host with Xcode 27.2 at cb97792: fix-wuji-prelink.py reports sandbox_slots=1 tmpfs_vnop_slots=11 and the spliced boot.img is 135495680 bytes.",
+  "The device series appends 0012 (SystemOS union mount), 0013 (47-bit user address space and SIGP recovery from UniXNU-sheng), 0014 (started-CPU check), 0015 (governor log interval), 0016 (reboot diagnostics), 0017 (console replay at the reboot hold) and 0018 (crash messages of signalled home-screen processes) after 0011.",
+  "AppleImage4 matches the device tree's defaults node and its start waits for an IOAESAccelerator without a limit while holding its expert lock, so defaults never finished matching and IOKit never went quiet (IOKit busy 1: defaults; launchd's boot continued only after about 240 s). SoftwareAesProbe registers UniXNU's software NativeAES as an IOAESAccelerator of the original IOCryptoAcceleratorFamily, as UniXNU-sheng does on macOS; its 181-slot vtable is checked slot for slot against software-aes-24A446.json.",
+  "gen-software-aes-24A446.py derives that fixture from the stripped 24A446 kernelcache: the IOCryptoAcceleratorFamily vtable whose 181 diversities are IOService's 168 plus the 13 IOCryptoAccelerator/IOAESAccelerator method discriminators of the macOS fixture, the MetaClass constructor (instance size 0x120), the constructor that stores that vtable, the destructor branches next to slots 0 and 1, and gMetaClass from getMetaClass.",
+  "Local builds may set WUJI_FAST_REF=1 to reuse the RELEASE reference of an earlier patched source (about 2.7 of the 3.5 kernel-step minutes on an M4); the regression policy still checks the prelink, and CI never sets it. JOBS defaults to 4 in build-xnu-4k-baseline.sh, so local builds pass JOBS=hw.ncpu.",
+  "The device series ends with 0019 (matching-thread report) 0020 (root busy trace) and 0021 (APFS read statistics in the governor log) 0022 (named vget vnodes) 0023 (optional 128 KiB UFS DMA) 0024 (all abnormal exits), 0025 (firmware SMMU identity check) 0026 (exit summary at the hold) 0027 (map the UFS buffer into the firmware SMMU context) 0028 (quiet console after the hold) 0029 (no SIGKILL exits in the log) 0030 (crash message in the exit summary) and 0031 (official Data skeleton) 0032 (containermanagerd failed calls and a frozen crash-loop summary) 0033 (/private/var owners off) 0034 (RENAME_SWAP and RENAME_EXCL emulation) 0035 (UFS log file and autoreset) 0036 (source storage) 0037-0039 (console file, watchdog, stall reports) 0040 (SIGPdisabled); 0019-0021 dropped on xnu-12377.121.6.",
+  "The RELEASE fileset reference is cached in CI because rebuilding it costs about 10 minutes. build-wuji-fileset-ref.py used to reuse any cached reference, including one built from older patches; it now reuses it only when its record matches the patched xnu-work source.",
+  "Against the official 24A446 regression policy, wuji adds 11 missing tmpfs descriptor references, one stubbed kernel call (original 0xfffffe000ad94128) in sandbox, IOAVFamily, IOHDCPFamily and AppleM2ScalerCSCDriver, and one stubbed IOGPUFamily call (0xfffffe000ad94e9c), and lacks the IOHIDDevice::handleOpen adapter branch. wuji-prelink-regression.json records this baseline so new gaps fail the build.",
+  "0004 previously fixed unixnu_kernel_stack_shift at 15 while stack_addr_mask stayed 16 KiB - 1, so original components that measure stack room as sp & 0x7fff misjudged it on half the stacks. It now carries the UniXNU-sheng 24A446 hunk: allocations align to roundup_pow2(kernel_stack_size + 3 pages) and the shift derives from that mask.",
+]
+completion = [
+  "scripts/package.sh alone produces a bootable boot.img for os = 27 without post-processing.",
+]
+limits = [
+  "fix-wuji-prelink.py hard-codes 24A446 symbol offsets and runs outside package.sh.",
+  "The software AES provider is host-verified only; whether AppleImage4 then finishes on the device is not yet observed.",
+]
+next_action = [
+  "Move the prelink fix into XnuPrelink or a board step, or drop it with the switch to the prelinked APFS described under storage.",
+]
+evidence = [
+  { kind = "source", reference = "scripts/fix-wuji-prelink.py", result = "Post-prelink GOT and vnop descriptor rebinding." },
+  { kind = "source", reference = ".github/workflows/package.yml", result = "CI packaging sequence." },
+  { kind = "source", reference = "docs/HANDOFF.md", result = "CI run 49304638752 at cb97792 and the booted image." },
+]
 
 [[area]]
 id = "diagnostics"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["scripts/check-*", "scripts/probe-*", "scripts/audit-*", "scripts/read-*", "scripts/prepare-*", "scripts/data/**", "package/tests/**", "package/*Tests*", "package/*Diagnostic*", "package/*Probe*", "package/Boot*", "package/linux-log/**", "unixnu.lock"]
-inputs = ["Identify the diagnostics hardware, resources and existing component interfaces for this board."]
-configuration = ["Record the board.toml fields, DTS properties and defconfig values used for diagnostics."]
-procedure = ["Follow the diagnostics stage in the porting guide and record the actual commands."]
-findings = ["Collect the first diagnostics observation, its cause when established, and the resulting implementation decision."]
-completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
-limits = ["Hardware inputs and implementation are pending for this example board."]
-next_action = ["Inventory the required diagnostics inputs before implementation."]
-evidence = []
+paths = ["scripts/*diag*", "scripts/wuji-cycle.sh", "scripts/wuji-log-read.py", "scripts/*probe*", "patches/xnu-12377/0016-*", "patches/xnu-12377/0017-*", "patches/xnu-12377/0018-*", "patches/xnu-12377/0019-*", "patches/xnu-12377/0024-*", "patches/xnu-12377/0026-*", "patches/xnu-12377/0028-*", "patches/xnu-12377/0029-*", "patches/xnu-12377/0030-*", "patches/xnu-12377/0032-*", "patches/xnu-12377/0035-*", "patches/xnu-12377/0037-*", "patches/xnu-12377/0038-*", "patches/xnu-12377/0039-*"]
+inputs = ["Panel framebuffer only; no serial or USB debug transport is recorded."]
+configuration = [
+  "[payload] panic_screen = true (entry probe squares and panic screen).",
+  "Kernel arguments -v, serial=3, debug=0x14e.",
+  "0010 prints wuji-exit: lines for exiting key processes.",
+]
+procedure = [
+  "Read the entry-probe colours and the console on the panel after fastboot boot.",
+  "For the cb97792 image, look for wuji_var: set dyld_flags=0x8 (skip libignition), the absence of Darwin Ignition Sequence, the PANDORA CPU report and any wuji-exit: lines.",
+]
+findings = ["The entry probe confirmed loader handoff and MMU enable before the console existed.", "The 6d639da boot reached the Apple logo, then user space called reboot() and the kernel panicked in vfs_unmountall (vnode_rele_ext usecount -1 on a wuji APFS root directory, from vclean via vnode_update_identity). 0016 prints wuji-reboot: with the caller and its message and holds the caller (boot argument wuji-hold-reboot=0 reboots), so the console keeps the screen before the reboot.", "With software AES the defaults nub finishes, but boot still waits minutes after IOKit: J820AP (IOPlatformExpertDevice) stays busy with no busy child and cpu1 runs at 100%. 0019 implements boot_kthread_report_nth (after UniXNU-sheng) in place of the empty stub, so the busy report names each IOConfigThread with its state, CPU, wait event and kernel frames.", "On the a72b80a boot the stall lasted over 4 minutes with J820AP busy and no IOConfigThread at all, so the busy count is held outside matching. 0020 logs up to 48 direct changes of the service root's busy count (wuji-busy: root N+-1 from caller frames).", "With 0022 SpringBoard still aborted on _systemAppInfo, and lsd read only 74 calls, 551 KB on that boot: LaunchServices never scanned the system apps. 0024 logs every process that dies by a signal or exits non-zero (first 200) with its crash messages, to see which daemon around LaunchServices fails.", "0037-0039 make that loop hold without a hand: the Gunyah watchdog (UniXNU-sheng BootReset.c, 30 s, pinged every 10 s) is armed before storage starts, so a hang or panic resets to Android (it does: Android was back about 82 s after each hang); the console mirror moved to its own pinned file, /data/unixnu/wuji-con.img, since BootLog owns wuji-log.img, and is written directly through the UFS transport; 0038 records the UFS command lock's owner and command in flight, and 0039 checks for stalled log writers from the UFS read path (no timer) and prints every core's thread, idle state, timer deadline and interrupt counts. scripts/wuji-cycle.sh clears the log header before each boot and pulls both logs.", "0035 starts the unattended loop of UniXNU's log-capture guide with a persistent log inside userdata, without repartitioning: the console goes into a 1 MiB kernel ring (allocated when the log starts and seeded from the console history; a static 1 MiB pushed __DATA into a retained prelink segment) that a thread writes about once a second (FUA WRITE(10)) into the pinned file /data/unixnu/wuji-log.img (32 MiB, 2 extents at userdata block 4916736 and 4924928, made by pinfile create), every write checked against those extents; wuji-autoreset=<s> flushes it and resets through PSCI (SYSTEM_RESET2 warm when offered, else SYSTEM_RESET) after <s> seconds, 10 s after the crash-loop snapshot or 5 s after a reboot request. The device boots Android again, scripts/wuji-cycle.sh reads the file raw with pinfile rawread and scripts/wuji-log-read.py decodes it. The first cycle (5a7522c) proved the return path: Android was back 320 s after fastboot boot with no touch. Its log went to Android's ramoops zone (0xC2000000) instead, and pstore stayed empty, as it does after a plain Android reboot on TB324ZC: DDR content does not survive the reset here, so the log moved to UFS. The diagnostic-only 0020 (root busy trace) and 0021 (APFS read statistics) are dropped; 0019 stays, as the legacy display archive links boot_kthread_report_nth.", "0026 keeps the last 48 abnormal exits in a ring and prints them in the reboot hold's replay, so one photo of the final screen shows them.", "On the 1456b83 boot (no ephemeral-storage, 0031 skeleton) the _systemAppInfo abort no longer showed, but appprotectiond (Couldn't get main container: ContainerFetchError), pkd (CoreServices: unable to locate user container), assetsd and lsd aborted in a loop: containermanagerd returns no container without crashing. 0032 records the distinct failed system calls of containermanagerd and usermanagerd (wuji-strace) with error, path or command, and after 40 abnormal exits (wuji-snapshot-exits) prints the exits grouped by process and those calls, then freezes the console on them.", "The periodic governor and APFS statistics lines kept scrolling the held screen away: 0028 prints the statistics for the first five logs only and stops all periodic lines once the reboot hold begins. On the 8460520 boot the replay itself repeated without end, each reboot() request printing it again; only the first request now replays, later ones hold silently.", "With the faster boot about 300 processes run, and launchd's teardown SIGKILLs them all; 0029 leaves SIGKILL exits out of the exit log and its summary, except for the named home-screen processes.", "The d46712d boot listed 79 abnormal exits: besides SpringBoard, installcoordinationd aborted twice (ns 18 code 2), nearbyd, contextstored, callservicesd, findmydeviced, ScreenTimeAgent, transparencyd and assetsd aborted, DeviceConfigurationAgent, privatecloudcomputed and gamed trapped. 0030 adds each exit's first crash message to its summary line.", "These crashes, SpringBoard's _systemAppInfo included, began with /chosen/ephemeral-storage = 1 (7c65954), which UniXNU-sheng does not set and which selects shared-iPad storage paths. UniXNU's make-data-seed.py and prepare-offline-data.py instead leave staged_system_apps out and give usermanagerd an empty skeleton (keybags, db/dslocal nodes, PersonaVolumes, containers/Data/Application, mobile Library/Documents/Media) plus CAEnable* preferences. 0031 does the same in the tmpfs mirror (no empty staged_system_apps, tmp 1777, CA preferences only where absent) and board.toml drops ephemeral-storage.", "The 809d3ae boot placed the stall between launchd's exec and dyld cache mapped system-wide: launchd's dyld maps the 24A446 shared cache while one core runs at 100%, about 4 minutes against about 30 s on UniXNU-sheng, whose macOS profile adds cs-lazy (16 KiB blocks hashed at first use). 0021 prints the root volume's read statistics with each governor log to separate APFS/UFS read time from SHA-256 hashing.", "The 42a99fd boot held at wuji-reboot: launchd[1] opt 0x0: (no message) after launchd logged Rebooting to device recovery environment; the lines naming the cause had scrolled away. 0017 keeps the last 256 KiB of console output and, at the hold, prints again the lines before launchd's first shutdown line (wuji-replay-before, wuji-replay-after).", "An earlier photo of the same 42a99fd boot shows the cause: SpringBoard exited three times with SIGABRT (status 0x6, reason namespace 2 code 6, no description) and launchd logged 'rebooting due to critical process crashes: SpringBoard'; devicerecoverytool then failed to set the one-time-boot-command NVRAM variable (IOKit common, unsupported). 0018 reads the __crash_info messages of every image in dyld's list on the dying thread and prints them as wuji-crash: lines for the processes that 0010 reports."]
+completion = ["Every boot reports its last stage on the panel with the image revision."]
+limits = ["Logs are read from the screen; none are captured to a file."]
+next_action = ["Photograph or transcribe the console of each device test and commit it with the image commit."]
+evidence = [
+  { kind = "source", reference = "board.toml", result = "Payload diagnostic settings." },
+]

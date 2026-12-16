@@ -10,6 +10,7 @@
 #include <libkern/c++/OSData.h>
 #include <kern/task.h>
 #include <kern/thread.h>
+#include "WujiLog.h"
 #include <sys/proc.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
@@ -24,6 +25,10 @@ static IOService *activeGOPPresenter,*activeGOPNub;
 // GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
 static IOService *gpuHandoffPresenter;
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
+// display120 (WujiDpu.c, WujiDpuPresent.cpp; wuji-f bit 0x8): weak, they are linked with the GPU objects only.
+extern "C" bool wuji_dpu_offer(IOService *,void *,IOMemoryDescriptor *,uint64_t,uint32_t,uint32_t,uint32_t) __attribute__((weak_import));
+extern "C" void wuji_dpu_note_prepare(void) __attribute__((weak_import));
+extern "C" void wuji_dpu_start(void) __attribute__((weak_import));
 extern "C" void native_gop_presenter_set_source(IOService *presenter,IOService *nub);
 volatile uint32_t native_legacy_gpu_fallbacks,native_legacy_gpu_last_status;
 static IOService *activeLegacyDisplay;
@@ -97,6 +102,7 @@ bool native_legacy_prepare_scanout(void) {
     // Yield to any in-flight diagnostic writer; never spin on a preempted
     // holder or claim a frame that the console can still overwrite.
     const uint64_t began=probeNowUs();
+    if (&wuji_dpu_note_prepare) wuji_dpu_note_prepare();
     for (unsigned attempt=0;attempt<100;++attempt) {
         native_legacy_prepare_attempts=attempt+1;
         if (boot_progress_prepare_scanout()) {
@@ -289,6 +295,7 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,c
     }
 }
 bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t format) {
+    if (&wuji_dpu_offer && wuji_dpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format)) return true;
     return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format);
 }
 void native_legacy_gpu_fallback_observed(int status) {
@@ -520,6 +527,57 @@ void native_legacy_display_probe(void) {
 }
 void native_legacy_display_late_probe(void);
 extern void native_keystore_probe(void);
+extern "C" void wuji_software_aes_probe(void);   // SoftwareAesProbe.cpp
+extern "C" void sheng_buttons_probe(void);       // ButtonProbe.cpp
+extern "C" void wuji_touch_probe(void);          // TouchProbe.cpp
+extern "C" void wuji_backlight_start(void);       // WujiBacklight.cpp
+extern "C" void wuji_battery_start(void);         // WujiBattery.cpp
+extern "C" void wuji_usb_start(void);             // WujiUsb.cpp (wuji-f bit 0x1)
+extern "C" void wuji_usb_xdci_start(void);        // WujiUsbXdci.cpp (wuji-f bit 0x100)
+extern "C" void sheng_display_standby_probe(void);   // WujiDisplayStandby.cpp (disp-standby=1/2), as UniXNU-sheng PR #183
+extern "C" void wuji_wifi_probe(void);            // WujiWifiProbe.cpp (wuji-f 0x2; 0x20000: Ath12kWifi, the official stack)
+extern "C" void wuji_wifi_reserve_early(void);   // WujiWifi.c (wuji-f 0x2|0x20000, not 0x10000: the DMA arena before launchd)
+extern "C" void wuji_wifi_publish_mac(void);      // WujiWifiProbe.cpp (wuji-f 0x2): the Wi-Fi address in the device tree, no hardware
+extern "C" void wuji_audio_start(void);           // WujiAudio.cpp (wuji-f 0x4)
+extern "C" void wuji_audio_publish(void);         // WujiAudio.cpp (wuji-f 0x4): ShengAudio early, no hardware
+extern "C" void wuji_sensors_start(void);         // WujiSensors.c (wuji-f 0x40)
+extern "C" void wuji_bt_start(void);              // WujiBt.cpp (wuji-f 0x80)
+extern "C" void wuji_bt_early(void);              // WujiBt.cpp (wuji-f 0x80): address, service, UART.SK transport; no hardware
+extern "C" void wuji_thermal_level_publish(void); // WujiThermalLevel.cpp (wuji-f 0x800000): thermalmonitord's mTPL service; no hardware
+extern "C" void wuji_ui_probe_start(void);        // WujiUiProbe.c ("/" fsid check; read-only census with wuji-f 0x8000)
+// New features start late and one at a time, each named first (WUJI_LOG): apfs-103 and apfs-105 hung within a second of the
+// late probe, before the disk log or the USB serial console (wuji-f 0x1) could show which one. By 40 s the console is live, so the
+// last name before a hang is the culprit.
+static void wujiFeatureStep(const char *name, void (*start)(void)) {
+    WUJI_LOG("wuji-f: starting %s\n", name);
+    IOSleep(1500);   // the disk log flushes about once a second
+    start();
+    IOSleep(4000);
+}
+static void wujiFeatureThread(void *, wait_result_t) {
+    static const char kUi[] __attribute__((section("__DATA_CONST,__const"))) = "ui census";
+    static const char kSensors[] __attribute__((section("__DATA_CONST,__const"))) = "sensors";
+    static const char kDpu[] __attribute__((section("__DATA_CONST,__const"))) = "display survey";
+    static const char kWifi[] __attribute__((section("__DATA_CONST,__const"))) = "wifi";
+    static const char kAudio[] __attribute__((section("__DATA_CONST,__const"))) = "audio";
+    static const char kBt[] __attribute__((section("__DATA_CONST,__const"))) = "bluetooth";
+    static const char kAudioService[] __attribute__((section("__DATA_CONST,__const"))) = "audio service";
+    // b8e: ShengAudio published at ~52 s (no hardware), before launchd runs (~58 s) and audiomxd's plug-in Initialize (~64 s), which
+    // connects only if the service exists (sheng's order). The other steps keep their apfs-127 times (the 40 s start, 5.5 s a step).
+    IOSleep(15000);
+    wujiFeatureStep(kAudioService, wuji_audio_publish);
+    IOSleep(40000 - 15000 - 5500);
+    wujiFeatureStep(kUi, wuji_ui_probe_start);
+    wujiFeatureStep(kSensors, wuji_sensors_start);
+    if (&wuji_dpu_start) wujiFeatureStep(kDpu, wuji_dpu_start);
+    wujiFeatureStep(kWifi, wuji_wifi_probe);
+    wujiFeatureStep(kBt, wuji_bt_start);
+    wujiFeatureStep(kAudio, wuji_audio_start);   // last: apfs-105/106 froze in its look path
+    thread_terminate(current_thread());
+}
+extern "C" void pudding_gpu_init(void) __attribute__((weak_import));   // WujiGpu.c (boot-arg pudding_gpu=N; absent without firmware)
+extern "C" void wuji_adreno_publish(void);   // WujiAdrenoPublish.cpp (boot-arg wuji-gpu-metal=1; absent without the accelerator)
+extern "C" void native_hid_input_probe(void);     // HidInputProbe.cpp
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
 // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
 // and everything waiting on them (macOS run28: en0 named after 240 s, WindowServer waiting on clocksyncd). Every 10 s for 10 minutes, while
@@ -596,7 +654,29 @@ void busyReport(void *, wait_result_t) {
 void native_legacy_display_late_probe(void) {
     {thread_t thread = nullptr; if (kernel_thread_start(busyReport, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);}
     // First: AppleImage4's start already waits for an IOAESAccelerator, holding its expert lock (SoftwareAesProbe.cpp).
+    wuji_software_aes_probe();
     native_keystore_probe();
+    // As UniXNU-sheng: the buttons (ButtonProbe.cpp, buttons=1), then the HID device they report through (HidInputProbe.cpp,
+    // offline-hid-input=1 offline-hid-home=1), which loads IOHIDFamily and waits up to 5 s for its IOHIDResource.
+    sheng_buttons_probe();
+    wuji_touch_probe();
+    wuji_backlight_start();
+    wuji_battery_start();
+    wuji_usb_start();
+    wuji_usb_xdci_start();
+    // Before launchd and MobileGestaltHelper's cache rebuild (~61 s), as sheng publishes it at the late probe: Settings' Wi-Fi row.
+    wuji_wifi_publish_mac();
+    // Bluetooth the same way (sheng publishes and registers the UART.SK transport before launchd): bluetoothd matches the service
+    // and BlueTool's kern.qbt_power_on queues its request (not EBUSY); the controller itself waits for the bluetooth step.
+    wuji_bt_early();
+    // The thermal pressure level the same way (b11): thermalmonitord looks for AppleSMCSensorDispatcher once, at its start.
+    wuji_thermal_level_publish();
+    {thread_t t = nullptr; if (kernel_thread_start(wujiFeatureThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);}
+    if (&pudding_gpu_init) pudding_gpu_init();
+    wuji_wifi_reserve_early();   // right after the GPU pool, before launchd fragments memory (b7; sheng reserves at storage start)
+    wuji_adreno_publish();
+    sheng_display_standby_probe();   // after the backlight (its DSI0 FIFO); sheng PR #183 order: after the DPU, before HID input
+    native_hid_input_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     // The IOSurface root service: iOS and iPadOS name it IOCoreSurfaceRoot; macOS leaves it unnamed, so its name is its class,

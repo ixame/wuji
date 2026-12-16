@@ -9,7 +9,7 @@ description = "Lenovo Legion Y700 AI Infinite 5G (TB324ZC, wuji, qcom,canoe, SM8
 kit = "wuji"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "SoftwareAES", "RamBlock", "VerifiedRoot", "VirtioMmioBlock", "Adreno740", "Ath12kWifi"]
 
 [kernel]
 defconfig = "wuji_ipados27_defconfig"
@@ -20,11 +20,20 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
   "component:ArmCpu",
+  "build-wuji-armcpu.py",
   "build-libpthread-kernel.py",
+  "component:VirtioMmioBlock",
+  "build-wuji-source-storage.py --policy-dir scripts/policies/ipados-27.0.1-24A446",
+  "component:RamBlock",
   "component:AppleKeyStoreState",
+  "component:SoftwareAES",
+  "build-adreno740-accelerator.py",
   "build-wuji-legacy-display-27.py",
   "build-wuji-fileset-ref.py --tree . --lto",
 ]
+# Only the official late-staged AGXAccelerator (24A446 IOAcceleratorES binding) comes from Adreno740; the A740 driver library is
+# not built: the Adreno 840 hardware is WujiGpu.c and its user client WujiAdrenoUserClient.cpp.
+embedded_components = { Adreno740 = "build-adreno740-accelerator.py" }
 
 [device_tree]
 source = "device:dts/wuji.dts"
@@ -75,12 +84,68 @@ lba_bytes = 4096
 
 [payload]
 volume = "WUJIESP"
-size_mib = 128
+size_mib = 144   # b11b: AppSync runtime in the GPU addon (payload files 132 MiB at 128); sheng sets 176
 loader = "firmware"
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
 timeout = 3
-panic_screen = true
-kernel_args = ["-v", "serial=3", "debug=0x14e", "rd=wujiufs0", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "vsync=60", "vsync-fixed=1", "owner-dataprotect=1", "pandora_cpu=2", "disable-watchdogd=1"]
+# The UniXNU panic screen (0xa47 bytes with the BootLog diagnostics) no longer fits the kernel entry padding (0xa30); off
+# until it does. XNU still prints a panic on the console.
+panic_screen = false
+# As UniXNU-sheng, the payload marks Setup done in a copy of the Data seed (docs/zh/guide/skip-setup.md). wuji has no touch or
+# button input yet, so --no-auto-dim as the guide says for such boards: SpringBoard otherwise turns the display off and sleeps
+# about 30 s after it starts (the request_power_change powerstate 0 of apfs-15). The seed boots 24A446, not the tool's default.
+skip_setup_tool = "scripts/seed-data-skip-setup.py"
+skip_setup_args = ["--no-auto-dim", "--build=24A446"]
+# wuji-f 0x52200af (b10, served sound through the speakers) = the 0x2600af set (USB console 0x1, Wi-Fi 0x2 + 0x20000, 120 Hz 0x8 +
+# 0x200000, standby 0x20, Bluetooth 0x80, audio 0x4) with the audio look mode 0x40000 off, 32-bit I2S slots 0x4000000 (the board's
+# 48 kHz 2 x 32-bit MI2S) and WUJI_F_AUDIO_SPEAKERS 0x1000000: the ShengAudio service for iOS's plug-in with the amplifiers (scripts
+# loaded before the path comes up, the AW88480 ladder at each start, battery >= 30 %, -6 dB clamp, status every 50 ms, DOWN before the
+# graph stops, quiesce on reboot and panic), no boot tone (0x400 off), the lock-sound press at 260 s (held 300 ms). Dry fallback: clear
+# 0x1000000 (0x42200af, the b8/apfs-131 set: the DSP plays the ring, the amplifiers never powered). log-audio=1 keeps the [audio...]
+# rows (BootLog drops them without it); the line is 991 of 1000 bytes. Boot tone plus speakers: 0x42204af. Back to look mode: 0x2600af.
+# Off switches of b10's perf changes (unset here): 0x40000000 (WUJI_F_WIFI_POLL_1MS, P7: the Wi-Fi worker's 1 ms polling while idle)
+# and 0x80000000 (WUJI_F_GPU_BW_LOW, P8: the fixed GPU level's DDR vote back to index 1 from the DT bus-min).
+# wuji-f 0x5a200af (b11a) = b10 0x52200af + 0x800000 thermal level. 0x400000 (0074 core retention) stays OFF: apfs-133-A moved work onto cpu0 and the P cores (49 % short retentions).
+# (WUJI_F_THERMAL_LEVEL: AppleSMCSensorDispatcher's mTPL for thermalmonitord, capped at 30). Control B from the same image:
+# 0x5a200af (thermal level only). Fallbacks: retention fails -> clear 0x400000; thermal fails -> clear 0x800000; both -> 0x52200af.
+# The line stays 991 of 1000 bytes. The low-battery guard (WujiBattery.cpp) has no bit.
+# b11b (USB to Mac + AppSync): wuji-f 0x25a201ae = b10's 0x52200af with the USB CDC console 0x1 off and XDCI 0x100 on (Apple's USB
+# device stack: lockdownd pairing, installation_proxy; 0x1 and 0x100 drive the one controller, WujiUsbXdci.cpp refuses both), plus
+# 0x20000000 WUJI_F_APPSYNC (patches 0075/0076: sheng's AppSync runtime mounts and user trust; sheng's appsync=1) and 0x800000
+# (reserved for the b11a thermal level; no reader in this tree, inert here), 0x400000 (b11a core retention) off. wuji-autoreset=900
+# instead of 600 (pairing and the install need the time). 992 of 1000 bytes. Console back for the next boot: 0x25a200af (0x1 on,
+# 0x100 off; installed apps stay trusted while 0x20000000 is set). AppSync off: clear 0x20000000 (0x5a201ae).
+# wuji-f 0x2000000 (WUJI_F_CPU_STATIC_FLOOR, patch 0056, perf B1) is the CPU floor off switch: set it to go back to the static
+# floors 11 / 8 without touch boost. Unset here; no other code reads the bit (porting.toml configuration findings).
+# The one boot after a platform seed change (scripts/wuji-seed.sh --reset) builds from these arguments without log-audio=1 and
+# offline-hid-auto-home=200, plus data-reset=1, sheng-rerun-migration=1 and wuji-autoreset=1500 (991 bytes); not kept here.
+kernel_args = ["-v", "serial=3", "debug=0x14e", "native-source-storage=1", "native-ufs-root=1", "log=1", "data-persist=2", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "vsync=120", "vsync-fixed=1", "owner-dataprotect=1", "pandora_cpu=2", "wuji-ufs-dma=3", "smp=1", "armcpu-spi-ipi=1", "armcpu-ipi-clearpend=1", "wuji-clear-sigp=1", "armcpu-idle-latency-us=50", "disable-watchdogd=1", "lite=1", "owner-staged-apps=1", "disable-jobs=com.apple.cameracaptured", "log-sys=1", "log-audio=1", "wuji-autoreset=900", "wuji-snapshot-exits=0", "buttons=1", "offline-hid-input=1", "offline-hid-home=1", "offline-hid-auto-home=200", "wuji-touch=2", "touch-hid=1", "pudding_gpu=15", "wuji-gpu-metal=1", "gpu-addon=1", "fb-gpu=1", "fb-bgra=1", "pandora_gpu_perf=9", "wuji-vmm-hide=1", "wuji-battery=2", "no-lc=1", "wuji-f=0x25a201ae"]
+
+# The payload.runtime audio keys as UniXNU-sheng sets them (board.toml:71-73). wuji still builds its GPU addon and owner trust by
+# hand (WUJI_GPU_ADDON), so the table stays off (runtime.prepare skips it); scripts/stage-audio-runtime.py runs this same path
+# (build-boot-runtime.py 370-382, 560-583) on such an addon. BTAudioHALPlugin.driver is copied unchanged from the OS image at
+# staging time (it never enters git).
+[payload.runtime]
+enabled = false
+audio_tool = "scripts/build-sheng-audio-hal.py"
+audio_target = "arm64e-apple-ios27.0"
+audio_system_plugins = []   # wuji: union overlay keeps the OS copy visible; a second copy spun audiomxd (apfs-125)
+# The Bluetooth keys as sheng sets them (board.toml:80-81): build-boot-runtime.py runs the tool against the mounted OS image
+# (patched /usr/sbin/bluetoothd, BlueTool, QcaBTType0.dylib, the firmware prefix) and merges its launchd_job_overrides (BlueTool)
+# into the one signed xpc/launchd.plist with the Wi-Fi job. With the table off, scripts/stage-bluetooth-runtime.py and
+# scripts/stage-launchd-environment.py --bluetooth-report run that path on wuji's hand-built addon; patch 0071 mounts it
+# (wuji-f 0x80). The Apple binaries come from the OS image at staging time and never enter git.
+bluetooth_tool = "scripts/build-bluetooth-userspace.py"
+bluetooth_target = "ios27"
+# AppSync as sheng sets it (board.toml:82): build-boot-runtime.py runs UniXNU scripts/appsync/build.py against the mounted OS image
+# (owner-signed copies of installd, backboardd, MobileInstallationHelperService and SpringBoard, each pinned by SHA-256 and loading
+# UniXNUAppSync.dylib; the ldid signer library; unixnu-appinst) and adds their hashes to the owner trust. With the table off,
+# scripts/stage-appsync-runtime.py runs that path on wuji's hand-built addon; patches 0075/0076 mount it and trust user apps
+# (wuji-f 0x20000000 instead of sheng's appsync=1). The Apple binaries come from the OS image at staging time and never enter git.
+appsync = true
+# payload.runtime.launchd_job_environment (sheng sets it for iconservicesagent, board.toml:84-86) is unset: the audiomxd
+# MallocStackLogging=lite measurement (scratchpad amxd-measure.md) is over, so the merged cache carries no job environment.
 
 [package]
 unixnu = "../UniXNU"
@@ -91,20 +156,45 @@ unixnu = "../UniXNU"
 
 [payload.adt]
 # iPad17,3 (J820AP) for iPadOS 27.0.1
-chip_id = "33090"
+chip_id = "8142"   # hex: ApChipID 0x8142 of the iPad17,3 restore image (sheng, aston); "33090" was read as 0x33090
 owned_memory_size = "0x130000000"
 unique_chip_id = "required"
+# UniXNU's Data seed (scripts/make-data-seed.py, passed as --data-ramdisk) on RamBlock; not persistent yet.
+packed_data_ramdisk = true
+# As UniXNU-sheng: no /chosen/ephemeral-storage (it selects shared-iPad storage paths, which made SpringBoard and others
+# abort on 7c65954). Data stays in RAM all the same: nothing is written back without the data-persist boot argument.
+persistent_data = true
 
 [adt.product.string]
-model = "lenovo,wuji"
+# As UniXNU-sheng: an Apple product model with no Home button, plus /buttons home-button-type 2, which SpringBoard reads through
+# BSPlatform homeButtonType for the full-screen swipe gestures (docs/guide/mobilegestalt.md#full-screen-gestures).
+model = "J120AP"
 artwork-display-gamut = "sRGB"
+
+[adt.product.u32]
+thin-bezel = 1
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2
 
 [adt.defaults.u32]
 sleep-disabled = 1
 vmm-present = 1
+# The kernel is built with CONFIG_VNODES=1024; XNU reads this before it clips desiredvnodes. Without it the 4021aaa boot
+# hit "vnode: table is full" and memorystatus killed daemons for vnode-limit (UniXNU-sheng uses the same value).
+"kern.maxvnodes" = 32768
 
 [adt.chosen.u32]
 kernel-ctrr-to-be-enabled = 0
+# No /chosen/ephemeral-storage: it puts iPadOS in shared-iPad storage paths (SpringBoard, installcoordinationd and
+# others aborted with it). As UniXNU-sheng, usermanagerd gets the Data skeleton instead (0031).
 
 # Secondary fallback profile: iPadOS 17.7.11 (arm64, no PAC required)
 [os_overrides."ipados-17.7.11-21H461".kernel]
@@ -130,16 +220,23 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot",
 [os_overrides."ipados-17.7.11-21H461".payload]
 size_mib = 64
 
-[os_overrides."ipados-27.0.1-24A446"]
-remove = ["kernel.prelink.regression_policy"]
-
 [os_overrides."ipados-27.0.1-24A446".kernel.prelink]
+# The profile's policy is the sheng baseline. wuji's own baseline adds the references it does not
+# resolve yet (the prelinked tmpfs descriptors and two kernel calls) so new gaps still fail the build.
+regression_policy = "scripts/policies/ipados-27.0.1-24A446/wuji-prelink-regression.json"
+# No com.apple.filesystems.tmpfs (as UniXNU-sheng's 24A446 roots): only the legacy rd=wujiufs0 root loads it (0009, gated by
+# 0036-wuji-official-storage), and its code was the last retained kext text below the native __TEXT_EXEC, which Ath12kWifi needs
+# (+192 KiB of room).
 # Built-in read-only BSD APFS VFS (0007-wuji-bsd-apfs.patch) mounts /dev/wujiufs0 and
 # /dev/wujiufs1 directly; omitting prelinked com.apple.filesystems.apfs prevents both
 # VFS name collision ("apfs") and XnuPrelink vnop_*_desc rebinding mismatch in vfs_fsadd.
 roots = [
   "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.iokit.IOUSBDeviceFamily",
+  "com.apple.driver.AppleUSBXDCI",
+  "com.apple.driver.AppleUSBDeviceMux",
   "com.apple.driver.AppleARMPlatform",
+  "com.apple.filesystems.apfs",
   "com.apple.driver.AppleARMWatchdogTimer",
   "com.apple.driver.AppleAudioClockLibs",
   "com.apple.driver.AppleEffaceableStorage",
@@ -148,7 +245,6 @@ roots = [
   "com.apple.driver.AppleMobileFileIntegrity",
   "com.apple.driver.ApplePMGR",
   "com.apple.driver.IODARTFamily",
-  "com.apple.filesystems.tmpfs",
   "com.apple.iokit.CoreAnalyticsFamily",
   "com.apple.iokit.IOAVFamily",
   "com.apple.iokit.IOAudio2Family",

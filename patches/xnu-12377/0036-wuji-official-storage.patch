@@ -1,0 +1,524 @@
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index 2b6fe55..c48fc3b 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -2094,6 +2094,14 @@ wuji_var_tmpfs_init(proc_t p)
+ 	if (!wuji_ufs.ready) {
+ 		return 0;
+ 	}
++	{
++		/* The tmpfs /private/var, cryptex and SystemOS union belong to wuji's own root (rd=wujiufs0) only; with
++		 * native-source-storage=1 UniXNU's owner mounts do this from the APFS Data seed. */
++		char rd[32] = "";
++		if (!PE_parse_boot_argn("rd", rd, sizeof(rd)) || strcmp(rd, "wujiufs0") != 0) {
++			return 0;
++		}
++	}
+ 	int kext_rc = wuji_load_tmpfs_kext();
+ 	printf("wuji_var: load com.apple.filesystems.tmpfs rc=%d\n", kext_rc);
+ 
+@@ -2677,3 +2685,168 @@ wuji_log_start(void)
+ 		thread_deallocate(thread);
+ 	}
+ }
++
++/*
++ * wuji: the virtual userdata disk (VUD) that UniXNU's ShengUfs reads instead of a userdata partition (its wuji transport,
++ * WUJI_TRANSPORT in drivers/ShengUfs). The pinned root, vroot-table and log files of Android's /data are joined into one
++ * disk by the segment table of scripts/wuji-vud.py; LBA WUJI_VUD_BASE is its block 0. Below that base the LBA is a
++ * physical one, for reads only (ShengUfs's GPT checks). Only the log file's segments are writable.
++ */
++struct wuji_vud_segment {
++	uint64_t vud_first;
++	uint64_t part_first;          /* userdata-relative */
++	uint64_t blocks;
++	int      writable;
++};
++#include "wuji_vud.h"
++#define WUJI_VUD_BASE 0x40000000ULL
++
++static const struct wuji_vud_segment *
++wuji_vud_find(uint64_t vblock)
++{
++	for (unsigned i = 0; i < WUJI_VUD_SEGMENTS; i++) {
++		if (vblock >= wuji_vud[i].vud_first && vblock - wuji_vud[i].vud_first < wuji_vud[i].blocks) {
++			return &wuji_vud[i];
++		}
++	}
++	return NULL;
++}
++
++int wuji_ufs_vready(void);
++int
++wuji_ufs_vready(void)
++{
++	if (!wuji_ufs.ready) {
++		/* ShengUfs starts (bsd_init, after vfsinit) before IOFindBSDRoot would probe the controller. */
++		lck_mtx_lock(&wuji_ufs_lock);
++		if (!wuji_ufs.probed) {
++			wuji_ufs.probed = TRUE;
++			int error = wuji_ufs_probe();
++			printf("wuji-vud: UFS probe %d, virtual userdata %llu blocks at LBA 0x%llx\n", error, WUJI_VUD_BLOCKS, WUJI_VUD_BASE);
++		}
++		lck_mtx_unlock(&wuji_ufs_lock);
++	}
++	return wuji_ufs.ready && wuji_userdata_first_valid && wuji_ufs_device_blocks_valid;
++}
++
++int wuji_ufs_vgeometry(uint64_t *first, uint64_t *blocks);
++int
++wuji_ufs_vgeometry(uint64_t *first, uint64_t *blocks)
++{
++	if (!wuji_ufs_vready() || first == NULL || blocks == NULL) {
++		return 0;
++	}
++	*first = WUJI_VUD_BASE;
++	*blocks = WUJI_VUD_BLOCKS;
++	return 1;
++}
++
++/* One segment-bounded run: its absolute LUN 0 block and length, or NULL. */
++static const struct wuji_vud_segment *
++wuji_vud_run(uint64_t lba, uint32_t blocks, uint64_t *physical, uint32_t *run)
++{
++	if (lba < WUJI_VUD_BASE || lba - WUJI_VUD_BASE >= WUJI_VUD_BLOCKS) {
++		return NULL;
++	}
++	uint64_t v = lba - WUJI_VUD_BASE;
++	const struct wuji_vud_segment *s = wuji_vud_find(v);
++	if (s == NULL || s->part_first + s->blocks > wuji_userdata_blocks) {
++		return NULL;
++	}
++	*run = (uint32_t)MIN((uint64_t)blocks, s->blocks - (v - s->vud_first));
++	*run = MIN(*run, wuji_ufs.dma_blocks);
++	*physical = wuji_userdata_first + s->part_first + (v - s->vud_first);
++	return s;
++}
++
++int wuji_ufs_vread(uint64_t lba, uint32_t blocks, void *dst);
++int
++wuji_ufs_vread(uint64_t lba, uint32_t blocks, void *dst)
++{
++	uint8_t *out = (uint8_t *)dst;
++	if (!wuji_ufs_vready() || dst == NULL) {
++		return EIO;
++	}
++	if (lba < WUJI_VUD_BASE) {
++		return ufs_read_blocks(lba, blocks, dst);
++	}
++	while (blocks) {
++		uint64_t physical;
++		uint32_t run;
++		if (wuji_vud_run(lba, blocks, &physical, &run) == NULL) {
++			return EIO;
++		}
++		int error = ufs_read_blocks(physical, run, out);
++		if (error) {
++			return error;
++		}
++		out += (size_t)run * WUJI_UFS_BLOCK;
++		lba += run;
++		blocks -= run;
++	}
++	return 0;
++}
++
++int wuji_ufs_vwrite(uint64_t lba, uint32_t blocks, const void *src, int fua);
++int
++wuji_ufs_vwrite(uint64_t lba, uint32_t blocks, const void *src, int fua)
++{
++	const uint8_t *in = (const uint8_t *)src;
++	if (!wuji_ufs_vready() || src == NULL) {
++		return EIO;
++	}
++	while (blocks) {
++		uint64_t physical;
++		uint32_t run;
++		const struct wuji_vud_segment *s = wuji_vud_run(lba, blocks, &physical, &run);
++		if (s == NULL || !s->writable) {
++			printf("wuji-vud: write refused at VUD block %llu\n", lba - WUJI_VUD_BASE);
++			return EPERM;
++		}
++		uint8_t cdb[10] = { 0x2a, (uint8_t)(fua ? 0x08 : 0),
++			(uint8_t)(physical >> 24), (uint8_t)(physical >> 16), (uint8_t)(physical >> 8), (uint8_t)physical,
++			0, (uint8_t)(run >> 8), (uint8_t)run, 0 };
++		uint32_t ocs = 0;
++		lck_mtx_lock(&wuji_ufs_cmd_lock);
++		memcpy(wuji_ufs.data, in, (size_t)run * WUJI_UFS_BLOCK);
++		int error = ufs_command_unlocked(0, cdb, sizeof(cdb), run * WUJI_UFS_BLOCK, TRUE, &ocs);
++		lck_mtx_unlock(&wuji_ufs_cmd_lock);
++		if (error) {
++			return error;
++		}
++		in += (size_t)run * WUJI_UFS_BLOCK;
++		lba += run;
++		blocks -= run;
++	}
++	return 0;
++}
++
++int wuji_ufs_vsync(void);
++int
++wuji_ufs_vsync(void)
++{
++	uint8_t cdb[10] = { 0x35 };
++	uint32_t ocs = 0;
++	if (!wuji_ufs_vready()) {
++		return EIO;
++	}
++	return ufs_command(0, cdb, sizeof(cdb), 0, FALSE, &ocs);
++}
++
++/* Remove wuji's built-in read-only "apfs" (0007) from the file system table; it has no mounts with native-source-storage=1. */
++extern struct vfsops wuji_apfs_vfsops;
++void wuji_retire_builtin_apfs(void);
++void
++wuji_retire_builtin_apfs(void)
++{
++	struct vfstable *entry;
++	mount_list_lock();
++	for (entry = vfsconf; entry != NULL; entry = entry->vfc_next) {
++		if (entry->vfc_vfsops == &wuji_apfs_vfsops) {
++			break;
++		}
++	}
++	mount_list_unlock();
++	int error = entry ? vfs_fsremove((vfstable_t)entry) : ENOENT;
++	printf("wuji-vud: built-in apfs retired: %d\n", error);
++}
+diff --git a/bsd/dev/wuji_vud.h b/bsd/dev/wuji_vud.h
+new file mode 100644
+index 0000000..447f368
+--- /dev/null
++++ b/bsd/dev/wuji_vud.h
+@@ -0,0 +1,289 @@
++/* Generated by scripts/wuji-vud.py: the virtual userdata disk of the pinned root, vroot and log files. */
++#define WUJI_VUD_BLOCKS 6208724ULL
++#define WUJI_VUD_SEGMENTS 284
++static const struct wuji_vud_segment wuji_vud[WUJI_VUD_SEGMENTS] = {
++	{ 0ULL, 533504ULL, 1ULL, 0 },
++	{ 1ULL, 686593ULL, 56831ULL, 0 },
++	{ 56832ULL, 743936ULL, 2048ULL, 0 },
++	{ 58880ULL, 746496ULL, 25600ULL, 0 },
++	{ 84480ULL, 772608ULL, 3072ULL, 0 },
++	{ 87552ULL, 776192ULL, 45056ULL, 0 },
++	{ 132608ULL, 821760ULL, 25088ULL, 0 },
++	{ 157696ULL, 847360ULL, 512ULL, 0 },
++	{ 158208ULL, 848384ULL, 512ULL, 0 },
++	{ 158720ULL, 849408ULL, 16384ULL, 0 },
++	{ 175104ULL, 866304ULL, 18944ULL, 0 },
++	{ 194048ULL, 885760ULL, 43520ULL, 0 },
++	{ 237568ULL, 929792ULL, 28160ULL, 0 },
++	{ 265728ULL, 958464ULL, 6144ULL, 0 },
++	{ 271872ULL, 965120ULL, 9728ULL, 0 },
++	{ 281600ULL, 975360ULL, 43520ULL, 0 },
++	{ 325120ULL, 1019392ULL, 17920ULL, 0 },
++	{ 343040ULL, 1037824ULL, 19968ULL, 0 },
++	{ 363008ULL, 1058304ULL, 512ULL, 0 },
++	{ 363520ULL, 1059328ULL, 21504ULL, 0 },
++	{ 385024ULL, 1081344ULL, 4608ULL, 0 },
++	{ 389632ULL, 1086464ULL, 27136ULL, 0 },
++	{ 416768ULL, 1114112ULL, 37888ULL, 0 },
++	{ 454656ULL, 1152512ULL, 5120ULL, 0 },
++	{ 459776ULL, 1158656ULL, 26624ULL, 0 },
++	{ 486400ULL, 1185792ULL, 3072ULL, 0 },
++	{ 489472ULL, 1189376ULL, 10752ULL, 0 },
++	{ 500224ULL, 1200640ULL, 14848ULL, 0 },
++	{ 515072ULL, 1216000ULL, 54272ULL, 0 },
++	{ 569344ULL, 1270784ULL, 3584ULL, 0 },
++	{ 572928ULL, 1274880ULL, 13312ULL, 0 },
++	{ 586240ULL, 1289216ULL, 1536ULL, 0 },
++	{ 587776ULL, 1291264ULL, 4608ULL, 0 },
++	{ 592384ULL, 1296384ULL, 17408ULL, 0 },
++	{ 609792ULL, 1314304ULL, 5120ULL, 0 },
++	{ 614912ULL, 1319936ULL, 2560ULL, 0 },
++	{ 617472ULL, 1323008ULL, 52224ULL, 0 },
++	{ 669696ULL, 1375744ULL, 17920ULL, 0 },
++	{ 687616ULL, 1394176ULL, 22528ULL, 0 },
++	{ 710144ULL, 1417216ULL, 7680ULL, 0 },
++	{ 717824ULL, 1425408ULL, 107008ULL, 0 },
++	{ 824832ULL, 1532928ULL, 24576ULL, 0 },
++	{ 849408ULL, 1558016ULL, 5632ULL, 0 },
++	{ 855040ULL, 1564160ULL, 12288ULL, 0 },
++	{ 867328ULL, 1576960ULL, 45568ULL, 0 },
++	{ 912896ULL, 1623040ULL, 24064ULL, 0 },
++	{ 936960ULL, 1647616ULL, 18432ULL, 0 },
++	{ 955392ULL, 1666560ULL, 24576ULL, 0 },
++	{ 979968ULL, 1691648ULL, 18944ULL, 0 },
++	{ 998912ULL, 1711104ULL, 512ULL, 0 },
++	{ 999424ULL, 1712128ULL, 14336ULL, 0 },
++	{ 1013760ULL, 1726976ULL, 1536ULL, 0 },
++	{ 1015296ULL, 1729024ULL, 10240ULL, 0 },
++	{ 1025536ULL, 1739776ULL, 27648ULL, 0 },
++	{ 1053184ULL, 1767936ULL, 10240ULL, 0 },
++	{ 1063424ULL, 1778688ULL, 34816ULL, 0 },
++	{ 1098240ULL, 1814016ULL, 5120ULL, 0 },
++	{ 1103360ULL, 1819648ULL, 3584ULL, 0 },
++	{ 1106944ULL, 1823744ULL, 92672ULL, 0 },
++	{ 1199616ULL, 1925120ULL, 12800ULL, 0 },
++	{ 1212416ULL, 1938432ULL, 37376ULL, 0 },
++	{ 1249792ULL, 1980928ULL, 17920ULL, 0 },
++	{ 1267712ULL, 1999360ULL, 7680ULL, 0 },
++	{ 1275392ULL, 2007552ULL, 42496ULL, 0 },
++	{ 1317888ULL, 2050560ULL, 29184ULL, 0 },
++	{ 1347072ULL, 2080768ULL, 3072ULL, 0 },
++	{ 1350144ULL, 2084352ULL, 11264ULL, 0 },
++	{ 1361408ULL, 2096640ULL, 23040ULL, 0 },
++	{ 1384448ULL, 2120192ULL, 9728ULL, 0 },
++	{ 1394176ULL, 2131456ULL, 7680ULL, 0 },
++	{ 1401856ULL, 2139648ULL, 2560ULL, 0 },
++	{ 1404416ULL, 2143232ULL, 17920ULL, 0 },
++	{ 1422336ULL, 2161664ULL, 15360ULL, 0 },
++	{ 1437696ULL, 2178048ULL, 7168ULL, 0 },
++	{ 1444864ULL, 2186240ULL, 11776ULL, 0 },
++	{ 1456640ULL, 2199040ULL, 512ULL, 0 },
++	{ 1457152ULL, 2200576ULL, 4096ULL, 0 },
++	{ 1461248ULL, 2205184ULL, 1536ULL, 0 },
++	{ 1462784ULL, 2207232ULL, 1024ULL, 0 },
++	{ 1463808ULL, 2208768ULL, 4096ULL, 0 },
++	{ 1467904ULL, 2213888ULL, 1536ULL, 0 },
++	{ 1469440ULL, 2215936ULL, 8704ULL, 0 },
++	{ 1478144ULL, 2226176ULL, 1536ULL, 0 },
++	{ 1479680ULL, 2228736ULL, 512ULL, 0 },
++	{ 1480192ULL, 2229760ULL, 13312ULL, 0 },
++	{ 1493504ULL, 2244096ULL, 1024ULL, 0 },
++	{ 1494528ULL, 2246144ULL, 512ULL, 0 },
++	{ 1495040ULL, 2247680ULL, 512ULL, 0 },
++	{ 1495552ULL, 2248704ULL, 1536ULL, 0 },
++	{ 1497088ULL, 2250752ULL, 512ULL, 0 },
++	{ 1497600ULL, 2251776ULL, 512ULL, 0 },
++	{ 1498112ULL, 2260480ULL, 512ULL, 0 },
++	{ 1498624ULL, 2263040ULL, 1024ULL, 0 },
++	{ 1499648ULL, 2266112ULL, 26624ULL, 0 },
++	{ 1526272ULL, 2294272ULL, 1536ULL, 0 },
++	{ 1527808ULL, 2297856ULL, 7168ULL, 0 },
++	{ 1534976ULL, 2305536ULL, 4608ULL, 0 },
++	{ 1539584ULL, 2315264ULL, 1024ULL, 0 },
++	{ 1540608ULL, 2317312ULL, 1024ULL, 0 },
++	{ 1541632ULL, 2319360ULL, 1024ULL, 0 },
++	{ 1542656ULL, 2321408ULL, 1024ULL, 0 },
++	{ 1543680ULL, 2324992ULL, 512ULL, 0 },
++	{ 1544192ULL, 2326528ULL, 1024ULL, 0 },
++	{ 1545216ULL, 2337280ULL, 512ULL, 0 },
++	{ 1545728ULL, 2338304ULL, 512ULL, 0 },
++	{ 1546240ULL, 2341376ULL, 1536ULL, 0 },
++	{ 1547776ULL, 2343424ULL, 512ULL, 0 },
++	{ 1548288ULL, 2344960ULL, 1024ULL, 0 },
++	{ 1549312ULL, 2347520ULL, 512ULL, 0 },
++	{ 1549824ULL, 2348544ULL, 512ULL, 0 },
++	{ 1550336ULL, 2350592ULL, 2048ULL, 0 },
++	{ 1552384ULL, 2353152ULL, 1024ULL, 0 },
++	{ 1553408ULL, 2354688ULL, 512ULL, 0 },
++	{ 1553920ULL, 2361856ULL, 1024ULL, 0 },
++	{ 1554944ULL, 2363904ULL, 512ULL, 0 },
++	{ 1555456ULL, 2364928ULL, 2560ULL, 0 },
++	{ 1558016ULL, 2378240ULL, 512ULL, 0 },
++	{ 1558528ULL, 2379264ULL, 20480ULL, 0 },
++	{ 1579008ULL, 2401792ULL, 512ULL, 0 },
++	{ 1579520ULL, 2424832ULL, 512ULL, 0 },
++	{ 1580032ULL, 2425856ULL, 512ULL, 0 },
++	{ 1580544ULL, 2438656ULL, 512ULL, 0 },
++	{ 1581056ULL, 2443264ULL, 1853952ULL, 0 },
++	{ 3435008ULL, 4297728ULL, 14848ULL, 0 },
++	{ 3449856ULL, 4313088ULL, 24064ULL, 0 },
++	{ 3473920ULL, 2427904ULL, 1024ULL, 0 },
++	{ 3474944ULL, 4341248ULL, 341504ULL, 0 },
++	{ 3816448ULL, 533505ULL, 511ULL, 0 },
++	{ 3816959ULL, 4937216ULL, 29397ULL, 0 },
++	{ 3847380ULL, 4975616ULL, 26624ULL, 1 },
++	{ 3874004ULL, 5002752ULL, 12800ULL, 1 },
++	{ 3886804ULL, 5016064ULL, 11776ULL, 1 },
++	{ 3898580ULL, 5028352ULL, 30720ULL, 1 },
++	{ 3929300ULL, 5059584ULL, 93696ULL, 1 },
++	{ 4022996ULL, 5153792ULL, 39424ULL, 1 },
++	{ 4062420ULL, 5193728ULL, 6144ULL, 1 },
++	{ 4068564ULL, 5200384ULL, 1536ULL, 1 },
++	{ 4070100ULL, 5202432ULL, 512ULL, 1 },
++	{ 4070612ULL, 5203456ULL, 14848ULL, 1 },
++	{ 4085460ULL, 5218816ULL, 1024ULL, 1 },
++	{ 4086484ULL, 5220352ULL, 12288ULL, 1 },
++	{ 4098772ULL, 5233152ULL, 10240ULL, 1 },
++	{ 4109012ULL, 5243904ULL, 512ULL, 1 },
++	{ 4109524ULL, 5244928ULL, 32768ULL, 1 },
++	{ 4142292ULL, 5278720ULL, 1536ULL, 1 },
++	{ 4143828ULL, 5280768ULL, 13312ULL, 1 },
++	{ 4157140ULL, 5294592ULL, 6144ULL, 1 },
++	{ 4163284ULL, 5301248ULL, 22016ULL, 1 },
++	{ 4185300ULL, 5323776ULL, 25088ULL, 1 },
++	{ 4210388ULL, 5349376ULL, 3072ULL, 1 },
++	{ 4213460ULL, 5352960ULL, 2560ULL, 1 },
++	{ 4216020ULL, 5356032ULL, 12288ULL, 1 },
++	{ 4228308ULL, 5368832ULL, 512ULL, 1 },
++	{ 4228820ULL, 5369856ULL, 17920ULL, 1 },
++	{ 4246740ULL, 5388288ULL, 19456ULL, 1 },
++	{ 4266196ULL, 5408256ULL, 12800ULL, 1 },
++	{ 4278996ULL, 5421568ULL, 29184ULL, 1 },
++	{ 4308180ULL, 5451264ULL, 13824ULL, 1 },
++	{ 4322004ULL, 5465600ULL, 15360ULL, 1 },
++	{ 4337364ULL, 5481472ULL, 7168ULL, 1 },
++	{ 4344532ULL, 5489152ULL, 22016ULL, 1 },
++	{ 4366548ULL, 5511680ULL, 12288ULL, 1 },
++	{ 4378836ULL, 5524480ULL, 32256ULL, 1 },
++	{ 4411092ULL, 5557248ULL, 7680ULL, 1 },
++	{ 4418772ULL, 5565440ULL, 53760ULL, 1 },
++	{ 4472532ULL, 5619712ULL, 42496ULL, 1 },
++	{ 4515028ULL, 5662720ULL, 7680ULL, 1 },
++	{ 4522708ULL, 5670912ULL, 20992ULL, 1 },
++	{ 4543700ULL, 5692416ULL, 3584ULL, 1 },
++	{ 4547284ULL, 5697024ULL, 11776ULL, 1 },
++	{ 4559060ULL, 5709312ULL, 10240ULL, 1 },
++	{ 4569300ULL, 5720064ULL, 1536ULL, 1 },
++	{ 4570836ULL, 5722112ULL, 53248ULL, 1 },
++	{ 4624084ULL, 5775872ULL, 15872ULL, 1 },
++	{ 4639956ULL, 5792256ULL, 8704ULL, 1 },
++	{ 4648660ULL, 5801472ULL, 20480ULL, 1 },
++	{ 4669140ULL, 5822464ULL, 5120ULL, 1 },
++	{ 4674260ULL, 5828096ULL, 45568ULL, 1 },
++	{ 4719828ULL, 5874176ULL, 2560ULL, 1 },
++	{ 4722388ULL, 5877248ULL, 1536ULL, 1 },
++	{ 4723924ULL, 5879296ULL, 1024ULL, 1 },
++	{ 4724948ULL, 5880832ULL, 33280ULL, 1 },
++	{ 4758228ULL, 5914624ULL, 14848ULL, 1 },
++	{ 4773076ULL, 5929984ULL, 25088ULL, 1 },
++	{ 4798164ULL, 5955584ULL, 17408ULL, 1 },
++	{ 4815572ULL, 5973504ULL, 14848ULL, 1 },
++	{ 4830420ULL, 5988864ULL, 22016ULL, 1 },
++	{ 4852436ULL, 6011392ULL, 13824ULL, 1 },
++	{ 4866260ULL, 6025728ULL, 56832ULL, 1 },
++	{ 4923092ULL, 6083072ULL, 40960ULL, 1 },
++	{ 4964052ULL, 6124544ULL, 4608ULL, 1 },
++	{ 4968660ULL, 6129664ULL, 9216ULL, 1 },
++	{ 4977876ULL, 6139904ULL, 2048ULL, 1 },
++	{ 4979924ULL, 6142464ULL, 7680ULL, 1 },
++	{ 4987604ULL, 6150656ULL, 30720ULL, 1 },
++	{ 5018324ULL, 6181888ULL, 29696ULL, 1 },
++	{ 5048020ULL, 6212096ULL, 1024ULL, 1 },
++	{ 5049044ULL, 6213632ULL, 47616ULL, 1 },
++	{ 5096660ULL, 6262784ULL, 1536ULL, 1 },
++	{ 5098196ULL, 6265344ULL, 9216ULL, 1 },
++	{ 5107412ULL, 6275584ULL, 24576ULL, 1 },
++	{ 5131988ULL, 6300672ULL, 8192ULL, 1 },
++	{ 5140180ULL, 6309376ULL, 512ULL, 1 },
++	{ 5140692ULL, 6310400ULL, 2048ULL, 1 },
++	{ 5142740ULL, 6313472ULL, 17408ULL, 1 },
++	{ 5160148ULL, 6331392ULL, 10240ULL, 1 },
++	{ 5170388ULL, 6342144ULL, 2560ULL, 1 },
++	{ 5172948ULL, 6345728ULL, 5632ULL, 1 },
++	{ 5178580ULL, 6351872ULL, 512ULL, 1 },
++	{ 5179092ULL, 6352896ULL, 5632ULL, 1 },
++	{ 5184724ULL, 6359552ULL, 2560ULL, 1 },
++	{ 5187284ULL, 6364672ULL, 5120ULL, 1 },
++	{ 5192404ULL, 6370816ULL, 4608ULL, 1 },
++	{ 5197012ULL, 6375936ULL, 8192ULL, 1 },
++	{ 5205204ULL, 6385152ULL, 7168ULL, 1 },
++	{ 5212372ULL, 6393344ULL, 2048ULL, 1 },
++	{ 5214420ULL, 6395904ULL, 3584ULL, 1 },
++	{ 5218004ULL, 6400000ULL, 1536ULL, 1 },
++	{ 5219540ULL, 6402560ULL, 1024ULL, 1 },
++	{ 5220564ULL, 6404608ULL, 1024ULL, 1 },
++	{ 5221588ULL, 6406144ULL, 17920ULL, 1 },
++	{ 5239508ULL, 6425600ULL, 33280ULL, 1 },
++	{ 5272788ULL, 6459904ULL, 2048ULL, 1 },
++	{ 5274836ULL, 6462976ULL, 512ULL, 1 },
++	{ 5275348ULL, 6464000ULL, 5120ULL, 1 },
++	{ 5280468ULL, 6469632ULL, 4608ULL, 1 },
++	{ 5285076ULL, 6474752ULL, 1024ULL, 1 },
++	{ 5286100ULL, 6476288ULL, 512ULL, 1 },
++	{ 5286612ULL, 6478848ULL, 512ULL, 1 },
++	{ 5287124ULL, 6479872ULL, 2048ULL, 1 },
++	{ 5289172ULL, 6482432ULL, 16896ULL, 1 },
++	{ 5306068ULL, 6499840ULL, 512ULL, 1 },
++	{ 5306580ULL, 6501888ULL, 4608ULL, 1 },
++	{ 5311188ULL, 6507008ULL, 6144ULL, 1 },
++	{ 5317332ULL, 6513664ULL, 1024ULL, 1 },
++	{ 5318356ULL, 6515200ULL, 1024ULL, 1 },
++	{ 5319380ULL, 6516736ULL, 512ULL, 1 },
++	{ 5319892ULL, 6518784ULL, 10240ULL, 1 },
++	{ 5330132ULL, 6529536ULL, 512ULL, 1 },
++	{ 5330644ULL, 6530560ULL, 4608ULL, 1 },
++	{ 5335252ULL, 6535680ULL, 512ULL, 1 },
++	{ 5335764ULL, 6536704ULL, 5120ULL, 1 },
++	{ 5340884ULL, 6542336ULL, 1536ULL, 1 },
++	{ 5342420ULL, 6546432ULL, 2048ULL, 1 },
++	{ 5344468ULL, 6548992ULL, 8704ULL, 1 },
++	{ 5353172ULL, 6558208ULL, 6144ULL, 1 },
++	{ 5359316ULL, 6564864ULL, 4096ULL, 1 },
++	{ 5363412ULL, 6569472ULL, 12288ULL, 1 },
++	{ 5375700ULL, 6582272ULL, 3072ULL, 1 },
++	{ 5378772ULL, 6586368ULL, 13824ULL, 1 },
++	{ 5392596ULL, 6603776ULL, 3584ULL, 1 },
++	{ 5396180ULL, 6607872ULL, 512ULL, 1 },
++	{ 5396692ULL, 6609408ULL, 5632ULL, 1 },
++	{ 5402324ULL, 6615552ULL, 512ULL, 1 },
++	{ 5402836ULL, 6616576ULL, 5632ULL, 1 },
++	{ 5408468ULL, 6622720ULL, 1024ULL, 1 },
++	{ 5409492ULL, 6624768ULL, 512ULL, 1 },
++	{ 5410004ULL, 6625792ULL, 512ULL, 1 },
++	{ 5410516ULL, 6626816ULL, 2560ULL, 1 },
++	{ 5413076ULL, 6629888ULL, 512ULL, 1 },
++	{ 5413588ULL, 6630912ULL, 512ULL, 1 },
++	{ 5414100ULL, 6631936ULL, 9728ULL, 1 },
++	{ 5423828ULL, 6642176ULL, 512ULL, 1 },
++	{ 5424340ULL, 6644224ULL, 1024ULL, 1 },
++	{ 5425364ULL, 6648832ULL, 1024ULL, 1 },
++	{ 5426388ULL, 6652928ULL, 1536ULL, 1 },
++	{ 5427924ULL, 6656000ULL, 1024ULL, 1 },
++	{ 5428948ULL, 6657536ULL, 2048ULL, 1 },
++	{ 5430996ULL, 6660096ULL, 4096ULL, 1 },
++	{ 5435092ULL, 6664704ULL, 2048ULL, 1 },
++	{ 5437140ULL, 6667264ULL, 512ULL, 1 },
++	{ 5437652ULL, 6668288ULL, 512ULL, 1 },
++	{ 5438164ULL, 6669312ULL, 3584ULL, 1 },
++	{ 5441748ULL, 6673408ULL, 512ULL, 1 },
++	{ 5442260ULL, 6674432ULL, 9728ULL, 1 },
++	{ 5451988ULL, 6684672ULL, 1024ULL, 1 },
++	{ 5453012ULL, 6689280ULL, 1536ULL, 1 },
++	{ 5454548ULL, 6691840ULL, 1024ULL, 1 },
++	{ 5455572ULL, 6697472ULL, 512ULL, 1 },
++	{ 5456084ULL, 6698496ULL, 10752ULL, 1 },
++	{ 5466836ULL, 6710784ULL, 1024ULL, 1 },
++	{ 5467860ULL, 6735872ULL, 478720ULL, 1 },
++	{ 6200532ULL, 4916736ULL, 7680ULL, 1 },
++	{ 6208212ULL, 4924928ULL, 512ULL, 1 },
++};
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 392883a..7bab5fa 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -794,6 +794,22 @@ bsd_init(void)
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
++	{
++		/*
++		 * wuji: UniXNU's source storage (ShengUfs root windows, Apple APFS, RamBlock Data) with native-source-storage=1,
++		 * as UniXNU-sheng's source-storage-runtime.patch. wuji's own read-only "apfs" (rd=wujiufs0, 0007) is retired first,
++		 * so that the original com.apple.filesystems.apfs can register under that name.
++		 */
++		uint32_t source_storage = 0;
++		if (PE_parse_boot_argn("native-source-storage", &source_storage, sizeof(source_storage)) && source_storage == 1) {
++			extern void wuji_retire_builtin_apfs(void);
++			wuji_retire_builtin_apfs();
++			extern void native_source_storage_start(void) __attribute__((weak_import));
++			if (&native_source_storage_start) {
++				native_source_storage_start();
++			}
++		}
++	}
+ #if DEVELOPMENT || DEBUG
+ 	native_apfs_load_probe();
+ 	native_mobile_graphics_load_probe();
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index de034d1..b56a8f6 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -118,7 +118,8 @@ extern void serial_putc_options(char, bool);
+  * wuji bring-up: keep the last WUJI_CONSOLE_HISTORY bytes written to the console (kernel printf and /dev/console alike), so
+  * the reboot hold in kern_xxx.c can print again the lines that scrolled away before user space asked for the reboot.
+  */
+-#define WUJI_CONSOLE_HISTORY (256 * 1024)
++/* 16 KiB: the kernel __DATA must fit below the retained kexts once the source storage archive is linked (0036). */
++#define WUJI_CONSOLE_HISTORY (16 * 1024)
+ static char wuji_console_history[WUJI_CONSOLE_HISTORY];
+ /* Set by wuji_snapshot (bsd/kern/kern_xxx.c): console_write drops every line but those of wuji_console_owner. */
+ volatile int wuji_console_frozen;

@@ -1,0 +1,102 @@
+wuji: a process killed by SIGSEGV/SIGBUS/SIGILL/SIGTRAP prints its faulting pc, lr, far and frame chain as image+offset
+(DockFolderViewService dies with status 0xb and no crash message).
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2033,7 +2033,83 @@
+  * thread itself, while its address space is intact: walk dyld's image list and print every non-empty crash message.
+  */
+ #define WUJI_CRASH_MAX_IMAGES 2048
++#if defined(__arm64__)
++/*
++ * wuji bring-up: a process killed by SIGSEGV/SIGBUS/SIGILL/SIGTRAP leaves no crash message (DockFolderViewService, status 0xb).
++ * On the dying thread its user state is still the faulting one: print pc, lr, far and the frame chain, each as image+offset
++ * (the dyld image with the highest load address at or below it).
++ */
++extern struct arm_saved_state *find_user_regs(thread_t);
++#define WUJI_UVA(a) ((uint64_t)(a) & 0x00007fffffffffffULL)
++static void
++wuji_fault_where(uint64_t head_array, uint32_t count, uint64_t addr, char *out, size_t outlen)
++{
++	uint64_t best = 0, best_path = 0;
++	for (uint32_t i = 0; i < count; i++) {
++		uint64_t image[3];
++		if (copyin((user_addr_t)(head_array + (uint64_t)i * sizeof(image)), image, sizeof(image)) != 0) {
++			continue;
++		}
++		if (image[0] != 0 && image[0] <= addr && image[0] > best) {
++			best = image[0];
++			best_path = image[1];
++		}
++	}
++	char path[128] = "?";
++	size_t got = 0;
++	if (best_path == 0 || copyinstr((user_addr_t)best_path, path, sizeof(path), &got) != 0) {
++		path[sizeof(path) - 1] = '\0';
++	}
++	const char *name = path;
++	for (const char *q = path; *q; q++) {
++		if (*q == '/') {
++			name = q + 1;
++		}
++	}
++	snprintf(out, outlen, "%s+0x%llx", best ? name : "?", (unsigned long long)(addr - best));
++}
++
+ static void
++wuji_exit_fault_info(proc_t p)
++{
++	task_t task = proc_task(p);
++	if (task == TASK_NULL || p != current_proc() || !proc_is64bit_data(p)) {
++		return;
++	}
++	struct arm_saved_state *ss = find_user_regs(current_thread());
++	user_addr_t infos = (user_addr_t)task_get_all_image_info_addr(task);
++	struct {
++		uint32_t version;
++		uint32_t count;
++		uint64_t array;
++	} head;
++	if (ss == NULL || infos == 0 || copyin(infos, &head, sizeof(head)) != 0 || head.array == 0) {
++		return;
++	}
++	const uint32_t count = MIN(head.count, (uint32_t)WUJI_CRASH_MAX_IMAGES);
++	char a[96], b[96];
++	const uint64_t pc = WUJI_UVA(get_saved_state_pc(ss)), lr = WUJI_UVA(get_saved_state_lr(ss));
++	wuji_fault_where(head.array, count, pc, a, sizeof(a));
++	wuji_fault_where(head.array, count, lr, b, sizeof(b));
++	printf("wuji-fault: %s[%d] pc %s lr %s far 0x%llx\n", p->p_name, proc_getpid(p), a, b,
++	    (unsigned long long)get_saved_state_far(ss));
++	uint64_t fp = WUJI_UVA(get_saved_state_fp(ss));
++	for (int k = 0; k < 10 && fp != 0 && (fp & 7) == 0; k++) {
++		uint64_t frame[2];
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0 || frame[1] == 0) {
++			break;
++		}
++		wuji_fault_where(head.array, count, WUJI_UVA(frame[1]), a, sizeof(a));
++		printf("wuji-fault: %s[%d]  #%d %s\n", p->p_name, proc_getpid(p), k, a);
++		const uint64_t next = WUJI_UVA(frame[0]);
++		if (next <= fp) {
++			break;
++		}
++		fp = next;
++	}
++}
++#endif /* __arm64__ */
++static void
+ wuji_exit_crash_info(proc_t p)
+ {
+ 	task_t task = proc_task(p);
+@@ -2194,6 +2270,11 @@
+ 		    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+ 		    p->p_exit_reason ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL, desc ? desc : "(no description)");
+ 		if (WIFSIGNALED(rv) && strcmp(p->p_name, "launchd") != 0) {
++#if defined(__arm64__)
++			if (WTERMSIG(rv) == SIGSEGV || WTERMSIG(rv) == SIGBUS || WTERMSIG(rv) == SIGILL || WTERMSIG(rv) == SIGTRAP) {
++				wuji_exit_fault_info(p);
++			}
++#endif
+ 			wuji_exit_crash_info(p);
+ 		}
+ 	}

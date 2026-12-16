@@ -1,0 +1,58 @@
+wuji audio (b8, the plan's section 4 rule 7 with the critic's correction 7): the speaker amplifiers' reset pins (GPIO 114 for 0x34,
+GPIO 69 for 0x37) driven low by kits/wuji/WujiAudio.cpp wuji_audio_quiesce() on the paths that still run software before a reset:
+every reboot(2) call (held by 0016 or not), wuji-autoreset's reset (timeout, crash-loop snapshot, the held reboot 5 s later), and
+panic_trap_to_debugger before PE_panic_hook. The hook is two TLMM writes through windows mapped at audio start: no lock, mapping or
+I2C (a transfer may be in flight on the audio thread; a reset hook blocking on the bus would turn a reboot into a hang), so it is safe
+in panic context. Weak: nothing when the audio objects are not linked; WujiAudio.cpp does nothing unless wuji-f 0x4 started it. A
+Gunyah watchdog bite after a hang (0042) runs no software and is not covered.
+
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+index 9de5944..80c5470 100644
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -512,9 +512,16 @@ wuji_uptime_ns(void)
+ 	return ns;
+ }
+ 
++/* wuji audio (kits/wuji/WujiAudio.cpp, wuji-f 0x4): the speaker amplifiers' reset pins low before any reset or hold. No lock,
++ * mapping or I2C; absent (weak) when the audio objects are not linked. */
++extern void wuji_audio_quiesce(void) __attribute__((weak_import));
++
+ static void __attribute__((noreturn))
+ wuji_autoreset_now(const char *why)
+ {
++	if (&wuji_audio_quiesce) {
++		wuji_audio_quiesce();
++	}
+ 	const int64_t reset2 = (int64_t)wuji_psci(0x8400000aULL, 0xc4000012ULL, 0);
+ 	printf("wuji-autoreset: %s at %llu s; PSCI %s (features %lld)\n", why,
+ 	    (unsigned long long)(wuji_uptime_ns() / NSEC_PER_SEC), reset2 >= 0 ? "SYSTEM_RESET2 warm" : "SYSTEM_RESET",
+@@ -661,6 +668,10 @@ reboot(struct proc *p, struct reboot_args *uap, __unused int32_t *retval)
+ 		if (first_call || !hold) {
+ 			printf("wuji-reboot: %s[%d] opt 0x%x: %s\n", p->p_name, proc_getpid(p), uap->opt, why[0] ? why : "(no message)");
+ 		}
++		/* Held or not, nothing plays from here: the amplifiers into reset (idempotent, every call). */
++		if (&wuji_audio_quiesce) {
++			wuji_audio_quiesce();
++		}
+ 		if (hold) {
+ 			if (first_call) {
+ 				wuji_reboot_replay();
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index c3b6ac2..7550548 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1303,6 +1303,13 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ 	INJECT_NESTED_PANIC_IF_REQUESTED(PANIC_TEST_CASE_RECURPANIC_ENTRY);
+ #endif
+ 
++	{
++		/* wuji audio (kits/wuji/WujiAudio.cpp): the speaker amplifiers' reset pins low; two TLMM writes, no lock or I2C. */
++		extern void wuji_audio_quiesce(void) __attribute__((weak_import));
++		if (&wuji_audio_quiesce) {
++			wuji_audio_quiesce();
++		}
++	}
+ 	PE_panic_hook(panic_format_str);
+ 
+ #if defined (__x86_64__)

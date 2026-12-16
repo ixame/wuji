@@ -1,0 +1,32 @@
+A real-time computation past max_rt_quantum is held to it instead of refused (UniXNU macOS-DroidVM 0041, verbatim).
+
+Ported unchanged from UniXNU 46e7331 profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-droidvm-k27-parity.patch
+(the osfmk/kern/thread_policy.c hunk, "0041 a realtime computation past max_rt_quantum is held to it"); the iPadOS 27
+profile and the sheng / aston / pudding device repositories carry no such change.
+
+wuji's counter runs at 19.2 MHz, where max_rt_quantum (50 ms) is 960000 ticks. audiomxd's system-sound IO thread asks
+THREAD_TIME_CONSTRAINT_POLICY with period 1638400, computation 1200000 and constraint 1638400 (a 4096-frame cycle at
+48 kHz; 1200000 ticks is 50 ms at Apple's 24 MHz but 62.5 ms here), and thread_policy_set refused it with
+KERN_INVALID_ARGUMENT: apfs-131 87.131 s "configure_thread_for_realtime - thread_policy_set failed. Cycle Size: 1638400
+Thread Parameters: 1638400 1200000 1638400 1", then "IO Stopped Context 78 after 0 frames" (SpringBoard's
+ConnectedToPower chime, SSID 1106, never played). The computation is now clamped to max_rt_quantum when the constraint
+allows it; the existing checks then accept it. Requests within the limit are unchanged.
+
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -405,6 +405,15 @@
+ 		info = (thread_time_constraint_with_priority_policy_t)policy_info;
+ 
+ 
++		/*
++		 * A computation past the maximum is held to it rather than refused: the board's timer runs at 19.2 MHz,
++		 * where 50 ms is 960000 ticks, and coreaudiod asks for its I/O thread a computation of 1200000 ticks (50 ms
++		 * at Apple's 24 MHz), so every I/O thread it starts stays non-realtime and the HAL's clock never moves.
++		 */
++		if (info->computation > max_rt_quantum && info->constraint >= max_rt_quantum) {
++			info->computation = max_rt_quantum;
++		}
++
+ 		if (info->constraint < info->computation ||
+ 		    info->computation > max_rt_quantum ||
+ 		    info->computation < min_rt_quantum) {

@@ -1,0 +1,47 @@
+UFS slot waits as ShengUfs waits without the completion interrupt (CompletionWait.h, ufsWaitStep Pause): 2 us polls for the
+first ~32 us, then timer blocks of 64 us doubling to 512 us (above armcpu-idle-latency-us=50, below which delay() spins);
+a 5 s timeout by the clock. apfs-21 with 16 spinning slots: cores at 105 C under the 10 ms FUA Data writes.
+
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index c1c75d1..36a61ef 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -589,13 +589,36 @@ ufs_slot_command(uint32_t s, const uint8_t *cdb, unsigned cdb_len, uint32_t leng
+ 		}
+ 		ufs_write(UFS_UTRLDBR, bit);
+ 
++		/*
++		 * 0053: wait without the completion interrupt. A slot's thread may block (ufs_slots_usable), but delay() only blocks
++		 * on a timer when the interval is at least the CPU idle latency (ml_delay_should_spin); board.toml sets
++		 * armcpu-idle-latency-us=50, so a 2 us delay is a busy spin. Poll every 2 us for the first 16 polls (~32 us, short
++		 * reads), then block in steps of 64 us doubling to 512 us, which are above that latency, so a waiting slot no longer
++		 * holds a core: with 16 slots spinning through 10 ms FUA writes the cores reached 105 C (apfs-21).
++		 * The command times out after 5 s.
++		 */
+ 		boolean_t done = FALSE;
+-		for (uint32_t loops = 0; loops < 20000; loops++) {
++		uint64_t deadline;
++		unsigned polls = 0;
++		int step = 64;
++		clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
++		for (;;) {
+ 			if ((ufs_read(UFS_UTRLDBR) & bit) == 0) {
+ 				done = TRUE;
+ 				break;
+ 			}
+-			ufs_spin(2000);
++			if (mach_absolute_time() >= deadline) {
++				break;
++			}
++			if (polls < 16) {
++				polls++;
++				delay(2);
++			} else {
++				delay(step);
++				if (step < 512) {
++					step <<= 1;
++				}
++			}
+ 		}
+ 		if (!done) {
+ 			os_atomic_inc(&wuji_cmd_timeouts, relaxed);

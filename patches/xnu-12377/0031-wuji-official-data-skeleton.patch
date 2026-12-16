@@ -1,0 +1,75 @@
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index 9e7ef85..884c9c2 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -2156,7 +2156,22 @@ wuji_var_tmpfs_init(proc_t p)
+ 			"/private/var/preferences",
+ 			"/private/var/dirs_cleaner",
+ 			"/private/var/Keychains",
+-			"/private/var/staged_system_apps",
++			/*
++			 * As UniXNU's make-data-seed.py and prepare-offline-data.py: no staged_system_apps (the first boot's
++			 * migration installs from it), and the empty user-management skeleton usermanagerd builds its
++			 * personas in (instead of /chosen/ephemeral-storage, which put the system in shared-iPad paths).
++			 */
++			"/private/var/keybags",
++			"/private/var/keybags/backup",
++			"/private/var/db/dslocal",
++			"/private/var/db/dslocal/nodes",
++			"/private/var/db/dslocal/nodes/Default",
++			"/private/var/db/dslocal/nodes/Default/users",
++			"/private/var/db/dslocal/nodes/Default/groups",
++			"/private/var/db/dslocal/nodes/Default/config",
++			"/private/var/PersonaVolumes",
++			"/private/var/containers/Data/Application",
++			"/private/var/Library",
+ 			"/private/var/wireless",
+ 			NULL,
+ 		};
+@@ -2185,9 +2200,14 @@ wuji_var_tmpfs_init(proc_t p)
+ 				"/private/var/mobile/tmp",
+ 				"/private/var/mobile/Library",
+ 				"/private/var/mobile/Library/Preferences",
++				"/private/var/mobile/Library/Caches",
++				"/private/var/mobile/Library/Logs",
+ 				"/private/var/mobile/Containers",
++				"/private/var/mobile/Documents",
++				"/private/var/mobile/Media",
+ 				NULL,
+ 			};
++			wuji_set_vnode_attrs("/private/var/tmp", 0, 0, 01777, ctx);
+ 			for (int i = 0; mob_dirs[i] != NULL; i++) {
+ 				struct mkdir_args ma = { .path = (user_addr_t)(scratch + 0x200), .mode = 0755 };
+ 				int32_t rv = 0;
+@@ -2251,6 +2271,31 @@ wuji_var_tmpfs_init(proc_t p)
+ 			    sb_plist, sizeof(sb_plist) - 1, 501, 501, 0600, ctx);
+ 			(void)wuji_write_file_bytes("/private/var/mobile/Library/Preferences/com.apple.migration.plist",
+ 			    mig_plist, sizeof(mig_plist) - 1, 501, 501, 0600, ctx);
++			/* make-data-seed.py: CA framebuffer features off for root and mobile, only where no file exists. */
++			{
++				static const char ca_plist[] =
++				    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++				    "<plist version=\"1.0\"><dict>"
++				    "<key>CAEnableDeepFramebuffer</key><false/>"
++				    "<key>CAEnableFramebufferCompression</key><false/>"
++				    "<key>CAEnableIOSurfaceCompression</key><false/>"
++				    "</dict></plist>\n";
++				static const struct { const char *path; uid_t uid; } ca_files[] = {
++					{ "/private/var/root/Library/Preferences/com.apple.backboardd.plist", 0 },
++					{ "/private/var/root/Library/Preferences/.GlobalPreferences.plist", 0 },
++					{ "/private/var/mobile/Library/Preferences/com.apple.backboardd.plist", 501 },
++					{ "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist", 501 },
++				};
++				for (unsigned i = 0; i < sizeof(ca_files) / sizeof(ca_files[0]); i++) {
++					vnode_t cvp = NULLVP;
++					if (vnode_lookup(ca_files[i].path, 0, &cvp, ctx) == 0) {
++						vnode_put(cvp);
++						continue;
++					}
++					(void)wuji_write_file_bytes(ca_files[i].path, ca_plist, sizeof(ca_plist) - 1, ca_files[i].uid,
++					    ca_files[i].uid, 0600, ctx);
++				}
++			}
+ 			/* Official UniXNU BootWatchdogPolicy.c: disable watchdogd (prevents BRK #1 panic
+ 			 * without hardware IOWatchdog) and lite=1 background/iCloud/radio daemons, plus
+ 			 * empty disabled.migrated marker required by modern launchd override loader. */

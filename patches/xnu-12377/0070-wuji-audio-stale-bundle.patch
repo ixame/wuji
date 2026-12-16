@@ -1,0 +1,64 @@
+wuji audio (b8, the apfs-126 audiomxd loop): apfs-125's addon wrote /private/var/ngpu/audio/BTAudioHALPlugin.driver to Data (4 files,
+2 directories); UniXNU's addon extractor (zzy-native-gpu-addon-mount.patch) only writes, so the copy survived the bundle's removal
+from the addon (stage-audio-runtime.py AUDIO_SYSTEM_PLUGINS = ()). Through 0068's union (sheng verbatim) the HAL directory lists the
+upper copy and the OS's own BTAudioHALPlugin.driver: apfs-126's audiomxd loaded 11 plug-ins, BTAudioHALPlugin twice (audioID 1 and 2),
+and the second instance's two listeners (com.apple.BTAudioHALPluginAccessories and com.apple.AudioAccessoryCommunication.xpc,
+audiomxd's own MachServices) failed with launchd error 37 and were recreated without backoff: ~12k failed activations a second, logd
+quarantine, an InactiveHard jetsam kill at 75 MB every ~100 s. Neither UniXNU nor sheng has a removal path, so this removes the stale
+copy after the Data mount and before native_gpu_addon_prepare (mount4), as aston 0050 and 0058 remove their files: unlink the 4 files,
+rmdir _CodeSignature, then the bundle, one log line per step ("wuji-data: stale BT bundle N removal E": 0 removed, 2 already gone). No
+boot arg: idempotent, ENOENT on every later boot; drop this patch once a Data pull shows the directory gone. Strings in __DATA_CONST
+(kern_exec.o __TEXT,__cstring/__const unchanged).
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9088,6 +9088,40 @@ wuji_mgcache_reset(proc_t p, user_addr_t scratch)
+ 	}
+ }
+ 
++/* wuji: apfs-125's addon wrote BTAudioHALPlugin.driver into /private/var/ngpu/audio, and the addon extractor only writes, so the copy
++ * outlived its removal from the addon. Through 0068's union audiomxd lists it and the OS's own copy, loads the plug-in twice, and the
++ * second instance's listeners spin on launchd error 37 (EALREADY) until jetsam kills audiomxd. The copy is removed from the Data
++ * directory itself before the audio mount: 4 files (steps 0-3), then _CodeSignature and the bundle (4-5); each step logs 0 removed or
++ * 2 (ENOENT) already gone. No boot arg: the addon no longer carries the bundle, so every later boot is ENOENT. Paths and format in
++ * __DATA_CONST like BootLog.c's formats (the kernel's __TEXT has to fit the original __PRELINK_TEXT hole). The path slot 0xc00 is
++ * 0050's and 0058's: every user fills and consumes it within one syscall, nothing set earlier lives there, and the mount arguments of
++ * the Data mount and of native_gpu_addon_prepare (offsets 0x100-0x350 and 0x400-0xb17) stay below it. */
++static void
++wuji_audio_stale_bundle(proc_t p, user_addr_t scratch)
++{
++	static const char paths[][80] __attribute__((section("__DATA_CONST,__const"))) = {
++		"/private/var/ngpu/audio/BTAudioHALPlugin.driver/BTAudioHALPlugin",
++		"/private/var/ngpu/audio/BTAudioHALPlugin.driver/Info.plist",
++		"/private/var/ngpu/audio/BTAudioHALPlugin.driver/SpatialAudio.loctable",
++		"/private/var/ngpu/audio/BTAudioHALPlugin.driver/_CodeSignature/CodeResources",
++		"/private/var/ngpu/audio/BTAudioHALPlugin.driver/_CodeSignature",
++		"/private/var/ngpu/audio/BTAudioHALPlugin.driver",
++	};
++	static const char format[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-data: stale BT bundle %u removal %d\n";
++	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
++		int32_t result = 0;
++		int error = copyout(paths[i], scratch + 0xc00, strlen(paths[i]) + 1);
++		if (!error && i < 4) {
++			struct unlink_args request = {.path = scratch + 0xc00};
++			error = unlink(p, &request, &result);
++		} else if (!error) {
++			struct rmdir_args request = {.path = scratch + 0xc00};
++			error = rmdir(p, &request, &result);
++		}
++		printf(format, i, error);
++	}
++}
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -9150,6 +9184,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (!error) native_owner_data_stage = 4;
+ 	if (!error) aston_migration_rerun(p, scratch);
+ 	if (!error) wuji_mgcache_reset(p, scratch);
++	if (!error) wuji_audio_stale_bundle(p, scratch);
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:

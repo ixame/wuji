@@ -1,0 +1,104 @@
+{
+  "repository": null,
+  "commit": null,
+  "source": "/vendor/bt_firmware/image",
+  "prefix": "firmware/qca",
+  "consumer": "package/QcaBtFirmware.c (/private/var/ngpu/firmware/qca/<name>)",
+  "files": {
+    "brhbtfw20.mbn": {
+      "bytes": 312352,
+      "sha256": "a08577462cf8a3d278e4073412c83c0f84ea908266ef946104889f1a3c5f04e3"
+    },
+    "brhbtfw20.tlv": {
+      "bytes": 299212,
+      "sha256": "4600a95d8bce39ec8aa9f6069264d53bc8d021796572039cc8595d3822bad913"
+    },
+    "brhbtnv20.b2e": {
+      "bytes": 13710,
+      "sha256": "c34e44e351131c1466c8645bf1abea52b6d1be3ad0d30094611851f95d24b0c0"
+    },
+    "brhbtnv20.b34": {
+      "bytes": 13818,
+      "sha256": "3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4"
+    },
+    "brhbtnv20.b35": {
+      "bytes": 13818,
+      "sha256": "3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4"
+    },
+    "brhbtnv20.b36": {
+      "bytes": 13818,
+      "sha256": "3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4"
+    },
+    "brhbtnv20.b37": {
+      "bytes": 13818,
+      "sha256": "3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4"
+    },
+    "brhbtnv20.b38": {
+      "bytes": 13818,
+      "sha256": "3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4"
+    },
+    "brhbtnv20.b39": {
+      "bytes": 13818,
+      "sha256": "3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4"
+    },
+    "brhbtnv20.b3e": {
+      "bytes": 13710,
+      "sha256": "caf8d437a43ab90c8c9d40c23bd3c5f74d8d05abfa49a9e363fc0aecb3d37172"
+    },
+    "brhbtnv20.b41": {
+      "bytes": 13818,
+      "sha256": "3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4"
+    },
+    "brhbtnv20.b44": {
+      "bytes": 13818,
+      "sha256": "3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4"
+    },
+    "brhbtnv20.b46": {
+      "bytes": 13818,
+      "sha256": "3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4"
+    },
+    "brhbtnv20.b47": {
+      "bytes": 13818,
+      "sha256": "3109a55a3e4640469e6cd1845aa8011d2449991bdca6d46dda18a3e95f5ca0e4"
+    },
+    "brhbtnv20.bin": {
+      "bytes": 13818,
+      "sha256": "e102dab9416b307e135b528c39be161f61728b3a7fb89b43cc9dfe9fa0d50e24"
+    }
+  },
+  "not_staged": {
+    "brhbcscal20.bin": {
+      "bytes": 744,
+      "sha256": "f3c92dfc73091d7057f8451c03897c4ce7e750354abd9f8eb4635a3fb8429caf"
+    },
+    "brhbtfw20.ver": {
+      "bytes": 36,
+      "sha256": "955c305bc680853efa2dae01afaf55cbde808b9c50c127425b6b8d4228f58f65"
+    },
+    "brhperifw20.mbn": {
+      "bytes": 34484,
+      "sha256": "b91783484ed1885881d7c72140aa35502651744c4511b36b77e9e4fe9e75896f"
+    },
+    "brhperifw20.tlv": {
+      "bytes": 28304,
+      "sha256": "e49e7efa5e8eb3f567277b6157875a23c4fa2b92c3c4eea77c64392a34f54c14"
+    },
+    "brhperifw20.ver": {
+      "bytes": 36,
+      "sha256": "955c305bc680853efa2dae01afaf55cbde808b9c50c127425b6b8d4228f58f65"
+    },
+    "brhperinv20.b43": {
+      "bytes": 741,
+      "sha256": "d31ec036cae9881b1ededd53474c9c9991cbb899fc279502486a6513ebba19aa"
+    },
+    "brhperinv20.b45": {
+      "bytes": 741,
+      "sha256": "d31ec036cae9881b1ededd53474c9c9991cbb899fc279502486a6513ebba19aa"
+    },
+    "brhperinv20.bin": {
+      "bytes": 741,
+      "sha256": "51160e89241583b3af791c5f02f14fa619e4e851de3b0a5e9b02ab8ce61f27c3"
+    }
+  },
+  "provenance": "Pulled read-only from the TB324ZC (wuji) stock Android on 2026-12-16; version files read BTFW.BRAHMA.2.0.1-00273-PATCHZ-1_DEF. apfs-112 (f4c38b8) downloaded brhbtfw20.tlv and brhbtnv20.bin and the controller reported the same build. Not in linux-firmware; never committed."
+}

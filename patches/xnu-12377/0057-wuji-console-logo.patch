@@ -1,0 +1,76 @@
+wuji-console-text=0: the -v console stops drawing text; kits/wuji/WujiBootLogo.c shows the boot logo instead (see the comment).
+
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1239,7 +1239,55 @@
+  * took it lost their logs at the first scanout (apfs-22..30).
+  */
+ volatile uint32_t wuji_console_video_off;
++
++/*
++ * wuji: with boot-arg wuji-console-text=0 the -v text never reaches the panel. Each newline scrolled the whole 1600 x 2560
++ * framebuffer (16 MB, uncached): about 80 ms a line under the console lock, a minute of a two-minute boot (apfs-58: 376 lines
++ * 70-100 ms apart, 1 ms apart once the text left the screen). The log ring, the console mirror and the UFS log are unchanged.
++ * The panel shows the boot logo instead, as iBoot would: kits/wuji/WujiBootLogo.c hands over the IPSW's applelogo (generated in
++ * the build directory, never in the repository) and draws it from a thread call through wuji_console_logo_show. Not from
++ * vcputc: drawing there, under the console lock on whatever context printed first, never reached the UFS log (apfs-67).
++ */
++const uint8_t *volatile wuji_console_logo;     /* grey, one byte a pixel, row after row */
++volatile uint32_t wuji_console_logo_width, wuji_console_logo_height;
++static int wuji_console_text = -1;
+ 
++/* 0: the video console is not up yet; 1: drawn; -1: a framebuffer this cannot draw on. */
++int wuji_console_logo_show(void);
++int
++wuji_console_logo_show(void)
++{
++	if (!gc_initialized || vinfo.v_baseaddr == 0) {
++		return 0;
++	}
++	if (vinfo.v_depth != 32 || vinfo.v_rowbytes < vinfo.v_width * 4 || (vinfo.v_baseaddr & 7) || (vinfo.v_rowbytes & 7)) {
++		return -1;
++	}
++	const uint32_t W = (uint32_t)vinfo.v_width, H = (uint32_t)vinfo.v_height;
++	for (uint32_t y = 0; y < H; y++) {
++		uint64_t *row = (uint64_t *)(vinfo.v_baseaddr + (vm_offset_t)y * vinfo.v_rowbytes);
++		for (uint32_t x = 0; x < W / 2; x++) {
++			row[x] = 0xff000000ff000000ull;
++		}
++	}
++	const uint8_t *logo = wuji_console_logo;
++	const uint32_t lw = wuji_console_logo_width, lh = wuji_console_logo_height;
++	if (logo == NULL || lw == 0 || lh == 0 || lw > W || lh > H) {
++		return 1;
++	}
++	const uint32_t x0 = (W - lw) / 2, y0 = (H - lh) / 2;
++	for (uint32_t y = 0; y < lh; y++) {
++		uint32_t *row = (uint32_t *)(vinfo.v_baseaddr + (vm_offset_t)(y0 + y) * vinfo.v_rowbytes) + x0;
++		for (uint32_t x = 0; x < lw; x++) {
++			const uint32_t g = logo[(size_t)y * lw + x];
++			if (g) {
++				row[x] = 0xff000000u | (g << 16) | (g << 8) | g;
++			}
++		}
++	}
++	return 1;
++}
++
+ void
+ vcputc_options(char c, __unused bool poll)
+ {
+@@ -1247,6 +1295,15 @@
+ 	if (__improbable(wuji_console_video_off)) {
+ 		return;
+ 	}
++	if (__improbable(wuji_console_text < 0)) {
++		int text = 0;
++		(void)PE_parse_boot_argn("wuji-console-text", &text, sizeof(text));
++		wuji_console_text = text;
++	}
++	if (wuji_console_text == 0) {
++		wuji_console_video_off = 1;
++		return;
++	}
+ 	if (gc_initialized && gc_enabled) {
+ 		VCPUTC_LOCK_LOCK();
+ 		if (gc_enabled) {

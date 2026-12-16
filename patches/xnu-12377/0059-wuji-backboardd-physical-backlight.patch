@@ -1,0 +1,39 @@
+wuji: kern.hv_vmm_present answers 0 to backboardd alone with boot-arg wuji-vmm-hide=1, so that CoreBrightness takes the physical
+backlight control instead of VMBLControl (which drops every brightness request on iPadOS 27). UniXNU-sheng gets the same through
+AppSync's BacklightMode.m (initBLControl: mode 1 instead of 3); wuji's payload has no AppSync. apfs-90: backboardd read every property
+of the brightness service and never set one.
+
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -30,6 +30,9 @@
+ #include <libkern/libkern.h>
+ #include <kern/hvg_hypercall.h>
+ #include <stdbool.h>
++#include <sys/param.h>
++#include <sys/proc.h>
++#include <pexpert/pexpert.h>
+ 
+ /* Translate hypercall error code to syscall error code */
+ static int
+@@ -147,6 +150,20 @@
+ #endif
+ 
+ 	vmm_present = !!vmm_present;
++	/*
++	 * wuji: the board sets /defaults vmm-present for AMFI, so MobileGestalt answers IsVirtualDevice, and iPadOS 27 CoreBrightness
++	 * in backboardd then takes VMBLControl, which drops every brightness request (UniXNU docs/drivers/sheng-backlight.md; sheng
++	 * changes backboardd's initBLControl: through AppSync's BacklightMode.m, which wuji's payload does not have). With boot-arg
++	 * wuji-vmm-hide=1 backboardd alone reads 0 here; every other process keeps the answer.
++	 */
++	if (vmm_present) {
++		uint32_t hide = 0;
++		char name[MAXCOMLEN + 1];
++		proc_selfname(name, sizeof(name));
++		if (PE_parse_boot_argn("wuji-vmm-hide", &hide, sizeof(hide)) && hide == 1 && !strcmp(name, "backboardd")) {
++			vmm_present = 0;
++		}
++	}
+ 	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
+ }
+ 

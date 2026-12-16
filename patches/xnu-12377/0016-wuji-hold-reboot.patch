@@ -1,0 +1,44 @@
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+index 5626e8a..0442d67 100644
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -68,6 +68,8 @@
+  */
+ 
+ #include <sys/param.h>
++#include <pexpert/pexpert.h>
++#include <kern/sched_prim.h>
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+ #include <sys/proc_internal.h>
+@@ -124,6 +126,30 @@ reboot(struct proc *p, struct reboot_args *uap, __unused int32_t *retval)
+ #endif
+ 	}
+ 
++	/*
++	 * wuji bring-up: name who asks for the reboot and why (launchd passes its reason in msg), then hold the caller
++	 * instead of unmounting, so the console keeps the screen before it (boot argument wuji-hold-reboot=0 reboots).
++	 * The 6d639da boot rebooted from user space at the Apple logo and panicked unmounting.
++	 */
++	{
++		char why[256] = "";
++		int hold = 1;
++		size_t got = 0;
++		if (uap->msg != USER_ADDR_NULL && copyinstr(uap->msg, why, sizeof(why), &got) != 0) {
++			why[0] = '\0';
++		}
++		why[sizeof(why) - 1] = '\0';
++		printf("wuji-reboot: %s[%d] opt 0x%x: %s\n", p->p_name, proc_getpid(p), uap->opt, why[0] ? why : "(no message)");
++		(void)PE_parse_boot_argn("wuji-hold-reboot", &hold, sizeof(hold));
++		if (hold) {
++			printf("wuji-reboot: holding (wuji-hold-reboot=0 to reboot)\n");
++			for (;;) {
++				assert_wait((event_t)&hold, THREAD_UNINT);
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++		}
++	}
++
+ 	if (uap->opt & RB_PANIC && uap->msg != USER_ADDR_NULL) {
+ 		message = (char *)kalloc_data(kPanicStringMaxLen, Z_WAITOK | Z_ZERO);
+ 		if (!message) {

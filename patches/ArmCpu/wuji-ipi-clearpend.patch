@@ -1,0 +1,38 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 8e4db55..f0b388c 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -35,6 +35,9 @@ volatile uint32_t armcpu_gic_boot[8];
+ volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
+ static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
+ static bool gSelfIpi = false;               // boot-arg armcpu-self-ipi=1: every core sends itself SGI 0 from initCPU
++// wuji (SM8850 under Gunyah): boot-arg armcpu-ipi-clearpend=1 clears a software-pended SPI IPI's pending bit (GICD_ICPENDR) once it is
++// taken; per Typeun/myron-device (myron-ipi-clearpend) the bit otherwise stays set on this SoC and the core takes the interrupt again at once.
++static bool gIpiClearPend = false;
+ volatile uint32_t armcpu_irq_phase = 0,armcpu_irq_id = 1023;
+ // IRQ drains (ArmCpu::interrupt takes interrupts until none is pending) that took more than 128, and the most one took. A burst
+ // of timer pops is normal under a hypervisor: a vCPU held off its core finds the next deadline rtclock_intr set already past
+@@ -582,6 +585,9 @@ bool ArmCpu::start (IOService *provider)
+   unsigned spiIpi = 0;
+   PE_parse_boot_argn ("armcpu-spi-ipi", &spiIpi, sizeof (spiIpi));
+   gSpiIpi = spiIpi == 1;
++  unsigned clearPend = 0;
++  PE_parse_boot_argn ("armcpu-ipi-clearpend", &clearPend, sizeof (clearPend));
++  gIpiClearPend = clearPend == 1;
+   unsigned diagnostic = 0;
+   PE_parse_boot_argn("armcpu-diagnostics", &diagnostic, sizeof(diagnostic));
+   diagnosePower=diagnostic==1;
+@@ -881,6 +887,13 @@ void ArmCpu::interrupt (void)
+       if (ipi_handler != nullptr) { ipi_handler (); }
+       armcpu_irq_phase=5;
+     } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
++      if (gIpiClearPend && gDist != 0) {
++        // Before ipi_handler reads cpu_signal: a sender sets its signal bit first and the SPI after it, so a send whose pending bit is
++        // cleared here has its bit seen there. The barrier keeps the read behind the clear.
++        const uint32_t intid = static_cast<uint32_t> (id & 0xffffff);
++        write32 (gDist, 0x280 + (intid / 32) * 4, 1U << (intid % 32));
++        __asm__ volatile ("dsb sy" ::: "memory");
++      }
+       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
+       armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
+       wokenBy (core, 1);

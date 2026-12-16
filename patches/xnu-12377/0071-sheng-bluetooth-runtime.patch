@@ -1,0 +1,35 @@
+UniXNU-sheng 639d6a0 patches/xnu-12377/sheng-bluetooth-runtime.patch, content verbatim except the gate: the owner addon's
+/private/var/ngpu/bluetooth-lib shown over /usr/lib (own marker QcaBTType0.dylib, the capability library the patched bluetoothd
+loads) and then /private/var/ngpu/bluetooth-bin over /usr/sbin (own marker QcaBluetooth.runtime; the patched bluetoothd and
+BlueTool keep the system's paths, so the stock launchd jobs start them), one console line
+'[bluetooth-runtime] library=S/E executables=S/E' (5/0 each when both unions show the sealed and the owner's entries).
+sheng gates on bluetooth=1; wuji's command line is at 991 of 1000 bytes, so this reads wuji-f bit 0x80 (WUJI_F_BLUETOOTH, the
+same bit WujiBt.cpp starts the controller on). Context regenerated after 0062 and 0068 (inserted after 0062's Wi-Fi executable
+mount, before 0068's audio mount, where sheng's hunk sits); scratch offset 0x600 reused as sheng does (each mount copies its
+arguments out before the next). Runs only with gpu-addon=1 (0052).
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 0424f97..7582707 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8701,6 +8701,20 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    wifi_bin_point, sizeof(wifi_bin_point), "/usr/libexec/launchd_cache_loader",
+ 	    "/usr/libexec/unixnu-wpa_supplicant", &wifi_bin_stage, &wifi_bin_status);
+ 	printf("wifi: service executable mount stage %d status %d\n", wifi_bin_stage, wifi_bin_status);
++	/* Standard system paths retain launchd policy and dyld library lookup. */
++	uint32_t wuji_features = 0;
++	if (PE_parse_boot_argn("wuji-f", &wuji_features, sizeof(wuji_features)) && (wuji_features & 0x80)) {
++		static const char bt_lib_source[] = "/private/var/ngpu/bluetooth-lib", bt_lib_point[] = "/usr/lib";
++		static const char bt_bin_source[] = "/private/var/ngpu/bluetooth-bin", bt_bin_point[] = "/usr/sbin";
++		static volatile int bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status;
++		native_gpu_addon_mount(p, scratch, 0x600, bt_lib_source, sizeof(bt_lib_source),
++		    bt_lib_point, sizeof(bt_lib_point), "/usr/lib/dyld", "/usr/lib/QcaBTType0.dylib", &bt_lib_stage, &bt_lib_status);
++		if (bt_lib_stage == 5 && !bt_lib_status) {
++			native_gpu_addon_mount(p, scratch, 0x600, bt_bin_source, sizeof(bt_bin_source),
++			    bt_bin_point, sizeof(bt_bin_point), "/usr/sbin/notifyd", "/usr/sbin/QcaBluetooth.runtime", &bt_bin_stage, &bt_bin_status);
++		}
++		printf("[bluetooth-runtime] library=%d/%d executables=%d/%d\n", bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status);
++	}
+ 	/* The board's audio server plug-in next to the system's (the audio server loads every driver bundle in this directory). */
+ 	static const char audio_source[] = "/private/var/ngpu/audio", audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
+ 	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),

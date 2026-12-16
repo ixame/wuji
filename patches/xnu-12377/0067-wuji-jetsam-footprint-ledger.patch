@@ -1,0 +1,415 @@
+wuji: on a fatal memory-limit kill (memorystatus per-process-limit) or a memory EXC_RESOURCE, print console lines (each
+under the 255-character printf line cap) that split phys_footprint into its ledgers (internal, internal_compressed,
+alternate_accounting, iokit_mapped, page_table, purgeable_nonvolatile, tagged/media/graphics/neural footprint,
+network_nonvolatile, wired, resident), count the pages the pmap charges to the footprint in the no-longer-nested part of
+the task's shared region (unnested submap and private copy entries), and split the task's resident private pages by VM
+tag (internal top objects of the task's own entries; anonymous vs COW, plus needs_copy) with the dyld image count.
+Diagnostics only: shared range lock, shared object locks, no clipping or unnesting, no allocation, first 40 events per
+boot, at most 128K shared-region page queries and 256K private page visits per event; -DMEMLIMIT_LEDGER_REPORT=0
+compiles it out. Step 1 (measure) of the WidgetKit-extension jetsam plan: widget extensions die at ~47 MB against the
+stock 30 MB widgetkit-extension ActiveHard limit and the excess is ~98 % internal of unknown origin.
+
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -7399,6 +7399,161 @@ PROC_CROSSED_HIGH_WATERMARK__SEND_EXC_RESOURCE_AND_SUSPEND(int max_footprint_mb,
+ 	 */
+ 	proc_memstat_skip(cur_bsd_info, FALSE);         /* clear the flag */
+ }
++
++/*
++ * Memory-limit ledger report: on a fatal memory-limit kill or a memory
++ * EXC_RESOURCE, print phys_footprint split into its ledgers, the
++ * footprint-charged pages left in the non-nested part of the task's
++ * shared region, and the task's resident private pages per VM tag
++ * (anonymous vs COW) with its dyld image count. Every line stays under
++ * the console's 255-character printf line (CPU_CONS_BUF_SIZE). Runs from
++ * the ledger AST on the task's own thread (interrupts on, may block).
++ * Diagnostics only, bounded to the first MEMLIMIT_LEDGER_REPORT_MAX
++ * events per boot; build with -DMEMLIMIT_LEDGER_REPORT=0 to compile it out.
++ */
++#ifndef MEMLIMIT_LEDGER_REPORT
++#define MEMLIMIT_LEDGER_REPORT 1
++#endif
++#if MEMLIMIT_LEDGER_REPORT
++#define MEMLIMIT_LEDGER_REPORT_MAX      40
++#define MEMLIMIT_LEDGER_REPORT_PAGES    (128 * 1024)    /* shared-region pages queried per event */
++#define MEMLIMIT_LEDGER_TAG_VISITS      (256 * 1024)    /* private pages visited per event */
++
++static uint32_t memlimit_ledger_reports;
++
++static void
++task_memlimit_tags_report(task_t task, uint32_t n)
++{
++	struct vm_map_internal_by_tag info = {};
++	struct {
++		uint32_t        version;
++		uint32_t        count;
++		uint64_t        array;
++	} head = {};
++	uint32_t tags[VM_MAP_INTERNAL_TAGS] = {};       /* 1 KB of stack: no heap site in __DATA */
++	char top[8 * 14 + 1] = "";
++	size_t len = 0;
++	int images = -1;
++
++	/* dyld's image list, read before any lock (the copyin may fault) */
++	if (task == current_task() && task_has_64Bit_data(task)) {
++		user_addr_t infos = (user_addr_t)task_get_all_image_info_addr(task);
++
++		if (infos != 0 && copyin(infos, &head, sizeof(head)) == 0) {
++			images = (int)MIN(head.count, (uint32_t)INT32_MAX);
++		}
++	}
++
++	vm_map_internal_by_tag(task->map, MEMLIMIT_LEDGER_TAG_VISITS, tags, &info);
++
++	for (int k = 0; k < 8; k++) {
++		uint32_t best = 0, tag = 0;
++
++		for (uint32_t t = 0; t < VM_MAP_INTERNAL_TAGS; t++) {
++			if (tags[t] > best) {
++				best = tags[t];
++				tag = t;
++			}
++		}
++		if (best == 0) {
++			break;
++		}
++		tags[tag] = 0;
++		len += scnprintf(top + len, sizeof(top) - len, " %u=%llu", tag,
++		    (unsigned long long)(ptoa_64(best) >> 10));
++	}
++
++	printf("memlimit-tags: %s[%d] #%u anon %llu cow %llu nc %llu KB, images %d%s; top8%s\n",
++	    task_best_name(task), task_pid(task), n + 1,
++	    (unsigned long long)(ptoa_64(info.anon) >> 10),
++	    (unsigned long long)(ptoa_64(info.cow) >> 10),
++	    (unsigned long long)(ptoa_64(info.needs_copy) >> 10),
++	    images, info.truncated ? " (truncated)" : "", top);
++}
++
++static void
++task_memlimit_ledger_report(task_t task, int limit_mb, bool is_active, bool is_fatal)
++{
++	struct vm_map_shared_region_footprint sr = {};
++	vm_shared_region_t shared_region;
++	vm_map_offset_t sr_start = 0, sr_end = 0;
++	ledger_t ledger = task->ledger;
++	const ledger_entry_id_t entries[] = {
++		task_ledgers.phys_footprint,
++		task_ledgers.internal,
++		task_ledgers.internal_compressed,
++		task_ledgers.alternate_accounting,
++		task_ledgers.alternate_accounting_compressed,
++		task_ledgers.iokit_mapped,
++		task_ledgers.page_table,
++		task_ledgers.purgeable_nonvolatile,
++		task_ledgers.purgeable_nonvolatile_compress,
++		task_ledgers.tagged_footprint,
++		task_ledgers.tagged_footprint_compressed,
++		task_ledgers.media_footprint,
++		task_ledgers.media_footprint_compressed,
++		task_ledgers.graphics_footprint,
++		task_ledgers.graphics_footprint_compressed,
++		task_ledgers.neural_footprint,
++		task_ledgers.neural_footprint_compressed,
++		task_ledgers.network_nonvolatile,
++		task_ledgers.network_nonvolatile_compressed,
++		task_ledgers.wired_mem,
++		task_ledgers.phys_mem,
++	};
++	long long kb[sizeof(entries) / sizeof(entries[0])];
++	const char *name = task_best_name(task);
++	int pid = task_pid(task);
++	uint32_t n;
++
++	if (os_atomic_load(&memlimit_ledger_reports, relaxed) >= MEMLIMIT_LEDGER_REPORT_MAX) {
++		return;
++	}
++	n = os_atomic_inc_orig(&memlimit_ledger_reports, relaxed);
++	if (n >= MEMLIMIT_LEDGER_REPORT_MAX) {
++		return;
++	}
++
++	ledger_tab_settle(&task_ledger_template, ledger);
++	for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
++		ledger_amount_t amount = 0;
++
++		/* ids carry feature bits (LFEAT_DIAG is bit 31); unset ids are 0 */
++		if (ledger_get_balance(ledger, entries[i], LEO_NO_SETTLE, &amount) != KERN_SUCCESS) {
++			amount = 0;
++		}
++		kb[i] = (long long)(amount >> 10);
++	}
++
++	shared_region = vm_shared_region_get(task);
++	if (shared_region != NULL) {
++		sr_start = shared_region->sr_base_address;
++		sr_end = sr_start + shared_region->sr_size;
++		vm_shared_region_deallocate(shared_region);
++		vm_map_shared_region_footprint(task->map, sr_start, sr_end,
++		    MEMLIMIT_LEDGER_REPORT_PAGES, &sr);
++	}
++
++	/* four lines, each < 250 characters with a 32-character name and 8-digit values */
++	printf("memlimit-ledger: %s[%d] #%u %s%s %d MB: footprint %lld = internal %lld"
++	    " + internal_compressed %lld - alternate %lld/%lld + iokit_mapped %lld + page_table %lld KB\n",
++	    name, pid, n + 1, is_active ? "Active" : "Inactive", is_fatal ? "Hard" : "Soft", limit_mb,
++	    kb[0], kb[1], kb[2], kb[3], kb[4], kb[5], kb[6]);
++	printf("memlimit-ledger: %s[%d] #%u + purgeable_nonvolatile %lld/%lld + tagged %lld/%lld"
++	    " media %lld/%lld graphics %lld/%lld neural %lld/%lld KB\n",
++	    name, pid, n + 1, kb[7], kb[8], kb[9], kb[10], kb[11], kb[12], kb[13], kb[14], kb[15], kb[16]);
++	printf("memlimit-ledger: %s[%d] #%u network_nonvolatile %lld/%lld wired %lld resident %lld KB\n",
++	    name, pid, n + 1, kb[17], kb[18], kb[19], kb[20]);
++	printf("memlimit-ledger: %s[%d] #%u shared region 0x%llx-0x%llx nested %llu unnested %llu"
++	    " private %llu KB, charged internal %llu compressed %llu KB%s\n",
++	    name, pid, n + 1, (unsigned long long)sr_start, (unsigned long long)sr_end,
++	    sr.nested >> 10, sr.unnested >> 10, sr.private_size >> 10,
++	    sr.internal >> 10, sr.compressed >> 10, sr.truncated ? " (truncated)" : "");
++
++	task_memlimit_tags_report(task, n);
++}
++#endif /* MEMLIMIT_LEDGER_REPORT */
++
+ /*
+  * Callback invoked when a task exceeds its physical footprint limit.
+  */
+@@ -7491,7 +7646,15 @@ task_footprint_exceeded(ledger_warning_t warning, __unused const void *param0)
+ 		exception_options |= EXC_RESOURCE_FATAL;
+ 	}
+ 
+-	if (!is_warning && task_set_exc_resource_bit(task, is_active)) {
++	bool send_exc_resource = !is_warning && task_set_exc_resource_bit(task, is_active);
++
++#if MEMLIMIT_LEDGER_REPORT
++	if (send_exc_resource || (!is_warning && is_fatal)) {
++		task_memlimit_ledger_report(task, (int) enforced_limit_mb, is_active, is_fatal);
++	}
++#endif /* MEMLIMIT_LEDGER_REPORT */
++
++	if (send_exc_resource) {
+ 		PROC_CROSSED_HIGH_WATERMARK__SEND_EXC_RESOURCE_AND_SUSPEND((int) enforced_limit_mb, exception_options);
+ 		memorystatus_log_exception((int) enforced_limit_mb, is_active, is_fatal);
+ 	}
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -20934,6 +20934,176 @@ vm_map_sizes(vm_map_t map,
+ 	vmlp_api_end(VM_MAP_SIZES, 0);
+ }
+ 
++/*
++ * Memory-limit diagnostics: split the top-level entries of "map" in
++ * [start, end) (the task's shared region) into pmap-nested submap,
++ * unnested submap and private (VM object) ranges, and count the pages
++ * of the non-nested ranges that the pmap charges to phys_footprint:
++ * resident internal or compressed, not alternate-accounted.
++ * Read-only: shared range lock, no clipping, no unnesting; at most
++ * "max_pages" pages are queried.
++ */
++void
++vm_map_shared_region_footprint(
++	vm_map_t                                map,
++	vm_map_offset_t                         start,
++	vm_map_offset_t                         end,
++	uint64_t                                max_pages,
++	struct vm_map_shared_region_footprint   *info)
++{
++	vm_map_entry_t  entry;
++	vm_map_offset_t va;
++	pmap_t          pmap;
++	uint64_t        step;
++	uint64_t        queried = 0;
++	kern_return_t   kr = KERN_SUCCESS;
++	VM_MAP_LOCK_CTX_DECLARE(ctx);
++
++	bzero(info, sizeof(*info));
++	if (map == VM_MAP_NULL || map->pmap == PMAP_NULL || start >= end) {
++		return;
++	}
++	/* a successful range lock overwrites "map" with BAD_MAP_VALUE */
++	pmap = map->pmap;
++	step = MIN(PAGE_SIZE, VM_MAP_PAGE_SIZE(map));
++
++	if (vm_map_range_sh_lock(ctx, &map, start, end, VMRL_SH_STREAM |
++	    VMRL_SH_NO_MIN_MAX_CHECK | VMRL_SH_NO_DESCEND_TRANSPARENT) != KERN_SUCCESS) {
++		return;
++	}
++	while ((entry = vm_map_range_stream_next_with_error(ctx, &kr)) != VM_MAP_ENTRY_NULL) {
++		vm_map_offset_t s = MAX(entry->vme_start, start);
++		vm_map_offset_t e = MIN(entry->vme_end, end);
++
++		if (s >= e) {
++			continue;
++		}
++		if (entry->is_sub_map && entry->use_pmap) {
++			info->nested += e - s;
++			continue;
++		}
++		if (entry->is_sub_map) {
++			info->unnested += e - s;
++		} else {
++			info->private_size += e - s;
++		}
++		for (va = s; va < e && !info->truncated; va += step) {
++			int disp = 0;
++
++			if (queried++ >= max_pages) {
++				info->truncated = true;
++				break;
++			}
++			pmap_query_page_info(pmap, va, &disp);
++			if ((disp & (PMAP_QUERY_PAGE_PRESENT | PMAP_QUERY_PAGE_INTERNAL |
++			    PMAP_QUERY_PAGE_ALTACCT)) ==
++			    (PMAP_QUERY_PAGE_PRESENT | PMAP_QUERY_PAGE_INTERNAL)) {
++				info->internal += step;
++			} else if ((disp & (PMAP_QUERY_PAGE_COMPRESSED |
++			    PMAP_QUERY_PAGE_COMPRESSED_ALTACCT)) == PMAP_QUERY_PAGE_COMPRESSED) {
++				info->compressed += step;
++			}
++		}
++	}
++	vm_map_range_sh_unlock(ctx, &map);
++}
++
++/*
++ * Memory-limit diagnostics: count the resident pages of the internal
++ * top objects of "map"'s VM object entries, within each entry's range,
++ * per entry VM tag (VME_ALIAS; user tags are < 256, anything larger is
++ * put in the last bucket). Split them into anonymous (the top object
++ * shadows nothing) and COW (the top object shadows another object: the
++ * written part of a copy-on-write mapping), and separately count pages
++ * of needs_copy entries (still shared with another map). Submaps (the
++ * shared region) are not descended. Read-only: shared range lock, shared
++ * object locks, no clipping, no allocation. An entry costs
++ * min(range pages, resident pages) page visits; after "max_visits"
++ * visits the rest of the map is skipped and "truncated" is set.
++ */
++void
++vm_map_internal_by_tag(
++	vm_map_t                        map,
++	uint64_t                        max_visits,
++	uint32_t                        *pages,
++	struct vm_map_internal_by_tag   *info)
++{
++	vm_map_entry_t  entry;
++	uint64_t        visits = 0;
++	kern_return_t   kr = KERN_SUCCESS;
++	VM_MAP_LOCK_CTX_DECLARE(ctx);
++
++	bzero(info, sizeof(*info));
++	if (map == VM_MAP_NULL) {
++		return;
++	}
++	if (vm_map_range_sh_lock(ctx, &map, VMRL_WHOLE_MAP_START, VMRL_WHOLE_MAP_END,
++	    VMRL_SH_STREAM | VMRL_SH_WHOLE_MAP) != KERN_SUCCESS) {
++		return;
++	}
++	while ((entry = vm_map_range_stream_next_with_error(ctx, &kr)) != VM_MAP_ENTRY_NULL) {
++		vm_object_t             object;
++		vm_object_offset_t      lo, hi, off;
++		vm_page_t               m;
++		uint64_t                n = 0;
++		bool                    shadowed;
++
++		/* keep streaming to the end, only skip the work */
++		if (info->truncated || entry->is_sub_map) {
++			continue;
++		}
++		object = VME_OBJECT(entry);
++		if (object == VM_OBJECT_NULL || is_kernel_object(object)) {
++			continue;
++		}
++		lo = vm_object_trunc_page(VME_OFFSET(entry));
++		hi = vm_object_round_page(VME_OFFSET(entry) + (entry->vme_end - entry->vme_start));
++
++		vm_object_lock_shared(object);
++		if (!object->internal || object->phys_contiguous ||
++		    object->resident_page_count == 0) {
++			vm_object_unlock(object);
++			continue;
++		}
++		if (((hi - lo) >> PAGE_SHIFT) <= object->resident_page_count) {
++			for (off = lo; off < hi; off += PAGE_SIZE) {
++				if (visits++ >= max_visits) {
++					info->truncated = true;
++					break;
++				}
++				m = vm_page_lookup(object, off);
++				if (m != VM_PAGE_NULL && !vm_page_is_fictitious(m) && !m->vmp_absent) {
++					n++;
++				}
++			}
++		} else {
++			vm_page_queue_iterate(&object->memq, m, vmp_listq) {
++				if (visits++ >= max_visits) {
++					info->truncated = true;
++					break;
++				}
++				if (m->vmp_offset >= lo && m->vmp_offset < hi &&
++				    !vm_page_is_fictitious(m) && !m->vmp_absent) {
++					n++;
++				}
++			}
++		}
++		shadowed = object->shadow != VM_OBJECT_NULL;
++		vm_object_unlock(object);
++
++		pages[MIN(VME_ALIAS(entry), VM_MAP_INTERNAL_TAGS - 1)] += (uint32_t)n;
++		if (shadowed) {
++			info->cow += n;
++		} else {
++			info->anon += n;
++		}
++		if (entry->needs_copy) {
++			info->needs_copy += n;
++		}
++	}
++	vm_map_range_sh_unlock(ctx, &map);
++}
++
+ #if VM_SCAN_FOR_SHADOW_CHAIN
+ int
+ vm_map_shadow_max(
+diff --git a/osfmk/vm/vm_map_xnu.h b/osfmk/vm/vm_map_xnu.h
+--- a/osfmk/vm/vm_map_xnu.h
++++ b/osfmk/vm/vm_map_xnu.h
+@@ -897,6 +897,38 @@ extern void vm_map_copy_footprint_ledgers(
+ 	task_t  old_task,
+ 	task_t  new_task);
+ 
++/* Shared-region footprint split, for memory-limit diagnostics (bytes). */
++struct vm_map_shared_region_footprint {
++	uint64_t        nested;         /* submap entries still pmap-nested */
++	uint64_t        unnested;       /* submap entries no longer pmap-nested */
++	uint64_t        private_size;   /* VM object entries (private copies) */
++	uint64_t        internal;       /* charged resident internal, non-nested */
++	uint64_t        compressed;     /* charged compressed, non-nested */
++	bool            truncated;      /* page query limit reached */
++};
++
++extern void vm_map_shared_region_footprint(
++	vm_map_t                                map,
++	vm_map_offset_t                         start,
++	vm_map_offset_t                         end,
++	uint64_t                                max_pages,
++	struct vm_map_shared_region_footprint   *info);
++
++/* Resident private pages split by VM tag, for memory-limit diagnostics (pages). */
++#define VM_MAP_INTERNAL_TAGS    256
++struct vm_map_internal_by_tag {
++	uint64_t        anon;           /* internal top object shadowing nothing */
++	uint64_t        cow;            /* internal top object shadowing another object */
++	uint64_t        needs_copy;     /* of those, in needs_copy entries (still shared) */
++	bool            truncated;      /* page visit limit reached */
++};
++
++extern void vm_map_internal_by_tag(
++	vm_map_t                        map,
++	uint64_t                        max_visits,
++	uint32_t                        *pages,         /* [VM_MAP_INTERNAL_TAGS] */
++	struct vm_map_internal_by_tag   *info);
++
+ 
+ /**
+  * Represents a single region of virtual address space that should be reserved

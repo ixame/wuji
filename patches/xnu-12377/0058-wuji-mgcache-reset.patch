@@ -1,0 +1,47 @@
+wuji: with boot-arg wuji-mgcache-reset=1, remove MobileGestalt's cached answers after the Data mount, as patch 0050 removes the
+migration marker (UniXNU docs/guide/mobilegestalt.md "Cache": the cache keeps the old device class and Home button answers after
+the identity changes; delete the file). The persistent Data volume was first booted before /buttons home-button-type 2, and
+SpringBoard shows no Home indicator in apps (the user: no way back to the Home screen).
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9041,6 +9041,30 @@
+ 	printf("aston-data: migration marker removal %d\n", error);
+ }
+ 
++/* wuji: MobileGestalt's cache and its preference files (docs/guide/mobilegestalt.md), removed with wuji-mgcache-reset=1. */
++static void
++wuji_mgcache_reset(proc_t p, user_addr_t scratch)
++{
++	static const char *const files[] = {
++		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
++		"/private/var/mobile/Library/Preferences/com.apple.MobileGestalt.plist",
++		"/private/var/mobile/Library/Preferences/com.apple.mobilegestalt.plist",
++	};
++	uint32_t asked = 0;
++	if (!PE_parse_boot_argn("wuji-mgcache-reset", &asked, sizeof(asked)) || asked != 1) {
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
++		struct unlink_args request = {.path = scratch + 0xc00};
++		int32_t result = 0;
++		int error = copyout(files[i], request.path, strlen(files[i]) + 1);
++		if (!error) {
++			error = unlink(p, &request, &result);
++		}
++		printf("wuji-data: MobileGestalt cache %u removal %d\n", i, error);
++	}
++}
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -9102,6 +9126,7 @@
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
+ 	if (!error) aston_migration_rerun(p, scratch);
++	if (!error) wuji_mgcache_reset(p, scratch);
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:
