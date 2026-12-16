@@ -271,13 +271,13 @@ DEVICE_DIR=$PWD NO_COLOR=1 bash scripts/build/package27.sh 2>&1 | tee /tmp/packa
 
 ### 3.5 内核命令行（`board.toml` `[payload] kernel_args`）
 
-- 当前共 57 个参数，**992 / 1000 字节**（DarwinBoot 的缓冲区是 1024 字节，`payload.py check_args` 的上限是 1000）。wuji 的 XNU **不读 `PE_builtin_boot_args`**，所以新功能一律用 `wuji-f` 位控制，不再新增参数。
-- 关键参数：`native-source-storage=1 native-ufs-root=1 log=1 data-persist=2`（Data 持久化）、`aks=1 aks-sls=3`、`vsync=120 vsync-fixed=1`、`pandora_cpu=2 smp=1 armcpu-spi-ipi=1 armcpu-ipi-clearpend=1 wuji-clear-sigp=1 armcpu-idle-latency-us=50`（**不要加 armcpu-self-ipi**）、`lite=1 disable-jobs=com.apple.cameracaptured`、`early-retire=0 wdma=1`、`wuji-autoreset=900`、`offline-hid-auto-home=200`、`wuji-touch=2 touch-hid=1`、`pudding_gpu=15`（**不能是 14**）、`wuji-gpu-metal=1 gpu-addon=1 fb-gpu=1 fb-bgra=1 pandora_gpu_perf=9`（固定 500 MHz）、`wuji-vmm-hide=1 wuji-battery=2 no-lc=1 wuji-f=0x25aa01ae`。
+- 当前共 57 个参数，**991 / 1000 字节**（DarwinBoot 的缓冲区是 1024 字节，`payload.py check_args` 的上限是 1000）。wuji 的 XNU **不读 `PE_builtin_boot_args`**，所以新功能一律用 `wuji-f` 位控制，不再新增参数。
+- 关键参数：`native-source-storage=1 native-ufs-root=1 log=1 data-persist=2`（Data 持久化）、`aks=1 aks-sls=3`、`vsync=120 vsync-fixed=1`、`pandora_cpu=2 smp=1 armcpu-spi-ipi=1 armcpu-ipi-clearpend=1 wuji-clear-sigp=1 armcpu-idle-latency-us=50`（**不要加 armcpu-self-ipi**）、`lite=1 disable-jobs=com.apple.cameracaptured`、`early-retire=0 wdma=1`、`wuji-autoreset=900`、`offline-hid-auto-home=200`、`wuji-touch=2 touch-hid=1`、`pudding_gpu=15`（**不能是 14**）、`wuji-gpu-metal=1 gpu-addon=1 fb-gpu=1 fb-bgra=1 pandora_gpu_perf=9`（固定 500 MHz）、`wuji-vmm-hide=1 wuji-battery=2 no-lc=1 wuji-f=0x5aa01ae`。
 - `[payload] size_mib = 144`。b11b 加入 AppSync 后，payload 文件到了 132 MiB；sheng 用的是 176。tablet 的 ABL 接受 192 MiB 的 ramdisk，256 MiB 不行，固件起不来；GPU addon 本身上限 64 MiB。
 
 ### 3.6 `wuji-f` 位表（32 位已全部用完，下一个功能需要回收调试位或者开第二个字）
 
-| 位 | 名称 | 当前 0x25aa01ae | 说明 |
+| 位 | 名称 | 当前 0x5aa01ae | 说明 |
 | --- | --- | --- | --- |
 | 0x1 | USB（CDC ACM 串口控制台） | 关 | 用于 live 内核日志（`/dev/cu.usbmodem*`）。**与 0x100 互斥**（同一个控制器，WujiUsbXdci 会拒绝两者同时开） |
 | 0x2 | WIFI | 开 | Wi-Fi |
@@ -303,13 +303,13 @@ DEVICE_DIR=$PWD NO_COLOR=1 bash scripts/build/package27.sh 2>&1 | tee /tmp/packa
 | 0x4000000 | AUDIO_32 | 开 | 32 位 I2S slot（板子是 48 kHz、2×32 位） |
 | 0x8000000 | GPU_LEGACY_TABLE | 关 | 无论编译的是哪个变体，都强制用 legacy GPU 表 |
 | 0x10000000 | （麦克风预留） | 关 | |
-| 0x20000000 | APPSYNC | 开 | 0075/0076。关掉以后，用 AppSync 装的 App 都打不开 |
+| 0x20000000 | APPSYNC | 关 | 0075/0076。关掉以后，用 AppSync 装的 App 都打不开 |
 | 0x40000000 | WIFI_POLL_1MS | 关 | 关闭开关：恢复 Wi-Fi 空闲时 1 ms 轮询（P7） |
 | 0x80000000 | GPU_BW_LOW | 关 | 关闭开关：DDR 投票回退到 index 1（P8） |
 
 常用值：
 - `0x25a200af`：用控制台代替 XDCI（0x1 开、0x100 关）。已安装的 App 只要 0x20000000 还在就继续可用。
-- `0x5a201ae`：关掉 AppSync。
+- `0x5aa01ae` 默认关闭 AppSync，保留 USB 和 DPU 直出。
 - `0x52200af`：b10 的配置集（不带 thermal 和 AppSync）。
 - 需要回退时，在当前值上 OR 对应的位，例如 `| 0x8000000`。
 
@@ -435,7 +435,7 @@ Data 持久化在 `/data/unixnu/wuji-data.img`（8200 MiB）里。store 窗口�
 ## 7. 已知问题和待办（按优先级）
 
 1. **GPU 二分。** `images/apfs-136-gpu-{A,B,C}`（变体 1/2/4）**已构建，还没测**。另外要**重跑一次 `apfs-135-gpu1-fixed500`**（kgsl 表，固定 500 MHz，165 s 时 reset），排除偶发 reset 的可能。apfs-135 的 `gpu2-step` 和 `gpu3-gov` 也已构建、未测。下一步：每个镜像跑 `wuji-cycle.sh img 780`，比较 reset 时间和 `[PUGPU] BUSY`。相关材料：`gpu-hyper-impl.md`、`perf-gpu.md`、`ios-hyper-review.md`、`IOS_HYPER_COMPARISON.zh-CN.md`。历史上 ≥578 MHz 跨 NOM 边界都会 reset，见第 8 节。
-2. **SpringBoard 在 ImageIO+0x107650 处 fault**（far 0x20，大约在 100 s）。apfs-135 的两次启动都有，**apfs-134（b11b）的 idevicesyslog 里也有**（`captures/b11b-syslog.txt`）；apfs-133 及之前是 0 fault。所以它是从 b11b（AppSync）开始出现的。**假设【未核实】：** 跟 AppSync 换成 owner 签名的 SpringBoard 副本有关。下一步：用 `0x5a201ae`（关掉 AppSync）启动一次做对照；对照 `ImageIO+0x108c2c/0xf4fc0/0xe9de8` 这几帧做符号化。
+2. **SpringBoard 在 ImageIO+0x107650 处 fault**（far 0x20，大约在 100 s）。apfs-135 的两次启动都有，**apfs-134（b11b）的 idevicesyslog 里也有**（`captures/b11b-syslog.txt`）；apfs-133 及之前是 0 fault。所以它是从 b11b（AppSync）开始出现的。**假设【未核实】：** 跟 AppSync 换成 owner 签名的 SpringBoard 副本有关。当前默认值 `0x5aa01ae` 已关闭 AppSync，保留 DPU 直出。尚未上机验证因果关系。后续可对照 `ImageIO+0x108c2c/0xf4fc0/0xe9de8` 这几帧做符号化。
 3. **AKS selector 17 风暴。** apfs-133-B 大约从 90 s 起，在一次不支持的 selector 31 调用之后，出现约 500 次/s 的 `aks_get_device_state`。下一步：在 KeyStoreProbe 里记录调用者的 pid 和进程名（b11a-anomalies.md §2a）。
 4. **260 s 合成锁屏后显示屏自己亮了。** 在 264.9 s 出现 `request_power_change powerstate 1`，期间没有按键也没有触摸，之后一直亮屏合成，约 192 submit/s。下一步：找到唤醒来源（b11a-anomalies.md §1a）。
 5. **向 iPadOS 发布 120 Hz：** 发布 `IOMFBDisplayRefresh`、TimingElements 和 `IOMFBNumLayers`（refresh-research.md、ios-hyper-review.md 的 C 项）。

@@ -81,7 +81,7 @@ python3 scripts/wuji-frame-report.py ../captures/wuji-display120-1
 
 ### 日常配置与回退
 
-board.toml 采用 wuji-f=0x25aa01ae、early-retire=0、wdma=1，保留 wuji-autoreset=900。恢复原拷贝路径时将 wuji-f 改回 0x25a201ae，删除 early-retire=0 和 wdma=1，可恢复 log-sys=1 和 log-audio=1。单独省略 wdma=1 则保留直出、亮度走 FIFO。默认 seed 重置变体去掉 wdma 和 offline-hid-auto-home 以适应参数长度限制。
+board.toml 采用 wuji-f=0x5aa01ae、early-retire=0、wdma=1，保留 wuji-autoreset=900。恢复原拷贝路径时将 wuji-f 改回 0x5a201ae，删除 early-retire=0 和 wdma=1，可恢复 log-sys=1 和 log-audio=1。单独省略 wdma=1 则保留直出、亮度走 FIFO。默认 seed 重置变体去掉 wdma 和 offline-hid-auto-home 以适应参数长度限制。
 
 在设备仓库用 bash scripts/build/package27.sh 构建，设置 WUJI_GOP_DIR 为本地 f39d82b。工作区 images/wuji-display-paced/boot.img 经 scripts/wuji-cycle.sh 临时测试，测试计时为 240 秒。images/wuji-display-main/boot.img 恢复日常计时并完成离线校验，两份内核 SHA-256 均为 27cd5afea54b2ea5ca842e2403ecb97c53c0775172cd0238bae17f4a4d67e010。复查命令如下。
 

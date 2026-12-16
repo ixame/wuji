@@ -292,7 +292,7 @@ inputs = [
 configuration = [
   "CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y; archive build-wuji-legacy-display-27.py.",
   "Kernel arguments offline-legacy-gop=1, offline-legacy-unit-scale=2, vsync=120, vsync-fixed=1 (vsync=60 before b04cce5).",
-  "wuji-f=0x25aa01ae, early-retire=0, wdma=1. The seed reset variant omits wdma for command line space. Normal boots keep the 900 s timer.",
+  "wuji-f=0x5aa01ae, early-retire=0, wdma=1. The seed reset variant omits wdma for command line space. Normal boots keep the 900 s timer.",
   "Patch 0001 adds the wuji_fbcon text console (scale 2, 100x80).",
   "Panel standby: package/WujiDisplayStandby.cpp on GopFramebuffer f39d82b (WUJI_GOP_DIR / --local-module until the catalog pin moves past 2bb3503); disp-standby=2 when wuji-f has 0x20.",
 ]
@@ -515,7 +515,7 @@ inputs = [
   "USB device mode: wuji-f 0x100 (WujiUsbXdci.cpp + WujiQcomDwc3.cpp with Apple's USB stack); lockdownd pairing and installation_proxy.",
 ]
 configuration = [
-  "wuji-f 0x20000000 (WUJI_F_APPSYNC) replaces sheng's appsync=1 in the runtime mounts (0075) and the four trust sites (0076); payload.runtime.appsync = true documents sheng's key with the table off.",
+  "AppSync is disabled by default in payload.runtime and in wuji-f. The 0x20000000 bit gates the runtime mounts (0075) and user trust (0076). This change has only been tested offline. SpringBoard stability needs device confirmation.",
   "scripts/stage-appsync-runtime.py runs build-boot-runtime.py's AppSync path (465-481, trust 560-583) on wuji's hand-built addon, after stage-bluetooth-runtime.py and stage-launchd-environment.py.",
   "The b11b test set is wuji-f=0x25a201ae (0x1 off, 0x100 on) with wuji-autoreset=900; the USB console (0x1) and XDCI (0x100) exclude each other.",
 ]

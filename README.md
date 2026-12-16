@@ -8,6 +8,8 @@ The local 27 build keeps the [GPU at fixed 500 MHz](docs/WUJI_GPU_NATIVE.md) by 
 
 `scripts/build/package27.sh` uses a private copy of XnuPrelink and eight corecrypto workers with UniXNU c425162. Set `WUJI_FAST_PRELINK=0 UNIXNU_CORECRYPTO_JOBS=4` for the original build path.
 
+AppSync is off by default. The [offline test suite and coverage map](package/tests/README.md) include the 24A446 board configuration, driver fixtures and optional component tests.
+
 ## Targets
 - **Primary OS Profile (`27`)**: `ipados-27.0.1-24A446` (`arm64e`, built via GitHub Actions `macos-26` runner)
 - **Local Bring-Up Profile (`17`)**: `ipados-17.7.11-21H461` (`arm64`, builds natively on Linux/WSL via `/opt/unixnu-linux`)

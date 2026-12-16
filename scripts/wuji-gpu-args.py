@@ -1,10 +1,11 @@
 """Offline GPU mode selection for lab FAT32 boot images. No shared outputs or device I/O."""
 import argparse, hashlib, os, re, struct, subprocess, tempfile, time
 from pathlib import Path
+import wuji_gpu_modes
 start=time.perf_counter()
 ap=argparse.ArgumentParser()
 ap.add_argument('source',type=Path)
-ap.add_argument('mode',choices=('legacy500','fixed500','gov'))
+ap.add_argument('mode',choices=tuple(wuji_gpu_modes.MODES))
 ap.add_argument('output',type=Path)
 ap.add_argument('--seconds',type=int,choices=(240,600))
 a=ap.parse_args()
@@ -43,17 +44,17 @@ if a.mode == 'gov':
     words.extend(['wg-log=1', 'wg-max=500'])
 flag=one('wuji-f')
 flags=int(flag.split('=')[1],16)
-# Keep display mode intact when switching GPU profiles.
-scanout = flags & 0x80000
-check((flags & ~0x80000) in (0x25a201be,0x25a201ae,0x2da201ae))
-if scanout:
+# Change only GPU bits, including on pre-existing images with AppSync.
+try:
+    newflag = hex(wuji_gpu_modes.select(flags, a.mode))
+except ValueError as error:
+    raise SystemExit(str(error)) from error
+if flags & wuji_gpu_modes.SCANOUT:
     check(one('early-retire') == 'early-retire=0')
 if any(x.startswith('pandora_gpu_perf=') for x in words):
     check(one('pandora_gpu_perf')=='pandora_gpu_perf=9')
     words.remove('pandora_gpu_perf=9')
 if a.mode!='gov': words.insert(words.index('fb-bgra=1')+1,'pandora_gpu_perf=9')
-newflag={'legacy500':'0x2da201ae','fixed500':'0x25a201ae','gov':'0x25a201be'}[a.mode]
-newflag=hex(int(newflag,16) | scanout)
 words[words.index(flag)]='wuji-f='+newflag
 if a.seconds: words[words.index(one('wuji-autoreset'))]='wuji-autoreset='+str(a.seconds)
 line=' '.join(words).encode()
