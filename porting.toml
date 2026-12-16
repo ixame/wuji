@@ -678,7 +678,7 @@ evidence = [
 id = "packaging"
 status = "implemented"
 components = ["XnuPrelink", "SoftwareAES"]
-paths = ["patches/xnu-12377/0080-*", "scripts/package.sh", "scripts/gen-software-aes-24A446.py", "scripts/software-aes-24A446.json", "package/SoftwareAesProbe.cpp", "scripts/fix-wuji-prelink.py", "scripts/build-wuji-fileset-ref.py", "scripts/policies/**", "patches/xnu/series", "patches/xnu-12377/series", "patches/xnu-12377/pre-os-series", "patches/xnu-12377/0004-*", "patches/xnu-12377/0010-*", "package/.gitkeep"]
+paths = ["scripts/build/package27.sh", "scripts/build/prelink-kit.py", "patches/build/prelink-once.patch", "patches/xnu-12377/0080-*", "scripts/package.sh", "scripts/gen-software-aes-24A446.py", "scripts/software-aes-24A446.json", "package/SoftwareAesProbe.cpp", "scripts/fix-wuji-prelink.py", "scripts/build-wuji-fileset-ref.py", "scripts/policies/**", "patches/xnu/series", "patches/xnu-12377/series", "patches/xnu-12377/pre-os-series", "patches/xnu-12377/0004-*", "patches/xnu-12377/0010-*", "package/.gitkeep"]
 inputs = [
   "iPadOS 27.0.1 24A446 IPSW; the trust cache bundle holds StaticTrustCache (3547 entries) and Cryptex1,SystemTrustCache (130 entries).",
   "ADT identity iPad17,3 (J820AP), chip_id 0x8142; platform seed from UNIXNU_UNIQUE_CHIP_ID.",
@@ -696,6 +696,7 @@ procedure = [
   "For boot-argument, trust cache or slot-only changes, rebuild the payload with unixnu payload and splice it into the boot.img ramdisk slot instead of rebuilding the kernel.",
 ]
 findings = [
+  "package27.sh uses eight corecrypto workers with UniXNU c425162 and a private XnuPrelink copy keyed by source and patch contents. Pairing reuses analysis within one invocation. The pinned kit stays unchanged. WUJI_FAST_PRELINK=0 and UNIXNU_CORECRYPTO_JOBS=4 restore the prior build settings.",
   "Patch 0080 uses at most one helper for native 4K code-signature preparation. The dyld interval fell from 19.744 to 17.426 s on 24A446.",
   "After prelink, com.apple.security.sandbox keeps one unmapped GOT slot and com.apple.filesystems.tmpfs keeps 11 mis-bound vnop_*_desc slots; fix-wuji-prelink.py rebinds them to _thread_tid and the kernel descriptors.",
   "Package runs failed from 21b13fc to 12c57e4; cb97792 restored the build, and its CI run 49304638752 produced the image that was booted.",

@@ -70,6 +70,12 @@ TRUST=(--trust-cache "$BUNDLE")
 # from its SoC source, wuji (sm8850) names the subdirectory.
 SM8550=$(ls -d ../UniXNU/out/feeds/UniXNU-sm8550-common-*/kits/Sm8550Platform 2>/dev/null | head -1)
 LOCAL=(); [ -n "$SM8550" ] && LOCAL=(--local-module "kit:Sm8550Platform=$(cd "$SM8550" && pwd)")
+# Private copy so a dependency sync cannot undo the optimization or change other boards.
+export UNIXNU_CORECRYPTO_JOBS=${UNIXNU_CORECRYPTO_JOBS:-8}
+if [ "${WUJI_FAST_PRELINK:-1}" = 1 ]; then
+  PRELINK=$(python3 "$S/prelink-kit.py" ../UniXNU/kits/XnuPrelink "$WUJI_STATE_DIR" "$S/../../patches/build/prelink-once.patch")
+  LOCAL+=(--local-module "kit:XnuPrelink=$PRELINK")
+fi
 # GopFramebuffer main f39d82b (PR #15, display standby hooks) until the catalog pin moves past 2bb3503
 [ -n "${WUJI_GOP_DIR:-}" ] && LOCAL+=(--local-module "driver:GopFramebuffer=$WUJI_GOP_DIR")
 if [ -n "${WUJI_GPU_ADDON:-}" ]; then

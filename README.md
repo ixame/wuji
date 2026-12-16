@@ -4,6 +4,10 @@ UniXNU Format 2 device repository for **Lenovo Legion Y700 AI Infinite 5G** (`TB
 
 **24A446 requires the TB324ZC 16 GB RAM layout and matching uefi-wuji 3975a26.** The 12 GiB XNU window must not be used on the 12 GB model. Start the RAM boot cycle from Android so the script can verify its memory map. Manually running fastboot skips this check.
 
+The local 27 build keeps the [GPU at fixed 500 MHz](docs/WUJI_GPU_NATIVE.md) by default. The optional governor is capped at 500 MHz by the image helper. The 578 MHz trial lost contact.
+
+`scripts/build/package27.sh` uses a private copy of XnuPrelink and eight corecrypto workers with UniXNU c425162. Set `WUJI_FAST_PRELINK=0 UNIXNU_CORECRYPTO_JOBS=4` for the original build path.
+
 ## Targets
 - **Primary OS Profile (`27`)**: `ipados-27.0.1-24A446` (`arm64e`, built via GitHub Actions `macos-26` runner)
 - **Local Bring-Up Profile (`17`)**: `ipados-17.7.11-21H461` (`arm64`, builds natively on Linux/WSL via `/opt/unixnu-linux`)

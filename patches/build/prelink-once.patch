@@ -1,0 +1,93 @@
+--- a/fileset_shape.py
++++ b/fileset_shape.py
+@@ -7,24 +7,23 @@
+ from kc_image import scan, signed
+ 
+ 
+-def checked_shape(code, pc):
++def checked_shape(code, pc, *, scanned=None):
+     words = list(struct.unpack('<' + 'I' * (len(code) // 4), code))
+     removed = set()
+     for i in range(len(words)):
+         # mov x17,x16; xpac[di] x17; cmp x16,x17; b.eq +8;
+         # brk #0xc47[02]. Only accept the complete compiler sequence.
+-        block = words[i:i + 5]
+-        if block in ([0xaa1003f1, 0xdac147f1, 0xeb11021f, 0x54000040, 0xd4388e40],
++        if words[i] == 0xaa1003f1 and words[i:i + 5] in ([0xaa1003f1, 0xdac147f1, 0xeb11021f, 0x54000040, 0xd4388e40],
+                      [0xaa1003f1, 0xdac143f1, 0xeb11021f, 0x54000040, 0xd4388e00]):
+             # AUTIA/AUTDA x16,x17 must immediately precede the check.
+             if i and words[i - 1] in (0xdac11230, 0xdac11a30):
+                 removed.update(range(i, i + 5))
+         # Compiler's LR authentication check before a tail branch.
+-        if (words[i:i + 3] == [0xca1e07d0, 0xb6f00050, 0xd4388e20] and
++        if (words[i] == 0xca1e07d0 and words[i:i + 3] == [0xca1e07d0, 0xb6f00050, 0xd4388e20] and
+                 i + 3 < len(words) and words[i + 3] & 0xfc000000 == 0x14000000):
+             removed.update(range(i, i + 3))
+ 
+-    calls, refs, shape = scan(code, pc)
++    calls, refs, shape = scan(code, pc) if scanned is None else scanned
+     positions = {i * 4: j * 4 for j, i in enumerate(i for i in range(len(words)) if i not in removed)}
+     normalized = []
+     for i, word in enumerate(words):
+--- a/fileset_match.py
++++ b/fileset_match.py
+@@ -57,7 +57,8 @@
+                     end = min(end, e)
+             if end - start < 4:
+                 continue
+-            calls, refs, shape = scan(image.read(start, end - start), start)
++            code = image.read(start, end - start)
++            calls, refs, shape = scan(code, start)
+             strings = {}
+             for site, address, _ in refs:
+                 if not self.in_exec(address):
+@@ -72,7 +73,7 @@
+                 'strings': strings,
+                 'calls': [(site - start, target) for site, target, _ in calls],
+             }
+-            checked, positions, _, _ = checked_shape(image.read(start, end - start), start)
++            checked, positions, _, _ = checked_shape(code, start, scanned=(calls, refs, shape))
+             self.checked_functions[start] = {
+                 'digest': hashlib.md5(array('I', checked)).hexdigest(), 'length': len(checked),
+                 'refs': [(positions[site-start], address) for site,address,_ in refs if site-start in positions],
+@@ -1013,24 +1014,34 @@
+     native = Side(native_image, native_image.fixups(), native_image.mapped())
+     print(f'native:   {len(native.functions)} functions, {len(native.diversity)} diversities')
+ 
++    # Reuse analysis only inside this invocation. Each pairing still has a fresh Matcher.
++    reference = None
++    if reference_data is not None:
++        reference_image = Image(reference_data)
++        reference = Side(reference_image, reference_image.fixups(), reference_image.mapped())
++    kernel = entry.mapped()
++    inside = lambda address: any(b <= address < e for b, e in kernel)
++    targets = {fix[0] for site, fix in fixups.items() if inside(fix[0]) and not inside(site)}
++    return _pair_sides(raw, native_data, entry_name, max_rounds, reference_data, pure_leaves,
++                       original, native, reference, targets)
++
++
++def _pair_sides(raw, native_data, entry_name, max_rounds, reference_data, pure_leaves,
++                original, native, reference, targets):
+     matcher = Matcher(original, native)
+     inputs = {'kernelcache_sha256': hashlib.sha256(raw).hexdigest(),
+               'native_sha256': hashlib.sha256(native_data).hexdigest(), 'entry': entry_name}
+     print(f'reviewed anchors: {matcher.anchor_reviewed(inputs)}')
+     if reference_data is not None:
+         # Pure-leaf binds carry behaviour, not identity, so the naming reference must not use them.
+-        reference_pairing = match_images(raw, reference_data, entry_name, max_rounds, pure_leaves=False)
+-        reference_image = Image(reference_data)
+-        reference = Side(reference_image, reference_image.fixups(), reference_image.mapped())
++        reference_pairing = _pair_sides(raw, reference_data, entry_name, max_rounds, None, False,
++                                        original, reference, None, targets)
+         print(f'reference symbol anchors: {matcher.anchor_reference(reference, reference_pairing)}')
+         print(f'reference order anchors: {matcher.anchor_reference_order(reference, reference_pairing)}')
+     print(f'string anchors: {matcher.anchor_strings()}')
+     print(f'PAC checked shape anchors: {matcher.anchor_checked_shapes()}')
+     data = {}
+     split = 0
+-    kernel = entry.mapped()
+-    inside = lambda address: any(b <= address < e for b, e in kernel)
+-    targets = {fix[0] for site, fix in fixups.items() if inside(fix[0]) and not inside(site)}
+     print(f'reviewed data: {matcher.reviewed_data(inputs, data)}')
+     if reference_data is not None:
+         print(f'reference data names: {matcher.reference_data(reference, reference_pairing, targets, data)}')
