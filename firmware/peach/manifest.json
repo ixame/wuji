@@ -1,0 +1,37 @@
+{
+  "device_path": "/vendor/firmware_mnt/image/peach",
+  "prefix": "firmware/qcom/peach",
+  "files": {
+    "amss20.bin": {
+      "sha256": "5bb47edc6b617c917e2292a3fee58ac5058e8183b37f0d6e99ca685173bbcaa2",
+      "bytes": 7471168,
+      "ath12k_name": "amss.bin"
+    },
+    "phy_ucode20.elf": {
+      "sha256": "168ea30e851557d421aec179994d50c1b69f88b0d3d7095aa6adae4f08ee8a05",
+      "bytes": 290816,
+      "ath12k_name": "m3.bin"
+    },
+    "aux_ucode20.elf": {
+      "sha256": "e7ab4badccd89dce6d98c48004888e2866baa4b973c0a3a39adce2d756b1e9c6",
+      "bytes": 61440,
+      "ath12k_name": "aux_ucode.bin"
+    },
+    "bdwlan.elf": {
+      "sha256": "d8fb4267ec67b3b7a6bb4336abfa7bc07008dc5f094c86cc48242663a0d5b0f1",
+      "bytes": 125420,
+      "ath12k_name": "board.bin"
+    },
+    "regdb.bin": {
+      "sha256": "066aa8a9cbba2e1771af60a952e8b22003ab14bec78a48789db703800917cb79",
+      "bytes": 24278,
+      "ath12k_name": "regdb.bin"
+    },
+    "qdss_trace_config_v2.cfg": {
+      "sha256": "4683d8683437a11172723dc5820801aaaf5eb082336875a7664142582cc90cbb",
+      "bytes": 6245,
+      "ath12k_name": "qdss.cfg"
+    }
+  },
+  "provenance": "Pulled read-only from the TB324ZC (wuji) Android firmware partition, /vendor/firmware_mnt/image/peach/ (WCN7860 \"Peach v2\", 17cb:110e); every file matches the md5 listing taken on the tablet. Not in linux-firmware: there is no download URL. The factory wlan_mac.bin (peach_v2) is the device identity and is never staged or recorded here."
+}

@@ -3,8 +3,10 @@
 #define SHENG_WIFI_FIRMWARE_H
 #include <stddef.h>
 #include <stdint.h>
-/* build-wifi-userspace.py reads this same prefix when staging the addon. */
-#define SHENG_WIFI_FIRMWARE_PREFIX "firmware/ath12k/WCN7850/hw2.0"
+/* build-wifi-userspace.py reads this same prefix when staging the addon. wuji: WCN7860 "Peach v2" under Android's own names
+ * (/vendor/firmware_mnt/image/peach/, the path WujiWifi.c and WujiSoccpStart.c already read); WujiWifiProbe.cpp maps the ath12k
+ * names onto them. */
+#define SHENG_WIFI_FIRMWARE_PREFIX "firmware/qcom/peach"
 #define SHENG_WIFI_FIRMWARE_ROOT "/private/var/ngpu/" SHENG_WIFI_FIRMWARE_PREFIX
 #ifdef __cplusplus
 extern "C" {

@@ -25,6 +25,15 @@
             no-map;
         };
     };
+
+    // As UniXNU-sheng dts/sheng.dts:9-15: export the radio (WCN7860 "Peach v2", 17cb:110e on PCIe0) as /arm-io/wlan before launchd
+    // evaluates wifid's device-tree condition. WujiWifiProbe.cpp owns the PCIe resources and fills local-mac-address (and /chosen
+    // mac-address-wifi0) at runtime.
+    wlan {
+        compatible = "qcom,wcn7860";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
 };
 
 // All 8 SM8850-AC Oryon cores (6x Performance Aff2=0 + 2x Prime 4.74 GHz Aff2=1)

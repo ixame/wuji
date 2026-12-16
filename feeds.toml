@@ -3,3 +3,12 @@ name = "sm8850"
 kind = "soc"
 git = "https://github.com/Sunshineix/UniXNU-sm8850-common"
 commit = "01dc053d5bc4a8590b4f66a65761bbb998de8066"
+
+# Ath12kWifi (the official Wi-Fi component, components.toml pins 61c3fac): wuji pins 1846d2d, the commit UniXNU-sheng's 24A446
+# WifiNet.cpp is written against (it calls nw_wifi_teardown_pending and nw_wifi_tx_packet_ex, which 61c3fac lacks). Selected in
+# board.toml [components]; scripts/build-ath12k-wifi.py builds it with patches/Ath12kWifi (WCN7860 "Peach v2", 17cb:110e).
+[[source]]
+name = "Ath12kWifi"
+kind = "driver"
+git = "https://github.com/UniXNU/Ath12kWifi.git"
+commit = "1846d2db2bc0adba9ce5a3de7283a958544ef94c"

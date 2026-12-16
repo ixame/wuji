@@ -535,7 +535,7 @@ extern "C" void wuji_battery_start(void);         // WujiBattery.cpp
 extern "C" void wuji_usb_start(void);             // WujiUsb.cpp (wuji-f bit 0x1)
 extern "C" void wuji_usb_xdci_start(void);        // WujiUsbXdci.cpp (wuji-f bit 0x100)
 extern "C" void sheng_display_standby_probe(void);   // WujiDisplayStandby.cpp (disp-standby=1/2), as UniXNU-sheng PR #183
-extern "C" void wuji_wifi_start(void);            // WujiWifi.c (wuji-f 0x2)
+extern "C" void wuji_wifi_probe(void);            // WujiWifiProbe.cpp (wuji-f 0x2; 0x20000: Ath12kWifi, the official stack)
 extern "C" void wuji_audio_start(void);           // WujiAudio.cpp (wuji-f 0x4)
 extern "C" void wuji_sensors_start(void);         // WujiSensors.c (wuji-f 0x40)
 extern "C" void wuji_bt_start(void);              // WujiBt.cpp (wuji-f 0x80)
@@ -560,7 +560,7 @@ static void wujiFeatureThread(void *, wait_result_t) {
     wujiFeatureStep(kUi, wuji_ui_probe_start);
     wujiFeatureStep(kSensors, wuji_sensors_start);
     if (&wuji_dpu_start) wujiFeatureStep(kDpu, wuji_dpu_start);
-    wujiFeatureStep(kWifi, wuji_wifi_start);
+    wujiFeatureStep(kWifi, wuji_wifi_probe);
     wujiFeatureStep(kBt, wuji_bt_start);
     wujiFeatureStep(kAudio, wuji_audio_start);   // last: apfs-105/106 froze in its look path
     thread_terminate(current_thread());

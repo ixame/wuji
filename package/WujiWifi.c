@@ -24,10 +24,14 @@
  *              apfs-107 passed all of it (console-wuji.txt: "MHI reglen 0x100 ... BHI ee 0", "milestone 1 PASS" at 124.802); the
  *              USB live log only lost those lines, so it looked like a stall at the first BAR0 read.
  *   0x10000    (with 0x2) survey only: stop before the first write.
- *   0x20000    (with 0x2) milestone 2 draft: an own apps SMMU context for SID 0x1401 (pudding wifi_dma_locked with the ArmSmmu4K
- *              kit already in package/adreno), the firmware /private/var/ngpu/firmware/qcom/peach/amss20.bin staged into it
- *              (WujiWifiMhiFirmware.c = pudding's PeachMhiFirmware.c), polled MSI, the BHI SBL download, and the execution
- *              environment watched for SBL (1). The MHI host, QRTR/WLFW, BHIe AMSS and the network are not here yet.
+ *   0x20000    (with 0x2) the official stack (docs/zh/porting/network.md): this file is the board's hardware layer for
+ *              WujiWifiProbe.cpp (UniXNU-sheng WifiProbe.cpp over Ath12kWifi nw_abi.h), through the C API in WujiWifi.h: an own
+ *              apps SMMU context for SID 0x1401 (pudding wifi_dma_locked with the ArmSmmu4K kit in package/adreno) over a wired,
+ *              normal non-cacheable DMA arena (default 96 MiB at IOVA 0x20000000, sheng's window size; wifi-dma-mib 48..128),
+ *              bus mastering only after that attach, configuration space for cfg_read/cfg_write, and a health check (SMMU
+ *              faults, link, BAR0/command restored when the endpoint's core reset cleared them). MHI, BHI/BHIe, QMI and the
+ *              network belong to Ath12kWifi; pudding's own BHI SBL loader (WujiWifiMhiFirmware.c, apfs-110 "milestone 2a")
+ *              is no longer called from here.
  * Log lines start with "wuji wifi:"; before each new register region "wuji wifi: next: first access to <name> at <pa>" and a 1.2 s
  * pause, so the line reaches the USB console before the access (a hang there means that region: the Gunyah watchdog resets 30 s
  * later with no further log). The USB live log drops lines under load: read the console capture before calling something a hang.
@@ -37,12 +41,6 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
-#include <sys/proc.h>
-#include <sys/vnode.h>
-#include <sys/fcntl.h>
-#include <sys/uio.h>
-#include <sys/kauth.h>
-#include <sys/random.h>
 #include <mach/mach_time.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -54,22 +52,14 @@
 #include <arm/caches_internal.h>
 #include "WujiLog.h"
 #include "WujiWifiPcieData.h"
-#include "WujiWifiMhiFirmware.h"
+#include "WujiWifi.h"
 #include "ArmSmmu4KStreams.h"
 
-#define WUJI_F_WIFI          0x2u
-#define WUJI_F_WIFI_SURVEY   0x10000u    /* USB moved to 0x1000-0x4000 (WujiUsb.h) */
-#define WUJI_F_WIFI_FW       0x20000u
-
-extern kern_return_t thread_terminate(thread_t);
 extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
-extern volatile int native_gpu_addon_stage;            /* kern_exec.c: the addon's files are on the Data volume */
-extern volatile int32_t wuji_touch_stats[8];           /* TouchProbe.cpp: [0] 1..3 while its thread runs, 4 or <0 when done */
 /* The ArmSmmu4K kit (package/adreno) comes with the GPU objects, or is compiled for this file when the build has no GPU firmware. */
 
-void wuji_wifi_start(void);
 volatile int32_t wuji_wifi_stats[8];   /* [0] phase (negative: failed in it), [1] error, [2] cfg id, [3] gen<<8|width, [4] EE,
                                           [5] BHI status, [6] SMMU bank, [7] MHISTATUS */
 
@@ -95,12 +85,12 @@ static const struct wifi_window wifi_windows[W_NWIN] WIFI_CONST = {
 };
 static vm_offset_t wifi_va[W_NWIN];
 static int wifi_fault;
-static unsigned wifi_phase, wifi_msi_cap, wifi_pm_cap;
+static unsigned wifi_phase, wifi_msi_cap, wifi_pm_cap, wifi_pcie_cap;
 static unsigned wifi_ltssm_up = ~0u, wifi_bar_checked;   /* PARF LTSSM state read at link-up; BAR0 decode path checked once */
 static const char *wifi_step;
 static uint32_t wifi_flags;
 struct wifi_dma_state;
-static struct wifi_dma_state *wifi_dmas;   /* milestone 2 only; heap, lives for the boot */
+static struct wifi_dma_state *wifi_dmas;   /* the stack's arena and context; heap, lives for the boot */
 static int wifi_dma_health(void);
 
 static void
@@ -205,7 +195,7 @@ static int wifi_pin(unsigned w, size_t off, unsigned mux, unsigned pull, unsigne
 }
 
 /* ---- RPMh VRM/ARC votes through apps RSC DRV2 (pudding_wifi.c:121-296; WujiSoccpStart.c rpmh_write1 is the same code) ----
- * One TCS per command. TouchProbe.cpp's L4B_E0 vote uses the same DRV with no shared lock: wifi_thread waits for it to finish. */
+ * One TCS per command. TouchProbe.cpp's L4B_E0 vote uses the same DRV with no shared lock: the probe thread (WujiWifiProbe.cpp) waits for it to finish. */
 static LCK_GRP_DECLARE(wifi_grp, "wuji-wifi");
 static LCK_MTX_DECLARE(wifi_rpmh_mtx, &wifi_grp);
 static int wifi_rpmh_state;   /* 0 unchecked, 1 ok, -1 failed */
@@ -544,6 +534,7 @@ wifi_mask_interrupts(void)
 	WIFI_TRY(wifi_wr(W_CFG, 4, (value & 0xfffbu) | 0x400));
 	wifi_msi_cap = 0;
 	wifi_pm_cap = 0;
+	wifi_pcie_cap = 0;
 	if (value & 0x100000) {
 		WIFI_TRY(wifi_rd(W_CFG, 0x34, &next));
 		next &= 255;
@@ -560,6 +551,7 @@ wifi_mask_interrupts(void)
 			}
 			if ((value & 255) == 0x11) masked = (masked & ~(1u << 31)) | 1u << 30;
 			if ((value & 255) == 1 && !wifi_pm_cap) wifi_pm_cap = next;   /* power management: PMCSR at +4 */
+			if ((value & 255) == 0x10 && !wifi_pcie_cap) wifi_pcie_cap = next;   /* PCI Express: nw_board cfg offsets with bit 31 */
 			if (masked != value) {
 				WIFI_TRY(wifi_wr(W_CFG, next, masked));
 				uint32_t check;
@@ -702,25 +694,34 @@ wifi_pcie_link(void)
  *   0x80 bit 29 DLLLA (as wifi_pcie_link's training poll), each retried for 20 ms (a Recovery pass); the endpoint's command
  *   register: Memory Space Enable. Once: BAR0/BAR1 = 0x40400000/0, PMCSR D0, iATU region 2 enabled MEM 0x40300000-0x43ffffff
  *   -> 0x40300000, root port memory decode on and its window covering BAR0. Anything else: no BAR access, Wi-Fi stops. */
+/* The root-port half of the gate (also the health check's first step): link up in all three views, retried for ms (a Recovery pass;
+ * the health check waits longer, for an endpoint core reset the stack itself starts). */
 static int
-wifi_bar_gate(void)
+wifi_link_ok(uint32_t *ltssm, uint32_t *elbi, uint32_t *link, unsigned ms)
 {
-	uint32_t ltssm = 0, elbi = 0, link = 0, cmd = 0;
-	uint64_t end = wifi_now(NULL) + 20000;
+	uint64_t end = wifi_now(NULL) + ms * 1000ull;
 	for (;;) {
-		WIFI_TRY(wifi_rd(W_PARF, 0x1b0, &ltssm));
-		WIFI_TRY(wifi_rd(W_DBI, 0xf28, &elbi));
-		WIFI_TRY(wifi_rd(W_DBI, 0x80, &link));
-		unsigned state = ltssm & 0x3f;
-		if (elbi != ~0u && (elbi & 0x400) && link != ~0u && (link & 1u << 29) && (state == 0x11 || state == wifi_ltssm_up)) break;
+		WIFI_TRY(wifi_rd(W_PARF, 0x1b0, ltssm));
+		WIFI_TRY(wifi_rd(W_DBI, 0xf28, elbi));
+		WIFI_TRY(wifi_rd(W_DBI, 0x80, link));
+		unsigned state = *ltssm & 0x3f;
+		if (*elbi != ~0u && (*elbi & 0x400) && *link != ~0u && (*link & 1u << 29) && (state == 0x11 || state == wifi_ltssm_up))
+			return 0;
 		if (wifi_now(NULL) >= end) {
 			WUJI_LOG("wuji wifi: BAR0 gate: link down: PARF LTSSM %#x (%#x at link-up) ELBI %#x LNKSTA %#x; no BAR0 access\n",
-			    ltssm, wifi_ltssm_up, elbi, link);
+			    *ltssm, wifi_ltssm_up, *elbi, *link);
 			wifi_fault = 1;
 			return ENETDOWN;
 		}
 		wifi_sleep(NULL, 1000);
 	}
+}
+
+static int
+wifi_bar_gate(void)
+{
+	uint32_t ltssm = 0, elbi = 0, link = 0, cmd = 0;
+	WIFI_TRY(wifi_link_ok(&ltssm, &elbi, &link, 20));
 	WIFI_TRY(wifi_rd(W_CFG, 4, &cmd));
 	if (cmd == ~0u || !(cmd & 2)) {
 		WUJI_LOG("wuji wifi: BAR0 gate: endpoint memory space off: cmd/status %#x (LTSSM %#x LNKSTA %#x); no BAR0 access\n", cmd,
@@ -787,14 +788,16 @@ wifi_mhi_peek(void)
 	return 0;
 }
 
-/* ---- milestone 2 draft: own SMMU context for SID 0x1401, firmware, BHI SBL (pudding_wifi.c:454-466, 847-1123, 1366-1520) ---- */
-#define WIFI_IOVA        0x20000000ull
-#define WIFI_DMA_BYTES   0x920000u
-#define WIFI_DMA_LIMIT   0x30000000ull
-#define WIFI_TABLE_BYTES 0x90000u
-#define WIFI_MSI_OFFSET  0x808000u
-/* Android /vendor/firmware_mnt/image/peach/amss20.bin, staged by the Data addon (gpu-addon=1) as WujiSoccpStart.c's soccp files. */
-static const char wifi_fw_path[] WIFI_CONST = "/private/var/ngpu/firmware/qcom/peach/amss20.bin";
+/* ---- the stack's DMA: own SMMU context for SID 0x1401 (pudding_wifi.c:454-466, 847-1000) over a wired arena ----
+ * apfs-110 proved this context with a 9.1 MiB contiguous arena (bank 79, BHI SBL through it). Ath12kWifi needs sheng's window size
+ * (96 MiB default, 48..128 MiB: sheng NativeUfs.cpp wifi-dma-mib; "the former 48 MiB window exhausted before HTC startup"), and one
+ * contiguous request that large this late in the boot is the likely failure (board study R2): the arena is VA-contiguous wired
+ * pages instead, handed to the table builder as their physically contiguous runs. */
+#define WIFI_DMA_LIMIT   0x30000000ull   /* leaf budget: 256 MiB of IOVA above WUJI_WIFI_IOVA; the arena stays below */
+#define WIFI_TABLE_BYTES 0x50000u        /* 128 MiB of 4K leaves: 1 root + 1 level 2 + 64 level 3 = 66 of these 80 pages */
+#define WIFI_RANGES_MAX  32768u          /* 128 MiB of 4K pages. ArmSmmu4KBuild's alias loop is quadratic in the range count, but
+                                          * with equal attributes its first test fails at once: ~3e8 cheap steps for 96 MiB of single
+                                          * pages (apfs-113 got 24568 runs; 8192 forced the contiguous 96 MiB try, which failed: 12) */
 
 struct wifi_dma_state {
 	ArmSmmu4KIo io;
@@ -803,15 +806,13 @@ struct wifi_dma_state {
 	ArmSmmu4KContextConfig ctx;
 	ArmSmmu4KStreamState stream;
 	ArmSmmu4KStreamResult sres;
-	PeachMhiFirmware fw;
-	PeachMhiIo mhi;
 	vm_offset_t arena, tables;
-	uint64_t arena_pa, tables_pa, context_offset, check_at;
+	uint64_t tables_pa, context_offset, check_at, gr1;
+	size_t bytes;
 	uint32_t context_control;
-	unsigned bank, slot;
-	vnode_t fw_vp;
-	uint64_t fw_bytes;
+	unsigned bank, slot, ranges, contig;
 };
+static unsigned wifi_restored;    /* times the health check put a cleared BAR0/command back (sheng WifiProbe.cpp linkRecover) */
 
 static int wifi_smmu_read32(void *c, size_t o, uint32_t *v) {(void)c; return wifi_rd(W_SMMU, o, v);}
 static int wifi_smmu_write32(void *c, size_t o, uint32_t v) {(void)c; return wifi_wr(W_SMMU, o, v);}
@@ -819,26 +820,79 @@ static int wifi_smmu_read64(void *c, size_t o, uint64_t *v) {(void)c; return wif
 static int wifi_smmu_write64(void *c, size_t o, uint64_t v) {(void)c; return wifi_access(W_SMMU, o, &v, 1, 1);}
 static int wifi_smmu_barrier(void *c) {(void)c; __asm__ volatile("dsb sy" ::: "memory"); return wifi_fault ? EIO : 0;}
 
-/* pudding_wifi.c:859-877. */
+/* pudding_wifi.c:859-877 (the page tables only; the arena below). */
 static vm_offset_t
-wifi_contig(size_t bytes, uint64_t *pa)
+wifi_contig(size_t bytes, uint64_t *pa, kma_flags_t extra)
 {
 	vm_offset_t va = 0;
-	if (kmem_alloc_contig(kernel_map, &va, bytes, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
+	if (kmem_alloc_contig(kernel_map, &va, bytes, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | extra,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) return 0;
 	*pa = ptoa_64(pmap_find_phys(kernel_pmap, va));
 	return va;
 }
-static void
-wifi_nocache(vm_offset_t va, size_t bytes)
+
+/* The arena's physically contiguous runs, in VA (= IOVA) order; ranges NULL only counts. 0: a page without a translation. */
+static unsigned
+wifi_arena_runs(struct wifi_dma_state *d, ArmSmmu4KRange *ranges)
 {
-	for (size_t off = 0; off < bytes; off += PAGE_SIZE) pmap_set_cache_attributes(pmap_find_phys(kernel_pmap, va + off), VM_WIMG_WCOMB);
+	unsigned n = 0;
+	uint64_t prev = 0;
+	for (size_t off = 0; off < d->bytes; off += PAGE_SIZE) {
+		ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)(d->arena + off));
+		if (!page) return 0;
+		uint64_t pa = ptoa_64(page);
+		if (!off || pa != prev + PAGE_SIZE) {
+			if (ranges) ranges[n] = (ArmSmmu4KRange){WUJI_WIFI_IOVA + off, pa, 0, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2};
+			n++;
+		}
+		if (ranges) ranges[n - 1].bytes += PAGE_SIZE;
+		prev = pa;
+	}
+	return n;
+}
+
+/* Wired, zeroed pages; one contiguous try when they come in more than WIFI_RANGES_MAX runs. Not freed once mapped. */
+static int
+wifi_arena_alloc(struct wifi_dma_state *d, ArmSmmu4KRange **out)
+{
+	d->contig = 0;
+	if (kmem_alloc(kernel_map, &d->arena, d->bytes, KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
+		d->arena = 0;
+	unsigned n = d->arena ? wifi_arena_runs(d, NULL) : 0;
+	if (d->arena && (!n || n > WIFI_RANGES_MAX)) {
+		WUJI_LOG("wuji wifi: wired arena in %u runs: one contiguous %#zx instead\n", n, d->bytes);
+		kmem_free(kernel_map, d->arena, d->bytes);
+		d->arena = 0;
+	}
+	if (!d->arena) {
+		uint64_t pa;
+		d->arena = wifi_contig(d->bytes, &pa, KMA_NONE);
+		d->contig = 1;
+		n = d->arena ? wifi_arena_runs(d, NULL) : 0;
+	}
+	if (!d->arena || !n) return ENOMEM;
+	*out = IOMallocData(n * sizeof(**out));
+	if (!*out) return ENOMEM;
+	d->ranges = n;   /* the array's size, also for its free */
+	return wifi_arena_runs(d, *out) == n ? 0 : EIO;
+}
+
+/* Normal non-cacheable (VM_WIMG_WCOMB) CPU mappings, and the zeroing's dirty lines cleaned out first: wuji has no hardware
+ * coherence for this endpoint although the DT says dma-coherent (GPU finding), so the SMMU attributes are NC as well. */
+static void
+wifi_nocache(const ArmSmmu4KRange *ranges, unsigned n)
+{
+	for (unsigned i = 0; i < n; i++) {
+		for (uint64_t off = 0; off < ranges[i].bytes; off += PAGE_SIZE)
+			pmap_set_cache_attributes((ppnum_t)atop_64(ranges[i].physical + off), VM_WIMG_WCOMB);
+		flush_dcache64((addr64_t)ranges[i].physical, (unsigned)ranges[i].bytes, TRUE);
+	}
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
 /* pudding_wifi.c:878-975 wifi_dma_locked: a free exact stream slot and a disabled bank no valid S2CR references, scanned down from
  * banks - 2 (bank 0 and banks in use skipped; wuji's firmware banks are 0-5, the touch GPI reuses 3), own 4K tables for
- * [WIFI_IOVA, +WIFI_DMA_BYTES), SID 0x1401 attached. Endpoint bus mastering is off throughout. */
+ * [WUJI_WIFI_IOVA, +bytes), SID 0x1401 attached. Endpoint bus mastering is off throughout. */
 static int
 wifi_dma_setup(struct wifi_dma_state *d)
 {
@@ -884,6 +938,7 @@ wifi_dma_setup(struct wifi_dma_state *d)
 	unsigned asid = 1;
 	while (asid < 256 && asid_used[asid / 64] & 1ull << (asid % 64)) asid++;
 	if (d->slot == ~0u || d->bank == ~0u || asid == 256) return EBUSY;
+	d->gr1 = page;
 	WUJI_LOG("wuji wifi: SMMU %u slots %u banks: SID 0x1401 -> slot %u, bank %u (at %#llx), ASID %u\n", slots, banks, d->slot, d->bank,
 	    cbbase + d->bank * page, asid);
 	d->io = (ArmSmmu4KIo){NULL, wifi_windows[W_SMMU].bytes, wifi_smmu_read32, wifi_smmu_read64, wifi_smmu_write32, wifi_smmu_write64,
@@ -891,18 +946,36 @@ wifi_dma_setup(struct wifi_dma_state *d)
 	WIFI_TRY(wifi_wr(W_SMMU, 0xc00 + d->slot * 4, 2u << 16));   /* the free slot's S2CR faults before anything is attached */
 	ArmSmmu4KStream route = {d->slot, 0x1401};
 	if (ArmSmmu4KCheckFaultedStreams(&d->io, &route, 1, d->bank, &d->sres) != ArmSmmu4KSuccess) return EBUSY;
-	d->arena = wifi_contig(WIFI_DMA_BYTES, &d->arena_pa);
-	d->tables = wifi_contig(WIFI_TABLE_BYTES, &d->tables_pa);
-	if (!d->arena || !d->tables) return ENOMEM;
-	wifi_nocache(d->arena, WIFI_DMA_BYTES);
+	d->tables = wifi_contig(WIFI_TABLE_BYTES, &d->tables_pa, KMA_PERMANENT);
+	if (!d->tables) return ENOMEM;
+	ArmSmmu4KRange *ranges = NULL;
+	int err = wifi_arena_alloc(d, &ranges);
 	static const uint8_t widths[6] WIFI_CONST = {32, 36, 40, 42, 44, 48};
 	unsigned encoding = (id2 >> 4) & 15;
-	if (encoding >= sizeof(widths) || (d->arena_pa + WIFI_DMA_BYTES) >> widths[encoding] ||
-	    (d->tables_pa + WIFI_TABLE_BYTES) >> widths[encoding]) return ENOTSUP;
-	d->tcfg = (ArmSmmu4KConfig){32, widths[encoding], d->tables_pa, (WIFI_DMA_LIMIT - WIFI_IOVA) / 0x1000};
-	ArmSmmu4KRange range = {WIFI_IOVA, d->arena_pa, WIFI_DMA_BYTES, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2};
-	if (ArmSmmu4KBuild(&d->tcfg, &range, 1, (uint64_t *)d->tables, WIFI_TABLE_BYTES / 0x1000, &d->tres) != ArmSmmu4KSuccess)
-		return ENOTSUP;
+	if (!err && (encoding >= sizeof(widths) || (d->tables_pa + WIFI_TABLE_BYTES) >> widths[encoding])) err = ENOTSUP;
+	for (unsigned i = 0; !err && i < d->ranges; i++)
+		if ((ranges[i].physical + ranges[i].bytes) >> widths[encoding]) err = ENOTSUP;
+	if (!err) {
+		d->tcfg = (ArmSmmu4KConfig){32, widths[encoding], d->tables_pa, (WIFI_DMA_LIMIT - WUJI_WIFI_IOVA) / 0x1000};
+		uint64_t t0 = mach_absolute_time();
+		ArmSmmu4KStatus built = ArmSmmu4KBuild(&d->tcfg, ranges, d->ranges, (uint64_t *)d->tables, WIFI_TABLE_BYTES / 0x1000, &d->tres);
+		uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		WUJI_LOG("wuji wifi: SMMU tables for %u ranges built in %llu ms\n", d->ranges, ns / 1000000);
+		if (built != ArmSmmu4KSuccess) {
+			WUJI_LOG("wuji wifi: SMMU tables for %u ranges: status %d\n", d->ranges, built);
+			err = ENOTSUP;
+		}
+	}
+	if (err) {   /* nothing points at the arena yet: give it back (its cache attributes are still the default) */
+		if (ranges) IOFreeData(ranges, d->ranges * sizeof(*ranges));
+		if (d->arena) kmem_free(kernel_map, d->arena, d->bytes);
+		d->arena = 0;
+		return err;
+	}
+	wifi_nocache(ranges, d->ranges);
+	WUJI_LOG("wuji wifi: DMA arena %#zx bytes in %u physical runs (contiguous allocation %u), first at pa %#llx; %zu table pages\n",
+	    d->bytes, d->ranges, d->contig, ranges[0].physical, d->tres.table_pages);
+	IOFreeData(ranges, d->ranges * sizeof(*ranges));
 	clean_dcache64(d->tables_pa, WIFI_TABLE_BYTES, TRUE);
 	d->ctx = (ArmSmmu4KContextConfig){&d->tcfg, NULL, &d->tres, NULL, id0, id2, asid, 0, 0, 0, 0};
 	/* No qcom,actlr entry of wuji's apps_smmu matches SID 0x1401 (as pudding's). */
@@ -922,8 +995,7 @@ wifi_dma_setup(struct wifi_dma_state *d)
 	WIFI_TRY(wifi_rd(W_SMMU, d->context_offset, &control));
 	if (control != d->context_control) return EIO;
 	wuji_wifi_stats[6] = (int32_t)d->bank;
-	WUJI_LOG("wuji wifi: SID 0x1401 -> bank %u slot %u ASID %u, IOVA %#llx/%#x at pa %#llx\n", d->bank, d->slot, asid, WIFI_IOVA,
-	    WIFI_DMA_BYTES, d->arena_pa);
+	WUJI_LOG("wuji wifi: SID 0x1401 -> bank %u slot %u ASID %u, IOVA %#llx/%#zx\n", d->bank, d->slot, asid, WUJI_WIFI_IOVA, d->bytes);
 	wifi_phase = 4;
 	return 0;
 }
@@ -952,145 +1024,7 @@ wifi_dma_health(void)
 	return 0;
 }
 
-/* pudding_wifi.c:298-348 pandora_firmware_pread, with the vnode kept open for the staging. */
-static int
-wifi_fw_open(struct wifi_dma_state *d)
-{
-	vfs_context_t ctx = vfs_context_kernel();
-	int err = vnode_open(wifi_fw_path, FREAD, 0, 0, &d->fw_vp, ctx);
-	if (err) {d->fw_vp = NULLVP; return err;}
-	struct vnode_attr va;
-	VATTR_INIT(&va);
-	VATTR_WANTED(&va, va_data_size);
-	err = vnode_getattr(d->fw_vp, &va, ctx);
-	d->fw_bytes = (!err && VATTR_IS_SUPPORTED(&va, va_data_size)) ? va.va_data_size : 0;
-	if (!err && (vnode_vtype(d->fw_vp) != VREG || !d->fw_bytes)) err = EINVAL;
-	if (err) {(void)vnode_close(d->fw_vp, FREAD, ctx); d->fw_vp = NULLVP;}
-	return err;
-}
-static void
-wifi_fw_close(struct wifi_dma_state *d)
-{
-	if (d->fw_vp != NULLVP) (void)vnode_close(d->fw_vp, FREAD, vfs_context_kernel());
-	d->fw_vp = NULLVP;
-}
-static int
-wifi_fw_read(void *c, uint64_t off, void *buf, size_t len)
-{
-	struct wifi_dma_state *d = c;
-	if (d->fw_vp == NULLVP || !buf || off > d->fw_bytes || len > d->fw_bytes - off || len > (size_t)INT32_MAX) return EINVAL;
-	vfs_context_t ctx = vfs_context_kernel();
-	int resid = 0;
-	int err = vn_rdwr(UIO_READ, d->fw_vp, (caddr_t)buf, (int)len, (off_t)off, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
-	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
-	return err ? err : (resid ? EIO : 0);
-}
-
-static int wifi_bar_read(void *c, uint32_t o, uint32_t *v) {(void)c; WIFI_TRY(wifi_dma_health()); return wifi_rd(W_BAR, o, v);}
-static int wifi_bar_write(void *c, uint32_t o, uint32_t v) {(void)c; WIFI_TRY(wifi_dma_health()); return wifi_wr(W_BAR, o, v);}
-static void wifi_dma_sync(void *c, const PeachMhiDma *dma, size_t bytes)
-{
-	(void)c; (void)dma; (void)bytes;   /* the arena has only normal-NC CPU mappings */
-	__asm__ volatile("dsb sy" ::: "memory");
-}
-static PeachMhiDma wifi_dma_part(struct wifi_dma_state *d, size_t offset, size_t bytes)
-{
-	return (PeachMhiDma){(void *)(d->arena + offset), WIFI_IOVA + offset, bytes};
-}
-
-/* pudding_wifi.c:1366-1385 wifi_stage_firmware. */
-static int
-wifi_stage_firmware(struct wifi_dma_state *d)
-{
-	WIFI_STEP("stage Peach firmware");
-	uint64_t bytes = d->fw_bytes;
-	if (bytes <= PEACH_MHI_SEGMENT_BYTES) return EINVAL;
-	uint64_t amss = bytes - PEACH_MHI_SEGMENT_BYTES;
-	unsigned count = (unsigned)((amss + PEACH_MHI_SEGMENT_BYTES - 1) / PEACH_MHI_SEGMENT_BYTES);
-	if (count > PEACH_MHI_MAX_SEGMENTS || (count + 1ull) * PEACH_MHI_SEGMENT_BYTES > 0x800000) return EFBIG;
-	d->fw.sbl = wifi_dma_part(d, 0, PEACH_MHI_SEGMENT_BYTES);
-	for (unsigned i = 0; i < count; i++)
-		d->fw.amss[i] = wifi_dma_part(d, (i + 1) * PEACH_MHI_SEGMENT_BYTES, PEACH_MHI_SEGMENT_BYTES);
-	d->fw.vectors = wifi_dma_part(d, 0x800000, 0x1000);
-	int err = peach_mhi_firmware_stage(&d->fw, wifi_fw_read, d, bytes);
-	WUJI_LOG("wuji wifi: firmware stage %d: %llu bytes, %u AMSS segments\n", err, bytes, count);
-	if (err) return EINVAL;
-	wifi_phase = 5;
-	return 0;
-}
-
-/* pudding_wifi.c:1093-1123 wifi_enable_poll_msi: MSI on, aimed at an owned arena word (polled), never at a GIC doorbell. */
-static int
-wifi_enable_poll_msi(struct wifi_dma_state *d)
-{
-	uint32_t cap, data, check;
-	WIFI_STEP("polled MSI");
-	if (!wifi_msi_cap || !d->arena) return ENOTSUP;
-	WIFI_TRY(wifi_rd(W_CFG, wifi_msi_cap, &cap));
-	if ((cap & 255) != 5 || (cap & 1u << 16) || ((cap >> 17) & 7) != 5) return ENOTSUP;
-	unsigned wide = !!(cap & 1u << 23), mask = !!(cap & 1u << 24);
-	unsigned data_off = wifi_msi_cap + (wide ? 12 : 8);
-	unsigned mask_off = wifi_msi_cap + (wide ? 16 : 12);
-	uint32_t address = (uint32_t)(WIFI_IOVA + WIFI_MSI_OFFSET);
-	*(volatile uint32_t *)(d->arena + WIFI_MSI_OFFSET) = 0;
-	__asm__ volatile("dsb sy" ::: "memory");
-	if (mask) WIFI_TRY(wifi_wr(W_CFG, mask_off, 0xffffffffu));
-	WIFI_TRY(wifi_wr(W_CFG, wifi_msi_cap + 4, address));
-	if (wide) WIFI_TRY(wifi_wr(W_CFG, wifi_msi_cap + 8, 0));
-	WIFI_TRY(wifi_rd(W_CFG, data_off, &data));
-	WIFI_TRY(wifi_wr(W_CFG, data_off, data & 0xffff0000u));
-	cap = (cap & ~(7u << 20 | 1u << 26)) | 5u << 20 | 1u << 16;
-	WIFI_TRY(wifi_wr(W_CFG, wifi_msi_cap, cap));
-	WIFI_TRY(wifi_rd(W_CFG, wifi_msi_cap, &check));
-	if (check != cap) return EIO;
-	WIFI_TRY(wifi_rd(W_CFG, wifi_msi_cap + 4, &check));
-	if (check != address) return EIO;
-	if (mask) {
-		WIFI_TRY(wifi_wr(W_CFG, mask_off, 0));
-		WIFI_TRY(wifi_rd(W_CFG, mask_off, &check));
-		if (check) return EIO;
-	}
-	WUJI_LOG("wuji wifi: MSI 32 vectors -> owned IOVA %#x (polled)\n", address);
-	return 0;
-}
-
-/* pudding_wifi.c:1493-1511 wifi_boot_firmware up to the SBL; then the execution environment is watched for 5 s. */
-static int
-wifi_boot_sbl(struct wifi_dma_state *d)
-{
-	WIFI_TRY(wifi_stage_firmware(d));
-	WIFI_TRY(wifi_enable_poll_msi(d));
-	WIFI_STEP("BHI SBL download");
-	d->mhi = (PeachMhiIo){d, wifi_bar_read, wifi_bar_write, wifi_dma_sync, wifi_now, wifi_sleep, wifi_windows[W_BAR].bytes,
-	    WIFI_IOVA, WIFI_DMA_LIMIT - WIFI_IOVA};
-	uint32_t command, session;
-	read_random(&session, sizeof(session));
-	session = (session & 0x3fffffffu) | 1;
-	WIFI_TRY(wifi_rd(W_CFG, 4, &command));
-	WIFI_TRY(wifi_wr(W_CFG, 4, (command & 0xffff) | 6));   /* bus mastering on: the endpoint reads the SBL through SID 0x1401 */
-	int err = peach_mhi_download_sbl(&d->fw, &d->mhi, session);
-	wuji_wifi_stats[5] = (int32_t)d->fw.last_status;
-	WUJI_LOG("wuji wifi: BHI SBL download %d, status %#x (bhi %#x bhie %#x)\n", err, d->fw.last_status, d->fw.bhi, d->fw.bhie);
-	if (err) return EIO;
-	wifi_phase = 6;
-	uint32_t last = ~0u;
-	for (unsigned ms = 0; ms < 5000; ms += 10) {
-		uint32_t ee = 0, status = 0;
-		WIFI_TRY(wifi_bar_read(NULL, d->fw.bhi + 0x28, &ee));
-		WIFI_TRY(wifi_bar_read(NULL, 0x48, &status));
-		if ((ee << 16 | ((status >> 8) & 0xff)) != last) {
-			last = ee << 16 | ((status >> 8) & 0xff);
-			WUJI_LOG("wuji wifi: %u ms after BHI: ee %u MHI state %u status %#x msi word %#x\n", ms, ee, (status >> 8) & 0xff, status,
-			    *(volatile uint32_t *)(d->arena + WIFI_MSI_OFFSET));
-		}
-		wuji_wifi_stats[4] = (int32_t)ee;
-		wuji_wifi_stats[7] = (int32_t)status;
-		IOSleep(10);
-	}
-	return wuji_wifi_stats[4] == 1 ? 0 : ETIMEDOUT;
-}
-
-/* ---- the worker ---- */
+/* ---- the C API (WujiWifi.h) ---- */
 static int
 wifi_milestone1(void)
 {
@@ -1105,68 +1039,168 @@ wifi_milestone1(void)
 	return 0;
 }
 
-static int
-wifi_run(void)
+uint32_t
+wuji_wifi_board_flags(void)
 {
-	struct wifi_dma_state *d = NULL;
-	if ((wifi_flags & WUJI_F_WIFI_FW) && !(wifi_flags & WUJI_F_WIFI_SURVEY)) {
-		/* As pudding_wifi.c:1690-1709: the firmware before power-up, or PBL times out waiting for BHI. */
-		WIFI_STEP("wait for the Data addon");
-		for (unsigned s = 0; native_gpu_addon_stage < 1 && s < 180; s++) IOSleep(1000);
-		d = IOMallocZeroData(sizeof(*d));
-		if (!d) return ENOMEM;
-		d->fw_vp = NULLVP;
-		int err = native_gpu_addon_stage < 1 ? EAGAIN : wifi_fw_open(d);
-		WUJI_LOG("wuji wifi: %s: %d (%llu bytes)\n", wifi_fw_path, err, d->fw_bytes);
-		if (err) {IOFreeData(d, sizeof(*d)); return err;}
+	static int read;
+	if (!read) {
+		static const char f_arg[] WIFI_CONST = "wuji-f";
+		uint32_t f = 0;
+		PE_parse_boot_argn(f_arg, &f, sizeof(f));
+		wifi_flags = f;
+		read = 1;
 	}
-	int err = wifi_milestone1();
-	if (err == ECANCELED) err = 0;
-	if (err || !d) {
-		if (d) {wifi_fw_close(d); IOFreeData(d, sizeof(*d));}
+	return wifi_flags;
+}
+
+int
+wuji_wifi_board_link(void)
+{
+	(void)wuji_wifi_board_flags();
+	WIFI_STEP("start");
+	return wifi_milestone1();
+}
+
+int
+wuji_wifi_board_endpoint(struct wuji_wifi_ep *ep)
+{
+	if (wifi_phase < 3 || wifi_fault || !wifi_va[W_BAR] || !wifi_va[W_CFG] || !wifi_va[W_DBI]) return ENODEV;
+	if (!wifi_msi_cap || !wifi_pcie_cap) return ENOTSUP;   /* sheng findCaps: both */
+	ep->bar = (volatile void *)wifi_va[W_BAR];
+	ep->bar_len = wifi_windows[W_BAR].bytes;
+	ep->cfg = (volatile uint32_t *)wifi_va[W_CFG];
+	ep->dbi = (volatile uint32_t *)wifi_va[W_DBI];
+	ep->device_id = (uint16_t)((uint32_t)wuji_wifi_stats[2] >> 16);
+	ep->msi_cap = (uint16_t)wifi_msi_cap;
+	ep->pcie_cap = (uint16_t)wifi_pcie_cap;
+	return 0;
+}
+
+int
+wuji_wifi_board_dma(unsigned mib, struct wuji_wifi_arena *arena)
+{
+	if (wifi_phase < 3 || wifi_fault) return ENODEV;
+	if (wifi_dmas) return EBUSY;
+	if (mib < WUJI_WIFI_DMA_MIB_MIN) mib = WUJI_WIFI_DMA_MIB_MIN;
+	if (mib > WUJI_WIFI_DMA_MIB_MAX) mib = WUJI_WIFI_DMA_MIB_MAX;
+	struct wifi_dma_state *d = IOMallocZeroData(sizeof(*d));
+	if (!d) return ENOMEM;
+	d->bytes = (size_t)mib << 20;
+	/* Everything handed to the endpoint stays mapped and allocated for the rest of the boot, also on failure (pudding's rule:
+	 * nothing is freed while the endpoint might still master the bus): d is never freed. */
+	wifi_dmas = d;
+	int err = wifi_dma_setup(d);
+	if (err) {
+		wifi_dmas = NULL;
 		return err;
 	}
-	/* Milestone 2 draft. Everything handed to the endpoint stays mapped and allocated for the rest of the boot, also on failure
-	 * (pudding's rule: nothing is freed while the endpoint might still master the bus): d is never freed from here. */
-	wifi_dmas = d;
-	err = wifi_dma_setup(d);
-	if (!err) err = wifi_boot_sbl(d);
-	else wifi_dmas = NULL;
-	wifi_fw_close(d);
-	if (!err) WUJI_LOG("wuji wifi: milestone 2a PASS: Peach in SBL\n");
-	return err;
+	arena->va = (uint8_t *)d->arena;
+	arena->iova = WUJI_WIFI_IOVA;
+	arena->bytes = d->bytes;
+	arena->bank = d->bank;
+	arena->slot = d->slot;
+	arena->ranges = d->ranges;
+	return 0;
 }
 
-static void
-wifi_thread(void *unused, wait_result_t result)
+int
+wuji_wifi_board_master(int on)
 {
-	(void)unused; (void)result;
-	/* TouchProbe.cpp's thread votes L4B_E0 through the same RSC TCSes and writes SMRs (20 s after its start): let it finish. */
-	IOSleep(25000);
-	unsigned touch = 0;
-	static const char touch_arg[] WIFI_CONST = "wuji-touch";
-	PE_parse_boot_argn(touch_arg, &touch, sizeof(touch));
-	/* Its step 2 never returns while touch works (touchLoop): [4] (detect tries) is set after its RPMh vote and SMR writes. */
-	for (unsigned s = 0; touch == 2 && wuji_touch_stats[0] >= 0 && wuji_touch_stats[0] < 4 && !wuji_touch_stats[4] && s < 60; s++)
-		IOSleep(1000);
-	WIFI_STEP("start");
-	WUJI_LOG("wuji wifi: start, wuji-f %#x (touch state %d)\n", wifi_flags, wuji_touch_stats[0]);
-	int err = wifi_run();
+	uint32_t value, check;
+	WIFI_STEP("endpoint bus master");
+	if (on && (!wifi_dmas || !wifi_dmas->context_offset)) return EPERM;   /* never before the own context is attached */
+	WIFI_TRY(wifi_rd(W_CFG, 4, &value));
+	value = (value & 0xfffbu) | 2u | (on ? 4u : 0u);
+	WIFI_TRY(wifi_wr(W_CFG, 4, value));
+	WIFI_TRY(wifi_rd(W_CFG, 4, &check));
+	if ((check & 0x406u) != (value & 0x406u)) return EIO;
+	if (on) wifi_phase = 5;
+	WUJI_LOG("wuji wifi: endpoint command %#x (bus master %u)\n", check & 0xffffu, on ? 1u : 0u);
+	return 0;
+}
+
+/* sheng WifiProbe.cpp pCfgRead/pCfgWrite on wifi_access (32-bit window accesses, the fault latch): bit 31 = relative to the PCI
+ * Express capability, sizes 1/2/4 at natural alignment inside the 4 KiB configuration space. */
+static int
+wifi_cfg_offset(int off, int size, uint32_t *at)
+{
+	uint32_t o = (uint32_t)off;
+	if (o & 0x80000000u) {
+		if (!wifi_pcie_cap) return EINVAL;
+		o = wifi_pcie_cap + (o & 0x7fffffffu);
+	}
+	if ((size != 1 && size != 2 && size != 4) || (o & (uint32_t)(size - 1)) || o > 0x1000u - (uint32_t)size) return EINVAL;
+	*at = o;
+	return 0;
+}
+
+int
+wuji_wifi_board_cfg_read(int off, int size, uint32_t *v)
+{
+	uint32_t o, w = ~0u;
+	*v = ~0u;
+	WIFI_TRY(wifi_cfg_offset(off, size, &o));
+	WIFI_TRY(wifi_rd(W_CFG, o & ~3u, &w));
+	*v = size == 4 ? w : size == 2 ? (w >> ((o & 2) * 8)) & 0xffffu : (w >> ((o & 3) * 8)) & 0xffu;
+	return 0;
+}
+
+int
+wuji_wifi_board_cfg_write(int off, int size, uint32_t v)
+{
+	uint32_t o, w;
+	WIFI_TRY(wifi_cfg_offset(off, size, &o));
+	if (size == 4) return wifi_wr(W_CFG, o, v);
+	unsigned shift = (o & (size == 2 ? 2u : 3u)) * 8;
+	uint32_t mask = (size == 2 ? 0xffffu : 0xffu) << shift;
+	WIFI_TRY(wifi_rd(W_CFG, o & ~3u, &w));
+	return wifi_wr(W_CFG, o & ~3u, (w & ~mask) | ((v << shift) & mask));
+}
+
+/* Ath12kWifi reads and writes BAR0 directly (nw_board->bar), past wifi_bar_gate: the probe runs this from its poll, rate-limited.
+ * Own context still clean, link up, and when the endpoint answers but its core reset cleared BAR0 or the command register, they
+ * are written back (sheng WifiProbe.cpp:538-546 linkRecover); then the whole gate. A failure here latches wifi_fault. */
+int
+wuji_wifi_board_health(void)
+{
+	uint32_t ltssm, elbi, link, id, cmd, bar0, bar1;
+	if (wifi_fault) return EIO;
+	WIFI_TRY(wifi_dma_health());
+	WIFI_TRY(wifi_link_ok(&ltssm, &elbi, &link, 500));
+	WIFI_TRY(wifi_rd(W_CFG, 0, &id));
+	WIFI_TRY(wifi_rd(W_CFG, 4, &cmd));
+	WIFI_TRY(wifi_rd(W_CFG, 0x10, &bar0));
+	WIFI_TRY(wifi_rd(W_CFG, 0x14, &bar1));
+	uint32_t want = wifi_phase >= 5 ? 6u : 2u;
+	if (id == 0x110e17cbu && cmd != ~0u && ((bar0 & ~15u) != 0x40400000u || bar1 || (cmd & 6u) != want)) {
+		WIFI_TRY(wifi_wr(W_CFG, 0x10, 0x40400000u | (bar0 & 15u)));
+		WIFI_TRY(wifi_wr(W_CFG, 0x14, 0));
+		WIFI_TRY(wifi_wr(W_CFG, 4, (cmd & 0xfff8u) | want));
+		if (++wifi_restored <= 4 || !(wifi_restored & 63))
+			WUJI_LOG("wuji wifi: endpoint BAR0 %#x/%#x command %#x after a reset: restored (%u)\n", bar0, bar1, cmd, wifi_restored);
+	}
+	return wifi_bar_gate();
+}
+
+int
+wuji_wifi_board_fault(uint32_t out[10])
+{
+	struct wifi_dma_state *d = wifi_dmas;
+	if (!d || !d->context_offset || !wifi_va[W_SMMU]) return 0;
+	/* Raw reads: this also runs after the fault latch has closed wifi_access. */
+	volatile uint32_t *g = (volatile uint32_t *)wifi_va[W_SMMU];
+	volatile uint32_t *cb = (volatile uint32_t *)(wifi_va[W_SMMU] + d->context_offset);
+	out[0] = g[0x48 / 4]; out[1] = g[0x50 / 4];
+	out[2] = cb[0x58 / 4]; out[3] = cb[0x60 / 4]; out[4] = cb[0x64 / 4]; out[5] = cb[0x68 / 4];
+	out[6] = cb[0]; out[7] = cb[0x30 / 4]; out[8] = cb[0x20 / 4]; out[9] = g[(d->gr1 + 4 * d->bank) / 4];
+	return 1;
+}
+
+void
+wuji_wifi_board_done(int err)
+{
 	wuji_wifi_stats[1] = err;
 	wuji_wifi_stats[0] = err ? -(int32_t)wifi_phase - 1 : (int32_t)wifi_phase;
-	if (err) WUJI_LOG("wuji wifi: stopped in %s (phase %u): %d\n", wifi_step, wifi_phase, err);
-	thread_terminate(current_thread());
-}
-
-/* Called once from LegacyDisplayProbe.cpp native_legacy_display_late_probe, after wuji_battery_start(). Returns at once. */
-void
-wuji_wifi_start(void)
-{
-	uint32_t f = 0;
-	static const char f_arg[] WIFI_CONST = "wuji-f";
-	PE_parse_boot_argn(f_arg, &f, sizeof(f));
-	if (!(f & WUJI_F_WIFI) || wifi_flags) return;
-	wifi_flags = f;
-	thread_t thread;
-	if (kernel_thread_start(wifi_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+	if (err && wifi_step) WUJI_LOG("wuji wifi: stopped in %s (phase %u): %d\n", wifi_step, wifi_phase, err);
+	else if (err) WUJI_LOG("wuji wifi: stopped before the board started (phase %u): %d\n", wifi_phase, err);
 }

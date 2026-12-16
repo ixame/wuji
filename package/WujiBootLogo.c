@@ -43,7 +43,7 @@ wuji_boot_logo_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __un
 static void
 wuji_boot_logo_attach(void)
 {
-	int text = 1;
+	int text = 0;   /* the boot logo is the default; wuji-console-text=1 brings the -v text back */
 	(void)PE_parse_boot_argn("wuji-console-text", &text, sizeof(text));
 	if (text != 0) {
 		return;

@@ -729,11 +729,30 @@ input_objects += [OUT / 'WujiBtCore.o', OUT / 'QcaBtFirmware.o', OUT / 'WujiBt.o
 # UniXNU-sheng's touch core (NvtTouchCore.c) on the GT9976N grid: TouchProbe.cpp's fingers.
 compile_c(ROOT / 'kits/wuji/WujiTouchCore.c', OUT / 'WujiTouchCore.o')
 input_objects.append(OUT / 'WujiTouchCore.o')
-# Wi-Fi (kits/wuji/WujiWifi.c, wuji-f 0x2): UniXNU-pudding pudding_wifi.c's PCIe0 + WCN7860 bring-up; WujiWifiMhiFirmware.c is its
-# PeachMhiFirmware.c. bsd recipe for the firmware file reads. ArmSmmu4K comes with the GPU objects, else it is built here.
+# Wi-Fi the official way (UniXNU docs/zh/porting/network.md; UniXNU-sheng build-gop-legacy-display-27.py:524-546,569-570): the
+# Ath12kWifi component (board.toml [components], pinned 1846d2d in feeds.toml) with wuji's patches (patches/Ath12kWifi: WCN7860 Peach
+# v2 17cb:110e), the board's nw_abi callbacks (kits/wuji/WujiWifiProbe.cpp, sheng WifiProbe.cpp's shape) over the PCIe0/SMMU hardware
+# layer (kits/wuji/WujiWifi.c, bsd recipe), and sheng's WifiNet.cpp verbatim, whose classes register late (WujiWifiProbe.cpp runs its
+# initializer). wuji-f 0x2 survey/link, 0x2|0x20000 the stack. WifiFirmware.c is built by the source-storage recipe, not here.
+# ArmSmmu4K comes with the GPU objects, else it is built below.
+DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT)
+WIFI = Path(os.environ.get('ATH12K_WIFI_DIR') or
+            (ROOT / 'drivers/Ath12kWifi' if (ROOT / 'drivers/Ath12kWifi').is_dir() else DEVICE / 'drivers/Ath12kWifi'))
+require((WIFI / 'include/nw_abi.h').exists(), 'Ath12kWifi module directory (board.toml [components] Ath12kWifi)')
+WIFI_PATCHES = next((p for p in (ROOT / 'patches/Ath12kWifi', (ROOT / 'kits/wuji').resolve().parent / 'patches/Ath12kWifi')
+                     if (p / 'series').is_file()), None)
+require(WIFI_PATCHES, 'patches/Ath12kWifi (WCN7860 support)')
 compile_c(ROOT / 'kits/wuji/WujiWifi.c', OUT / 'WujiWifi.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
-compile_c(ROOT / 'kits/wuji/WujiWifiMhiFirmware.c', OUT / 'WujiWifiMhiFirmware.o')
-input_objects += [OUT / 'WujiWifi.o', OUT / 'WujiWifiMhiFirmware.o']
+compile_cpp(ROOT / 'kits/wuji/WujiWifiProbe.cpp', OUT / 'WujiWifiProbe.o', ('-I', str(WIFI / 'include'), '-I', str(ROOT / 'kits/wuji')))
+compile_cpp(ROOT / 'kits/wuji/WifiNet.cpp', OUT / 'WifiNet.o', ('-I', str(WIFI / 'include')))
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp',
+     OUT / 'WifiNet.o', OUT / 'WifiNet.late.o'])
+# The component's first build fetches nothing new (deps are locked) but prepares and compiles 128 sources: no 300 s limit here.
+wifi_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(
+    ['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(WIFI), str(OUT / 'ath12k-wifi'), '--patches', str(WIFI_PATCHES)],
+    text=True).splitlines() if line.startswith('OBJ ')]
+require(len(wifi_objects) > 100, 'Ath12kWifi objects')
+input_objects += [OUT / 'WujiWifi.o', OUT / 'WujiWifiProbe.o', OUT / 'WifiNet.late.o', *wifi_objects]
 if not gpu_objects:
     for p in sorted((ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c')):
         compile_c(p, OUT / (p.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json',
@@ -875,6 +894,8 @@ sources = [
     aes_source, ROOT / 'drivers/SoftwareAES/OriginalAESABI.h', aes_probe, aes_fixture,
     hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', ROOT / 'kits/wuji/WujiTouchCore.c', ROOT / 'kits/wuji/WujiBacklight.cpp',
     ROOT / 'kits/wuji/WujiDisplayStandby.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
+    ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',
+    WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={source_name(p): sha(p) for p in sources},

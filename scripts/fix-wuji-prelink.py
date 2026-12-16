@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Post-prelink fixup for iPadOS 27.0.1 (24A446) on wuji:
 1. com.apple.security.sandbox: remap 1 unmapped GOT slot -> _thread_tid
-2. com.apple.filesystems.tmpfs: remap 11 mis-bound vnop_*_desc slots -> new kernel _vnop_*_desc
+2. com.apple.filesystems.tmpfs (when it is prelinked; board.toml no longer selects it): remap 11 mis-bound vnop_*_desc slots -> new
+   kernel _vnop_*_desc
 3. com.apple.filesystems.apfs (prelinked for UniXNU's source storage, 0036): the same 6 descriptors, 28 slots, and
    the same unmapped GOT slot as sandbox -> _thread_tid
 """
@@ -89,6 +90,7 @@ def patch_kernel(km: Path):
     apfs_vnop_slots = 0
     apfs_tid_slots = 0
     apfs_present = any(name == "com.apple.filesystems.apfs" for name, _, _ in entries)
+    tmpfs_present = any(name == "com.apple.filesystems.tmpfs" for name, _, _ in entries)
 
     for name, _, eoff in entries:
         if name in ("com.apple.security.sandbox", "com.apple.filesystems.apfs"):
@@ -123,7 +125,7 @@ def patch_kernel(km: Path):
     print(f"fix-wuji-prelink: sandbox_slots={sandbox_slots} tmpfs_vnop_slots={tmpfs_vnop_slots} apfs_vnop_slots={apfs_vnop_slots}")
     if sandbox_slots != 1:
         raise RuntimeError(f"Expected 1 sandbox slot, patched {sandbox_slots}")
-    if tmpfs_vnop_slots != 11:
+    if tmpfs_present and tmpfs_vnop_slots != 11:
         raise RuntimeError(f"Expected 11 tmpfs vnop slots, patched {tmpfs_vnop_slots}")
     if apfs_present and apfs_tid_slots != 1:
         raise RuntimeError(f"Expected 1 apfs thread_tid slot, patched {apfs_tid_slots}")

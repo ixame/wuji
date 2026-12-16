@@ -56,6 +56,8 @@ arm64-sleep-hook.patch
 0058-wuji-mgcache-reset.patch
 0059-wuji-backboardd-physical-backlight.patch
 0060-wuji-exit-fault-info.patch
+0062-sheng-wifi-launchd-cache.patch
+0063-sheng-wifi-association-event.patch
 0065-wuji-getfsstat-real-union-fsid.patch
 0066-wuji-dataprotect-create-class.patch
 0067-wuji-jetsam-footprint-ledger.patch

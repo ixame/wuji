@@ -92,11 +92,12 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_lut, CTLTYPE_OPAQUE | CTLFLAG_RD | C
 // The WiFi module's last 512 lines (WifiProbe.cpp), oldest first, each "<ms since its first line> <level> <text>"; ENOENT before the
 // first. The board log keeps only the lines each 2 s slot had room for. Read with `sysctl -n kern.unixnu_wifi_log`.
 #include "WifiLogExport.h"
-extern char native_wifi_text[512][SHENG_WIFI_LOG_LINE] __attribute__((weak_import));
+// wuji: the ring is on the heap (WujiWifiProbe.cpp), so the symbol is a pointer to its 512 lines.
+extern char (*native_wifi_text)[SHENG_WIFI_LOG_LINE] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_text_n __attribute__((weak_import));
 static int unixnu_wifi_log SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  if (!&native_wifi_text || !&native_wifi_text_n) return ENOENT;
+  if (!&native_wifi_text || !&native_wifi_text_n || !native_wifi_text) return ENOENT;
   const uint32_t written = native_wifi_text_n;
   if (!written) return ENOENT;
   const size_t capacity = 512 * SHENG_WIFI_LOG_LINE;

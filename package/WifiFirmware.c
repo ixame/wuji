@@ -16,9 +16,16 @@ extern volatile int native_gpu_addon_stage;
  * Successful ownership is transferred to its boot-lifetime firmware cache. */
 int sheng_wifi_firmware_read(const char *name, uint8_t **data, size_t *size) {
   *data = NULL; *size = 0;
-  /* join.txt: the unattended-test network file, present only in a build made with UNIXNU_WIFI_JOIN and read only with wifi-aj=1. */
-  if (strcmp(name, "amss.bin") && strcmp(name, "amss2.bin") &&
-      strcmp(name, "m3.bin") && strcmp(name, "board-2.bin") && strcmp(name, "join.txt")) return ENOENT;
+  /* join.txt: the unattended-test network file, present only in a build made with UNIXNU_WIFI_JOIN and read only with wifi-aj=1.
+   * wuji: the Peach v2 files Android loads (amss20.bin, bdwlan.elf or bdwlan.eXX, regdb.bin, qdss_trace_config_v2.cfg, the factory
+   * wlan_mac.bin) and the two pudding/ath12k download over QMI (phy_ucode20.elf as M3, aux_ucode20.elf as AUX). */
+  static const char *const allowed[] = {"amss20.bin", "phy_ucode20.elf", "aux_ucode20.elf", "bdwlan.elf", "regdb.bin",
+                                        "qdss_trace_config_v2.cfg", "wlan_mac.bin", "join.txt"};
+  int known = 0;
+  for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]) && !known; i++) known = !strcmp(name, allowed[i]);
+  #define WIFI_HEX(c) (((c) >= '0' && (c) <= '9') || ((c) >= 'a' && (c) <= 'f') || ((c) >= 'A' && (c) <= 'F'))
+  if (!known && !(strlen(name) == 10 && !strncmp(name, "bdwlan.e", 8) && WIFI_HEX(name[8]) && WIFI_HEX(name[9]))) return ENOENT;
+  #undef WIFI_HEX
   if (native_gpu_addon_stage < 1) return EAGAIN;
   char path[160]; snprintf(path, sizeof(path), "%s/%s", SHENG_WIFI_FIRMWARE_ROOT, name);
   vfs_context_t ctx = vfs_context_kernel(); vnode_t vp = NULL;

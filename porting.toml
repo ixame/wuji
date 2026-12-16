@@ -377,39 +377,51 @@ evidence = [
 [[area]]
 id = "network"
 status = "implemented"
-components = []
-paths = ["package/*Wifi*", "patches/**/*wifi*", "firmware/peach/**"]
+components = ["Ath12kWifi"]
+paths = ["package/*Wifi*", "patches/**/*wifi*", "patches/Ath12kWifi/*", "firmware/peach/**", "scripts/build-ath12k-wifi.py", "scripts/stage-wifi-firmware.py", "scripts/build-wifi-userspace.py", "scripts/stage-wifi-runtime.py"]
 inputs = [
-  "Qualcomm WCN7860 Peach v2 Wi-Fi/Bluetooth combo (PCI 17cb:110e; Android cnss-peach supported-ids 0x110e) on PCIe0, pcie@1c00000 (parf 0x1c00000, dm_core 0x4_0000_0000, MEM32 0x40300000 + 0x3d00000); iommu-map RID 0x100 -> apps SMMU SID 0x1401; msi-map to gic_its.",
+  "Qualcomm WCN7860 Peach v2 Wi-Fi/Bluetooth combo (PCI 17cb:110e; Android cnss-peach supported-ids 0x110e) on PCIe0, pcie@1c00000 (parf 0x1c00000, dm_core 0x4_0000_0000, MEM32 0x40300000 + 0x3d00000); iommu-map RID 0x100 -> apps SMMU SID 0x1401; msi0 = GIC SPI 141, msi-map to gic_its.",
   "Board wiring from wuji's Android devicetree, equal to UniXNU-pudding's Xiaomi 17 (same SM8850 + WCN7860): WLAN_EN TLMM 16, sw-ctrl 18, wlan-sw-ctrl 19, host-sol 204, dev-sol 205, PERST 102, CLKREQ 103, WAKE 104; rails on apps RSC DRV 2: L3G_E0, L3K_E1, L2G_E0, S2J_E1, S8F_E0, S7F_E0, S1J_E1.",
-  "Firmware in the cnss layout from the tablet's /vendor/firmware_mnt/image/peach (proprietary-files.txt Wi-Fi section): amss20.bin, phy_ucode20.elf, aux_ucode20.elf, bdwlan.elf and 72 bdwlan.eXX board files, regdb.bin, Data20.msc, qdss configs. Not in linux-firmware. The factory wlan_mac.bin (peach_v2) is the device identity and is never listed or staged.",
+  "Firmware in the cnss layout from the tablet's /vendor/firmware_mnt/image/peach (firmware/peach/manifest.json, proprietary-files.txt Wi-Fi section): amss20.bin, phy_ucode20.elf, aux_ucode20.elf, bdwlan.elf and 72 bdwlan.eXX board files, regdb.bin, Data20.msc, qdss configs. Not in linux-firmware. The factory wlan_mac.bin (peach_v2) is the device identity and is never listed or staged.",
 ]
 configuration = [
-  "No network component is selected on align/official. package/WujiWifi.c (UniXNU-pudding pudding_wifi.c sequence, GPL-2.0-only) runs the milestones behind wuji-f 0x2; 0x10000 stops before the first write, 0x20000 adds the own SMMU context, the SBL download and polled MSI.",
-  "amss20.bin is served from the Data addon at /private/var/ngpu/firmware/qcom/peach/amss20.bin (staged by hand into the addon so far).",
+  "Ath12kWifi pinned at 1846d2d (feeds.toml) with patches/Ath12kWifi (WCN7860 definition from the official SoC tree xlie-linux 738c22f), built -Os by scripts/build-ath12k-wifi.py.",
+  "Board: package/WujiWifiProbe.cpp (nw_abi callbacks, sheng WifiProbe.cpp shape) over package/WujiWifi.c (UniXNU-pudding pudding_wifi.c sequence, GPL-2.0-only: power, PCIe0, own SMMU context on the catalog ArmSmmu4K kit, DMA arena from single pages); network side: UniXNU-sheng WifiNet.cpp verbatim; /arm-io/wlan from dts/wuji.dts.",
+  "Gate: wuji-f 0x2 (survey/link) and 0x20000 (the Ath12kWifi stack); 0x10000 stops before the first write. Started from the staged feature thread of package/LegacyDisplayProbe.cpp through wuji_wifi_probe.",
+  "Userspace (sheng/aston payload.runtime wifi_tool, wifi_launchd_cache, wifi_bin_prefix = wifi-bin), staged by hand until the board adopts payload.runtime: scripts/stage-wifi-runtime.py runs scripts/build-wifi-userspace.py (sheng verbatim without the WCN7850 firmware download), merges org.unixnu.wifi.supplicant into the 24A446 launchd cache with build-boot-runtime.py merge_launchd_cache/sign_launchd_cache, adds wifi-bin, etc/wifi, daemons and xpc with addon-add-dir.py and appends the two CDHashes with trust-append-module.py; the result is passed as WUJI_GPU_ADDON (combined with the GPU, Peach and Bluetooth firmware). Patch 0062 mounts /private/var/ngpu/xpc and /private/var/ngpu/wifi-bin.",
+  "no-lc=1, as sheng and aston: the owner-trusted supplicant passes AMFI launch constraints.",
 ]
 procedure = [
-  "Boot with wuji-f 0x2 (milestone 1) and 0x20002 (milestone 2a) and read the wuji wifi: lines; Bluetooth (0x80) must stay off while Wi-Fi runs until one WCN power owner exists.",
+  "Power, PCIe0 link and BAR0 (milestone 1), BHI and the own SMMU context (milestone 2a) on WujiWifi.c; then the official stack: MHI, QMI, firmware ready, scan. Bluetooth (0x80) stays off while Wi-Fi runs until one WCN power owner exists.",
 ]
 findings = [
-  "Observed on the device (apfs-110, wuji-f 0x10280eb): rails on, WLAN_EN high; PCIe Gen3 x2, PARF LTSSM 0x111; bus 1 device 0: vendor 0x17cb device 0x110e; BAR0 0x40400000; BHI ee 0 (PBL); milestone 1 PASS: WCN7860 0x110e17cb on PCIe0. Then SID 0x1401 -> bank 79 slot 9 ASID 1, IOVA 0x20000000/0x920000 at pa 0x912238000; firmware stage 0: 7471168 bytes, 14 AMSS segments; BHI SBL download 0; 20 ms after BHI: ee 1 MHI state 1; milestone 2a PASS: Peach in SBL.",
-  "apfs-111 (every feature on, Wi-Fi at about 145 s): milestone 1 passed again, then stopped in own SMMU context for SID 0x1401 (phase 3): 12. The 9.1 MiB physically contiguous arena failed: vm_page_find_contiguous(num=2336) scanned 1199434 pages and found none with 456122 pages wired. This is fragmentation late in boot, not an address limit; the context's translation makes physical contiguity unnecessary.",
-  "apfs-112 (f4c38b8, wuji-f 0x000a1) did not run Wi-Fi: Bluetooth was tested alone (see bluetooth).",
-  "Core decision (official-vs-ours review of 2026-12-16): the target is the official Ath12kWifi with a WCN7860 hw entry (Linux xlie-linux wifi7 hw.c wcn7860 hw2.0: fw.dir WCN7860/hw2.0, m3_loader driver, download_aux_ucode, qcc2072_ops) carried as a patch and upstreamed; the board fw_get maps amss/m3/aux_ucode/board names to the cnss files (phy_ucode20.elf as m3 is a hypothesis; board-2.bin is built from the bdwlan files as sheng's make-wifi-fw.py does). Go/no-go is one boot reaching QMI WLFW firmware ready and calibration; otherwise the UniXNU-pudding u0er Peach core behind an nw_abi adapter, which reached FW_INIT_DONE, CAL_DONE and passive scans on the same SoC but no association.",
-  "wuji's polled RPMh completion (CMD_STATUS issued+completed, 100 ms bound) is kept over sheng's fixed TCS: wuji's apps RSC DRV 2 has three active TCSs shared by Wi-Fi, Bluetooth, touch, audio, SOCCP start and GPU, and the poll is proven on every Wi-Fi and touch vote; the missing part is one lock around pick, write and wait.",
+  "Observed on the device (apfs-110, wuji-f 0x10280eb): rails on, WLAN_EN high; PCIe Gen3 x2, PARF LTSSM 0x111; bus 1 device 0: vendor 0x17cb device 0x110e; BAR0 0x40400000; BHI ee 0 (PBL); milestone 1 PASS. Then SID 0x1401 -> bank 79 slot 9 ASID 1; BHI SBL download 0; milestone 2a PASS: Peach in SBL.",
+  "apfs-111 (every feature on, Wi-Fi at about 145 s): the 9.1 MiB physically contiguous arena failed (vm_page_find_contiguous(num=2336) found none with 456122 pages wired): fragmentation late in boot. The arena is now built from single pages mapped through the own context.",
+  "Core decision (official-vs-ours review of 2026-12-16): the official Ath12kWifi with a WCN7860 hw entry carried as a patch, over UniXNU-pudding's Peach core.",
+  "wuji's polled RPMh completion (CMD_STATUS issued+completed, 100 ms bound) is kept over sheng's fixed TCS: wuji's apps RSC DRV 2 has three active TCSs shared by Wi-Fi, Bluetooth, touch, audio, SOCCP start and GPU; the missing part is one lock around pick, write and wait.",
+  "The official stack is built and linked (128 objects, check-mainline-link and check-ath12k-exports pass).",
+  "apfs-114 (e5db09a): firmware ready, WMI up, en0 up for wifid; wifid read caps/power/country but never scanned (no UI client, no known network) and no supplicant held the control channel.",
+  "apfs-117 (0894c3a, with the supplicant userspace and no-lc=1): control owner up, then auto join rounds saw 25 and up to 48 networks; 600 s clean.",
+  "The merge of align/official and wifi/official (Bluetooth, standby, GPU interrupt, 120 Hz, GeniI2c with Wi-Fi) is built but not yet booted.",
 ]
 completion = ["The interface associates and transfers packets."]
 limits = [
-  "Only milestones 1 and 2a (link, BAR0, SBL) pass; MHI, QMI WLFW, AMSS, scan and the OS interface are not running.",
-  "The DMA arena is one 9.1 MiB physically contiguous allocation that fails late in a loaded boot (apfs-111).",
+  "MSI delivery on SPI 141 through Gunyah is unproven (the probe falls back to polling; PCIe0 MSIs go to the GIC ITS).",
+  "The mainline runtime scans only through the supplicant: nw_wifi_scan queues NW_CONTROL_SCAN_REQUEST, which needs a control owner.",
+  "wifid scans only for interactive clients (Settings > Wi-Fi, Control Center, Setup) or auto-join candidates; an unattended boot with no known network never scans.",
+  "The system cannot save the network password (network.md): every reboot needs a manual join.",
+  "aonsensed respawns every 10 s and reads CARD_CAPABILITIES each time (separate issue).",
   "Wi-Fi and Bluetooth vote the same WCN rails and RF clock under separate code paths; they are not run together.",
+  "Data persists (data-persist=2) and the addon install only writes files, never deletes: once an image with the userspace layer boots, /private/var/ngpu/xpc (launchd cache + detached signature) and wifi-bin stay on Data. Every later image carrying patch 0062 must therefore carry the same layer, or at least the cache CDHash in its owner trust (the merge is deterministic, so a rebuild from the same OS gives the same cache hash); booting an older 0062 image with addon3/addon4 trust (for example the apfs-114 image) would mount a cache whose signature is not trusted. Images without 0062 do not mount xpc and are unaffected.",
 ]
 next_action = [
-  "Allocate the Wi-Fi arena early or from a page list mapped through the own context, then bring up Ath12kWifi with the WCN7860 entry to firmware ready (one boot decides the core).",
+  "Boot the merged image (wuji-f 0x26002f): Wi-Fi scans as apfs-117 with standby, 120 Hz and audio look on; then join a network by hand in Settings > Wi-Fi.",
 ]
 evidence = [
-  { kind = "source", reference = "package/WujiWifi.c", result = "WCN7860 power, PCIe0 link, BAR0, own SMMU context and BHI SBL download (milestones 1 and 2a)." },
+  { kind = "source", reference = "package/WujiWifi.c", result = "WCN7860 power, PCIe0 link, BAR0, own SMMU context and the DMA arena from single pages." },
+  { kind = "source", reference = "package/WujiWifiProbe.cpp", result = "nw_abi board callbacks for Ath12kWifi." },
   { kind = "source", reference = "package/WujiWifiPcieData.h", result = "PCIe0 PHY, state-manager and branch sequences from the Android devicetree." },
+  { kind = "source", reference = "patches/Ath12kWifi/series", result = "WCN7860 Peach support patches for the official component." },
   { kind = "source", reference = "proprietary-files.txt", result = "Wi-Fi firmware paths and SHA-256 digests." },
 ]
 
