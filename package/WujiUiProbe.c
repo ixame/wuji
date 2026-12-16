@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * wuji: read-only census for the two userspace UI bugs (scratchpad feat-ui-fixes.md). Gated on wuji-f bit WUJI_F_UIPROBE;
- * with the bit clear wuji_ui_probe_start() returns at once and nothing else in this file runs.
+ * with the bit clear only the "/" device id check (uip_root_fsids, a few lines at 150 s) runs.
  *
  * DockFolderViewService dies in +[FILocalStorageNode sharedNodeWithDomain:] (DesktopServicesPriv+0x2e3dc, far 0x10) because
  * LocalStorageURL() -> FPCopyLocalStorageDirectoryLocation() returned nil. In 24A446 that function asks containermanagerd for
@@ -22,6 +22,13 @@
  * uip_volume() therefore logs, for "/", "/private/var" and the LocalStorage path, what DesktopServices builds the boot volume
  * from: the mount (type, on, from, flags, kernel flags, fsid, the covered mount), the object ID, the format capabilities and
  * the round trip a file reference URL takes (vnode_getfromid + build_path, i.e. fsgetpath).
+ *
+ * That census reads vfs_statfs(), the kernel's own fsid, and so missed what user space gets: native-union-statfs-fsid reports
+ * the union on "/" with the root volume's fsid in statfs64 and getfsstat64, while stat gives "/" the union's device id, so no
+ * getmntinfo entry had it and CoreServicesInternal (_MountInfoPrepare) could not find the volume of "/". 0065 lists every
+ * mount under its own fsid in getfsstat64. uip_root_fsids() logs, on every boot, the mounts on "/" with the fsid getfsstat64
+ * lists (mnt_vfsstat.f_fsid with 0065) and the one statfs64 reports (vfs_get_statfs64), and how many of each match the
+ * device id stat gives "/" (va_fsid, vn_stat's st_dev). Healthy: "listed 1".
  *
  * Reuse: the file read is UniXNU-sheng's reader (package/WifiFirmware.c sheng_wifi_firmware_read: vnode_open + vn_rdwr with
  * IO_NOAUTH under vfs_context_kernel()); the directory walk is VNOP_READDIR as bsd/vfs/vfs_syscalls.c getdirentries_common
@@ -86,6 +93,7 @@ struct uip_scratch {
     char path[UIP_PATH_MAX];
     char dirbuf[UIP_DIRBUF];
     char meta[UIP_META_MAX];
+    struct statfs64 sfs64;
 };
 
 static int uip_exists(const char *path, vfs_context_t ctx) {
@@ -237,29 +245,76 @@ static void uip_personas(void) {
     }
 }
 
-static void uip_census(unsigned seconds) {
+struct uip_fsid_walk {
+    struct uip_scratch *s;
+    int32_t dev;        /* device id stat gives "/" */
+    unsigned listed;    /* mounts whose own fsid (getfsstat64 with 0065) is dev */
+    unsigned statfs;    /* mounts whose statfs64 fsid (getfsstat64 before 0065) is dev */
+};
+
+static int uip_fsid_mount(mount_t mp, void *arg) {
+    struct uip_fsid_walk *w = (struct uip_fsid_walk *)arg;
+    struct vfsstatfs *sfs = vfs_statfs(mp);
+    vfs_get_statfs64(mp, &w->s->sfs64);
+    int32_t own = sfs->f_fsid.val[0], reported = w->s->sfs64.f_fsid.val[0];
+    if (own == w->dev) w->listed++;
+    if (reported == w->dev) w->statfs++;
+    if (sfs->f_mntonname[0] == '/' && sfs->f_mntonname[1] == 0)
+        WUJI_LOG("wuji-ui: fsid / from %s: getfsstat 0x%x statfs 0x%x union %d\n", sfs->f_mntfromname, own, reported,
+            (mp->mnt_flag & MNT_UNION) != 0);
+    return VFS_RETURNED;
+}
+
+/* The device id of "/" against the fsids user space sees for the mounts (see the header; CoreServices needs exactly one). */
+static void uip_root_fsids(struct uip_scratch *s, vfs_context_t ctx) {
+    vnode_t vp = NULLVP;
+    int error = vnode_lookup(kVolumes, 0, &vp, ctx);   /* kVolumes' first entry is "/" */
+    if (!error) {
+        VATTR_INIT(&s->va);
+        VATTR_WANTED(&s->va, va_fsid);
+        error = vnode_getattr(vp, &s->va, ctx);
+        if (!error && !VATTR_IS_SUPPORTED(&s->va, va_fsid)) error = ENOTSUP;
+        vnode_put(vp);
+    }
+    if (error) {
+        WUJI_LOG("wuji-ui: fsid / stat %d\n", error);
+        return;
+    }
+    struct uip_fsid_walk w = { s, (int32_t)s->va.va_fsid, 0, 0 };
+    vfs_iterate(0, uip_fsid_mount, &w);
+    WUJI_LOG("wuji-ui: fsid / st_dev 0x%x: listed %u (statfs64 view %u)\n", w.dev, w.listed, w.statfs);
+}
+
+static void uip_census(unsigned seconds, int full) {
     struct uip_scratch *s = (struct uip_scratch *)IOMallocZeroData(sizeof(*s));
     if (!s) return;
     vfs_context_t ctx = vfs_context_kernel();
-    WUJI_LOG("wuji-ui: census at %u s (data stage %d)\n", seconds, native_owner_data_stage);
-    for (const char *p = kPresence; *p; p += strlen(p) + 1)
-        WUJI_LOG("wuji-ui: %s -> %d\n", p, uip_exists(p, ctx));
-    for (const char *p = kVolumes; *p; p += strlen(p) + 1)
-        uip_volume(p, s, ctx);
-    uip_scan_app_groups(s, ctx);
-    uip_personas();
+    uip_root_fsids(s, ctx);
+    if (full) {
+        WUJI_LOG("wuji-ui: census at %u s (data stage %d)\n", seconds, native_owner_data_stage);
+        for (const char *p = kPresence; *p; p += strlen(p) + 1)
+            WUJI_LOG("wuji-ui: %s -> %d\n", p, uip_exists(p, ctx));
+        for (const char *p = kVolumes; *p; p += strlen(p) + 1)
+            uip_volume(p, s, ctx);
+        uip_scan_app_groups(s, ctx);
+        uip_personas();
+    }
     IOFreeData(s, sizeof(*s));
 }
 
-static void uip_worker(void *arg __unused, wait_result_t wr __unused) {
+/* ARG is non-NULL for the full census (wuji-f WUJI_F_UIPROBE); otherwise only the "/" fsid check runs, once. */
+static void uip_worker(void *arg, wait_result_t wr __unused) {
+    int full = arg != NULL;
     unsigned seconds = 0;
     /* After the Data mount, then at 150 s (DockFolderViewService has crashed by ~83 s) and 900 s (a migration boot is done). */
     while (native_owner_data_stage < 4 && seconds < 600) { IOSleep(1000); seconds++; }
     if (native_owner_data_stage >= 4) {
         while (seconds < 150) { IOSleep(1000); seconds++; }
-        uip_census(seconds);
-        while (seconds < 900) { IOSleep(1000); seconds++; }
-        uip_census(seconds);
+        uip_census(seconds, full);
+        if (full) {
+            while (seconds < 900) { IOSleep(1000); seconds++; }
+            uip_census(seconds, full);
+        }
     } else {
         WUJI_LOG("wuji-ui: Data not mounted after %u s, no census\n", seconds);
     }
@@ -269,8 +324,8 @@ static void uip_worker(void *arg __unused, wait_result_t wr __unused) {
 void wuji_ui_probe_start(void);
 void wuji_ui_probe_start(void) {
     uint32_t flags = 0;
-    if (!PE_parse_boot_argn(kArg, &flags, sizeof(flags)) || !(flags & WUJI_F_UIPROBE)) return;
+    int full = PE_parse_boot_argn(kArg, &flags, sizeof(flags)) && (flags & WUJI_F_UIPROBE);
     thread_t thread = THREAD_NULL;
-    if (kernel_thread_start(uip_worker, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    if (kernel_thread_start(uip_worker, full ? (void *)1 : NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else WUJI_LOG("wuji-ui: worker not started\n");
 }

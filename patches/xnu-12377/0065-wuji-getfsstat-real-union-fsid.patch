@@ -1,0 +1,34 @@
+wuji: getfsstat (getmntinfo) lists the SystemOS union on "/" under its own fsid again; statfs and fstatfs keep reporting it as the
+root volume (UniXNU native-union-statfs-fsid, for BaseBoard's BSPathExistsOnSystemPartition).
+
+stat and getattrlist give every file of the SystemOS layer, "/" itself included, the union's device id (0x1000005 on wuji), while
+getfsstat64 listed both the root volume (disk5s1) and the union under the root volume's fsid (0x1000008): one device id no mount
+lists and two mounts with one id, the two cases macOS CoreServices (FileIDTree) aborts on (macos-union-one-volume.patch).
+CoreServicesInternal's _MountInfoPrepare finds a volume by matching st_dev against getmntinfo's f_fsid, so the reference URL and
+volume properties of "/" fail, DesktopServicesPriv's TGlobalNodes::BootNode() stays nil and DockFolderViewService (and Files)
+fault with far 0x10 in TNode::GetNodeFromPath. Only the getfsstat64 callback changes: each mount is listed under its
+mnt_vfsstat.f_fsid, as the 32-bit getfsstat (munge_statfs) already does. Not on XNU_TARGET_OS_OSX, where native_union_identity
+leaves the root volume out instead.
+
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index d880070..61e9edd 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4194,6 +4194,17 @@ getfsstat64_callback(mount_t mp, void * arg)
+ 		}
+ 
+ 		vfs_get_statfs64(mp, &sfs);
++#if !XNU_TARGET_OS_OSX
++		/*
++		 * getfsstat lists every mount under its own fsid. statfs and fstatfs report the SystemOS union on "/" as the root
++		 * volume (vfs_get_statfs64, for BaseBoard's BSPathExistsOnSystemPartition), but stat and getattrlist give a file
++		 * there the union's device id, and CoreServices finds a file's volume by looking that id up in getmntinfo: with the
++		 * union listed under the root volume's fsid no mount has it and two share the other, the two cases macOS
++		 * CoreServices (FileIDTree) aborts on (macos-union-one-volume.patch). DesktopServices' boot node for "/" stays nil
++		 * and DockFolderViewService and Files fault in TNode::GetNodeFromPath.
++		 */
++		sfs.f_fsid = mp->mnt_vfsstat.f_fsid;
++#endif
+ 		error = copyout(&sfs, fstp->sfsp, sizeof(sfs));
+ 		if (error) {
+ 			fstp->error = error;

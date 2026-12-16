@@ -539,7 +539,7 @@ extern "C" void wuji_wifi_start(void);            // WujiWifi.c (wuji-f 0x2)
 extern "C" void wuji_audio_start(void);           // WujiAudio.cpp (wuji-f 0x4)
 extern "C" void wuji_sensors_start(void);         // WujiSensors.c (wuji-f 0x40)
 extern "C" void wuji_bt_start(void);              // WujiBt.cpp (wuji-f 0x80)
-extern "C" void wuji_ui_probe_start(void);        // WujiUiProbe.c (wuji-f 0x8000, read-only census)
+extern "C" void wuji_ui_probe_start(void);        // WujiUiProbe.c ("/" fsid check; read-only census with wuji-f 0x8000)
 // New features start late and one at a time, each named first (WUJI_LOG): apfs-103 and apfs-105 hung within a second of the
 // late probe, before the disk log or the USB serial console (wuji-f 0x1) could show which one. By 40 s the console is live, so the
 // last name before a hang is the culprit.

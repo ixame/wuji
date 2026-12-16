@@ -1,0 +1,182 @@
+wuji (for UniXNU-sheng's owner-dataprotect=1 emulation, 0010 / zzzz-sheng-ipados27-bringup.patch): give a new file or directory
+its data protection class at creation, in vn_create(), as a content-protected volume does. A class its creator passes
+(open_dprotected_np) is kept in the com.unixnu.dataprotect-class attribute and taken out of what APFS is asked to create; without
+one the node gets its parent directory's class. Class D stays the answer for a node without the attribute and is never written.
+The emulation only kept a class set after creation, so every new node read as class D: spotlightknowledged.updater writes
+.protection-class-probe into its class C DocumentProcessing directory, reads NSURLFileProtectionNone back, deletes the directory
+and stops in fatalError (UpdaterDaemon.swift:924), once on every boot since the Data volume persists (00c61c1). Logs the first 32
+classes given and every .protection-class-probe ("native-dataprotect: <dir>/<name> created with class N (from ...)").
+A compound open (VNOP_COMPOUND_OPEN) of a file that was already there created nothing and keeps its class.
+Nothing changes without owner-dataprotect=1.
+
+diff --git a/bsd/sys/vnode_internal.h b/bsd/sys/vnode_internal.h
+index cd061a6..6d954be 100644
+--- a/bsd/sys/vnode_internal.h
++++ b/bsd/sys/vnode_internal.h
+@@ -512,6 +512,10 @@ void vnode_attr_handle_uid_and_gid(struct vnode_attr *vap, mount_t mp, vfs_conte
+ errno_t vn_create(vnode_t, vnode_t *, struct nameidata *, struct vnode_attr *, uint32_t, int, uint32_t*, vfs_context_t);
+ int     vn_mkdir(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, struct vnode_attr *vap, vfs_context_t ctx);
+ int     vn_rmdir(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, struct vnode_attr *vap, vfs_context_t ctx);
++/* owner-dataprotect=1: data protection class of a new node on a volume without content protection (kpi_vfs.c) */
++uint32_t native_dataprotect_create_prepare(vnode_t dvp, struct vnode_attr *vap, int *dp_explicitp, vfs_context_t ctx);
++void    native_dataprotect_create_finish(vnode_t dvp, vnode_t vp, struct componentname *cnp, struct vnode_attr *vap,
++    uint32_t dp_class, int dp_explicit, vfs_context_t ctx);
+ 
+ int     vn_getxattr(vnode_t, const char *, uio_t, size_t *, int, vfs_context_t);
+ int     vn_setxattr(vnode_t, const char *, uio_t, int, vfs_context_t);
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 0e222bf..8a3bbbd 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3798,6 +3798,117 @@ native_dataprotect_setattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx
+ 	uio_free(uio);
+ }
+ 
++/*
++ * The class of a new file or directory (vn_create). With content protection a new node takes the class its creator passes
++ * (open_dprotected_np) or else its parent directory's class. The attribute above was only written by a set, so every new node
++ * read as class D: spotlightknowledged's updater writes a probe file into its DocumentProcessing directory (class C), reads
++ * class D back, deletes the directory and stops on a fatal error, once on every boot that keeps the Data volume. Here a class
++ * the creator passes is kept in the attribute and taken out of what the file system is asked to create (APFS without content
++ * protection refuses classes B and F), and a node created without one gets its parent's class. Class D, what a node without
++ * the attribute reads as, is never written. Creates without inheritance (AppleDouble files, snapshots) are left alone, and the
++ * attribute never falls back to an AppleDouble file.
++ */
++static uint32_t
++native_dataprotect_read_class(vnode_t vp, vfs_context_t ctx)
++{
++	uint32_t class = 0;
++	size_t size = sizeof(class);
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (uio == NULL) {
++		return 0;
++	}
++	uio_addiov(uio, CAST_USER_ADDR_T(&class), sizeof(class));
++	if (vn_getxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, &size, XATTR_NOSECURITY | XATTR_NODEFAULT, ctx) != 0 || class > 7) {
++		class = 0;
++	}
++	uio_free(uio);
++	return class;
++}
++
++static int
++native_dataprotect_write_class(vnode_t vp, uint32_t class, vfs_context_t ctx)
++{
++	int error;
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	if (uio == NULL) {
++		return ENOMEM;
++	}
++	uio_addiov(uio, CAST_USER_ADDR_T(&class), sizeof(class));
++	error = vn_setxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, XATTR_NOSECURITY | XATTR_NODEFAULT, ctx);
++	uio_free(uio);
++	return error;
++}
++
++/* Before the file system creates the node: the class it is to get (0 for none); *explicitp when its creator passed it. */
++uint32_t
++native_dataprotect_create_prepare(vnode_t dvp, struct vnode_attr *vap, int *explicitp, vfs_context_t ctx)
++{
++	uint32_t class;
++
++	*explicitp = 0;
++	if ((vap->va_type != VREG && vap->va_type != VDIR) || (vap->va_vaflags & VA_NOINHERIT) ||
++	    !native_dataprotect_emulated(dvp)) {
++		return 0;
++	}
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
++		class = vap->va_dataprotect_class;
++		if (class == 0 || class > 7) {
++			return 0;       /* not a class kept here: the file system answers it as before */
++		}
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++		*explicitp = 1;
++		return class;
++	}
++	return native_dataprotect_read_class(dvp, ctx);
++}
++
++/*
++ * After it, with vp the node it created (NULLVP when it created none: an error, or a compound open of a file that was already
++ * there, which keeps the class it has): keep the class on the new node and give the creator's request back to vap (supported
++ * once kept, active again for a retried create). Logs the first classes given and every class probe, a new file a daemon makes
++ * to learn its directory's class.
++ */
++void
++native_dataprotect_create_finish(vnode_t dvp, vnode_t vp, struct componentname *cnp, struct vnode_attr *vap,
++    uint32_t class, int explicit, vfs_context_t ctx)
++{
++	static const char probe[] = ".protection-class-probe";
++	static int logs_left = 32;
++	int stored = 0, probed;
++
++	if (vp != NULLVP && class != 0) {
++		stored = class == NATIVE_DATAPROTECT_CLASS_D || native_dataprotect_write_class(vp, class, ctx) == 0;
++	}
++	if (explicit) {
++		VATTR_SET_ACTIVE(vap, va_dataprotect_class);
++		if (stored) {
++			VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		}
++	}
++	if (vp == NULLVP) {
++		return;
++	}
++	probed = cnp->cn_namelen == (int)sizeof(probe) - 1 && strncmp(cnp->cn_nameptr, probe, sizeof(probe) - 1) == 0 &&
++	    native_dataprotect_emulated(dvp);
++	if (probed || (class != 0 && logs_left > 0)) {
++		char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++		int len = MAXPATHLEN;
++		if (!probed) {
++			logs_left--;
++		}
++		if (path != NULL && vn_getpath(dvp, path, &len) != 0) {
++			strlcpy(path, "?", MAXPATHLEN);
++		}
++		printf("native-dataprotect: %s/%.*s created with class %u (%s)%s\n", path != NULL ? path : "?", cnp->cn_namelen,
++		    cnp->cn_nameptr, class != 0 ? class : NATIVE_DATAPROTECT_CLASS_D,
++		    explicit ? "from creator" : class != 0 ? "from parent" : "parent has none",
++		    class == 0 || stored ? "" : ", not kept");
++		if (path != NULL) {
++			kfree_data(path, MAXPATHLEN);
++		}
++	}
++}
++
+ #if 0
+ /*
+ *#
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 5b038ca..4eb63a2 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -8019,6 +8019,8 @@ vn_create(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, struct vnode_attr *v
+ 	boolean_t batched;
+ 	struct componentname *cnp;
+ 	uint32_t defaulted;
++	uint32_t dp_class;
++	int dp_explicit;
+ 
+ 	cnp = &ndp->ni_cnd;
+ 	error = 0;
+@@ -8047,6 +8049,8 @@ vn_create(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, struct vnode_attr *v
+ 		panic("Mode for open, but not trying to open...");
+ 	}
+ 
++	/* owner-dataprotect=1: the data protection class the new node gets (kpi_vfs.c). */
++	dp_class = native_dataprotect_create_prepare(dvp, vap, &dp_explicit, ctx);
+ 
+ 	/*
+ 	 * Create the requested node.
+@@ -8067,6 +8071,11 @@ vn_create(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, struct vnode_attr *v
+ 	default:
+ 		panic("vnode_create: unknown vtype %d", vap->va_type);
+ 	}
++	/* A compound open that found the file already there created nothing: it keeps the class it has. */
++	native_dataprotect_create_finish(dvp,
++	    (error == 0 && !(vap->va_type == VREG && (flags & VN_CREATE_DOOPEN) && vnode_compound_open_available(dvp) &&
++	    (statusp == NULL || !(*statusp & COMPOUND_OPEN_STATUS_DID_CREATE)))) ? *vpp : NULLVP,
++	    cnp, vap, dp_class, dp_explicit, ctx);
+ 	if (error != 0) {
+ 		KAUTH_DEBUG("%p    CREATE - error %d returned by filesystem", dvp, error);
+ 		goto out;
