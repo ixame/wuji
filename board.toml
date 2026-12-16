@@ -88,7 +88,7 @@ size_mib = 144   # b11b: AppSync runtime in the GPU addon (payload files 132 MiB
 loader = "firmware"
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
-timeout = 3
+timeout = 0
 # The UniXNU panic screen (0xa47 bytes with the BootLog diagnostics) no longer fits the kernel entry padding (0xa30); off
 # until it does. XNU still prints a panic on the console.
 panic_screen = false
@@ -219,6 +219,20 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot",
 
 [os_overrides."ipados-17.7.11-21H461".payload]
 size_mib = 64
+
+# This profile targets TB324ZC 16 GB only. Keep the fallback OS on its
+# original high bank. Match UEFI, the device tree and DarwinBoot as a unit.
+[os_overrides."ipados-27.0.1-24A446".device_tree]
+source = "device:dts/wuji16.dts"
+
+[os_overrides."ipados-27.0.1-24A446".payload.adt]
+owned_memory_size = "0x300000000"
+
+[os_overrides."ipados-27.0.1-24A446".firmware]
+preflight = ["scripts/wuji-firmware-check.py"]
+
+[os_overrides."ipados-27.0.1-24A446".firmware.defines]
+WUJI_RAM16 = "1"
 
 [os_overrides."ipados-27.0.1-24A446".kernel.prelink]
 # The profile's policy is the sheng baseline. wuji's own baseline adds the references it does not

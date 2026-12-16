@@ -1,0 +1,6 @@
+/include/ "wuji.dts"
+
+// TB324ZC 16 GB, iPadOS 27. 12 GiB owned plus 256 MiB loader headroom.
+&{/memory@0} {
+    reg = <0x8 0xc0000000 0x3 0x10000000>;
+};

@@ -71,3 +71,6 @@ arm64-sleep-hook.patch
 0075-sheng-appsync-runtime.patch
 0076-sheng-appsync-user-trust.patch
 0077-wuji-cpu-thermal-cache.patch
+0078-wuji-48-pages.patch
+0079-wuji-large-ram-kmem.patch
+0080-wuji-dyld-two-workers.patch

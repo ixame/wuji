@@ -165,7 +165,7 @@ uint32_t gConnectionId, gLastCleanedConnectionId;
 uint32_t gVirtualIfState[5];
 volatile uint32_t gPowerSaveMode;   // Apple80211 kPowerSave setting (0 off, 1 fast PS, 2 max PS)
 uint64_t gLastPsScanMs;
-unsigned gScanCursor, gScanning;
+unsigned gScanCursor, gScanning, gResultsShown;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
@@ -264,7 +264,36 @@ void visible_status(nw_wifi_status &st) {
 void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
-void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
+// gScanning: 0 idle, 1 radio, 2 cached. Capability 46 makes even cache-only
+// requests asynchronous on iPadOS. A late timer must not finish a radio scan.
+void cached_scan_done(thread_call_param_t, thread_call_param_t) {
+  unsigned owner = 2;
+  if (!__atomic_compare_exchange_n(&gScanning, &owner, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+  if (!gPower) return;
+  static unsigned completed;
+  if (++completed <= 16 || completed % 64 == 0) log(6, "wifi-net: cached scan done %u", completed);
+  post_event(kEvScanDone, nullptr, 0);
+}
+int complete_from_cache(uint32_t delay_ms) {
+  thread_call_t call = __atomic_load_n(&gCachedScan, __ATOMIC_ACQUIRE);
+  if (!call) {
+    thread_call_t candidate = thread_call_allocate(cached_scan_done, nullptr);
+    if (!candidate) return ENOMEM;
+    if (__atomic_compare_exchange_n(&gCachedScan, &call, candidate, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      call = candidate;
+    else
+      thread_call_free(candidate);
+  }
+  gScanCursor = 0; gResultsShown = 24;
+  unsigned idle = 0;
+  // An in-flight scan already owes the interface a completion. Keep its deadline.
+  if (__atomic_compare_exchange_n(&gScanning, &idle, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    uint64_t at;
+    clock_interval_to_deadline(delay_ms, kMillisecondScale, &at);
+    thread_call_enter_delayed(call, at);
+  }
+  return 0;
+}
 void on_connect_done(int result) {
   if (!gPower || gLinkSuppressed) {
     log(6, "wifi-net: ignore join completion after explicit disconnect: %d", result);
@@ -661,7 +690,6 @@ int copy_association(const apple80211req &rq, assoc_parameters &out) {
   memset(&wire, 0, sizeof wire);
   return error;
 }
-unsigned gResultsShown;
 // The regulatory country as the access points announce it (802.11d: the Country element, id 7, of the strongest network that has one),
 // falling back to the firmware/wiphy regulatory alpha2 when set, else "XX".
 void country(char cc[3]) {
@@ -724,7 +752,7 @@ int apple80211(bool set, apple80211req &rq) {
       }
       { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
       // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
-      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
+      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) return complete_from_cache(100);
       // A join under way or a new link keeps the channel: off it the access point's handshake frames and the DHCP answers are missed. On
       // a settled link the scan goes on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the daemon gets the
       // held results.
@@ -734,12 +762,11 @@ int apple80211(bool set, apple80211req &rq) {
       const bool psThrottle = link == ShengWifiLinkUp && nw_wifi_bss_count() > 0 && effective_power_save() != 0u &&
                               gLastPsScanMs != 0u && now >= gLastPsScanMs && (now - gLastPsScanMs) < 60000u;
       if (psThrottle || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
-        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
-        gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+        return complete_from_cache(2000); }
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
-      const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
-      gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+      const bool merged = __atomic_exchange_n(&gScanning, 1u, __ATOMIC_ACQ_REL) == 1u;
+      gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                             frequencies ? mhz : nullptr, frequencies);
       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }

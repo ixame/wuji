@@ -21,6 +21,7 @@ READ="su -c '/data/local/tmp/pinfile rawread /data/unixnu/wuji-log.img /dev/bloc
 shasum -a 256 "$IMG" | tee "$OUT/image.sha256" >/dev/null
 log "image $IMG"
 serial=$(adb_serial)
+python3 "$HERE/wuji-memory-check.py" --boot --serial "$serial" "$IMG" || exit 7
 if [ -n "$serial" ]; then
   adb -s "$serial" exec-out "$READ" > "$OUT/before.bin" 2>/dev/null
   before=$(python3 "$HERE/wuji-log-read.py" "$OUT/before.bin" /dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("boot_id",0))')
@@ -41,16 +42,19 @@ elif [ -z "$(fb_serial)" ]; then
   log "no device in Android or fastboot"; exit 2
 fi
 for _ in $(seq 1 90); do [ -n "$(fb_serial)" ] && break; sleep 1; done
-product=$(fastboot getvar product 2>&1 | awk -F': ' '/^product:/ {print $2}')
+# Keep the RAM check and the boot bound to the same device.
+target=${serial:-$(fb_serial)}
+[ -n "$target" ] || exit 3
+product=$(fastboot -s "$target" getvar product 2>&1 | awk -F': ' '/^product:/ {print $2}')
 if [ "$product" != "Wuji" ]; then log "fastboot product '$product' is not Wuji"; exit 3; fi
 start=$(date +%s)
 log "fastboot boot"
-fastboot boot "$IMG" >>"$OUT/cycle.log" 2>&1 || { log "fastboot boot failed"; exit 4; }
+fastboot -s "$target" boot "$IMG" >>"$OUT/cycle.log" 2>&1 || { log "fastboot boot failed"; exit 4; }
 
 back=""
 while [ $(( $(date +%s) - start )) -lt "$LIMIT" ]; do
   serial=$(adb_serial)
-  if [ -n "$serial" ]; then back=$(( $(date +%s) - start )); break; fi
+  if [ "$serial" = "$target" ]; then back=$(( $(date +%s) - start )); break; fi
   sleep 3
 done
 if [ -z "$back" ]; then

@@ -1,0 +1,43 @@
+wuji 4K large RAM: balance zone and compressor VA following ios-hyper f43bf47 (0004-mach, 0005-vm). Log early kmem budget and reject subtraction underflow.
+
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -172,7 +172,7 @@
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else
+ #define ZONE_MAP_MAX            (8ULL << 30)
+-#define ZONE_MAP_VA_SIZE        (24ULL << 30)
++#define ZONE_MAP_VA_SIZE        (12ULL << 30) /* wuji: retain kmem DATA space */
+ #endif
+ 
+ __enum_closed_decl(zm_len_t, uint16_t, {
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -864,6 +864,10 @@
+ 
+ 	if (vm_compression_limit == 0) {
+ 		compressor_pool_size = max_mem;
++	}
++	/* Cap the compressor VA reservation, not the physical memory count. */
++	if (compressor_pool_size > (8ULL << 30)) {
++		compressor_pool_size = 8ULL << 30;
+ 	}
+ 
+ #if XNU_TARGET_OS_WATCH
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3045,6 +3045,11 @@
+ 	assert((total_claims & PAGE_MASK) == 0);
+ 
+ 
++	printf("wuji-kmem: available %llu MiB, fixed claims %llu MiB\n",
++	    (unsigned long long)(free_size >> 20), (unsigned long long)(total_claims >> 20));
++	if (total_claims >= free_size) {
++		panic("wuji-kmem: no virtual address space left for dynamic ranges");
++	}
+ 	free_size -= total_claims;
+ 
+ 	/*

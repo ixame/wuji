@@ -563,14 +563,18 @@ static void wujiFeatureThread(void *, wait_result_t) {
     static const char kBt[] __attribute__((section("__DATA_CONST,__const"))) = "bluetooth";
     static const char kAudioService[] __attribute__((section("__DATA_CONST,__const"))) = "audio service";
     // b8e: ShengAudio published at ~52 s (no hardware), before launchd runs (~58 s) and audiomxd's plug-in Initialize (~64 s), which
-    // connects only if the service exists (sheng's order). The other steps keep their apfs-127 times (the 40 s start, 5.5 s a step).
+    // connects only if the service exists (sheng's order). Keep the apfs-127 times for the other devices while moving Wi-Fi into the gap.
     IOSleep(15000);
     wujiFeatureStep(kAudioService, wuji_audio_publish);
-    IOSleep(40000 - 15000 - 5500);
+    // T+28 s: retain the 1.5 s disk log lead and 4 s isolation after starting the worker.
+    // wifiThread still waits for touch SMR setup and the Data firmware before power-up.
+    IOSleep(28000 - 15000 - 5500);
+    wujiFeatureStep(kWifi, wuji_wifi_probe);
+    IOSleep(40000 - 28000 - 5500);
     wujiFeatureStep(kUi, wuji_ui_probe_start);
     wujiFeatureStep(kSensors, wuji_sensors_start);
     if (&wuji_dpu_start) wujiFeatureStep(kDpu, wuji_dpu_start);
-    wujiFeatureStep(kWifi, wuji_wifi_probe);
+    IOSleep(5500);   // preserve BT and audio timing, including the former Wi-Fi slot
     wujiFeatureStep(kBt, wuji_bt_start);
     wujiFeatureStep(kAudio, wuji_audio_start);   // last: apfs-105/106 froze in its look path
     thread_terminate(current_thread());
