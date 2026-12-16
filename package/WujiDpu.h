@@ -6,9 +6,9 @@
 // "not taken". Sub-options (only with WUJI_F_DISPLAY120 set):
 //   WUJI_F_DISPLAY120             0x00000008  read-only survey: CTL / SSPP (REC0+REC1) / LM / INTF1 tear check + autorefresh / DSC /
 //                                             apps SMMU route of SID 0x800, and the panel's tear-effect rate (<= 120 tear line reads 1 ms apart)
-//   WUJI_F_DPU_SCANOUT            0x00080000  zero-copy scanout: the display's own apps SMMU bank gets 4K stage-1 tables (panel memory
+//   WUJI_F_DPU_SCANOUT            0x00080000  zero-copy scanout (requires early-retire=0): the display's own apps SMMU bank gets 4K stage-1 tables (panel memory
 //                                             one to one + 32 MiB surface slots at 0x80000000), frames are flipped on the pipes
-//   WUJI_F_DPU_NOFENCE            0x00100000  diagnostic: flip without waiting for the GPU fence (expect top-of-screen flicker, pudding m7)
+//   WUJI_F_DPU_NOFENCE            0x00100000  unsafe legacy diagnostic, now rejected at scanout init
 //   WUJI_F_DPU_PANEL120           0x00200000  120 Hz content: INTF1 autorefresh frame count 2 -> 1 (a transfer at every tear effect; the
 //                                             panel's TE is already ~120 Hz), TE gated as Linux dpu_hw_intf_disable_autorefresh, the
 //                                             INTF1 frame counter counted before and after, the old value put back without a gain
@@ -47,8 +47,11 @@ bool wuji_dpu_ready(void);
 bool wuji_dpu_on_panel(void);
 // Measured transfer rate (Hz: tear line restarts, one per autorefresh transfer), 0 before the survey or when none was seen.
 uint32_t wuji_dpu_te_hz(void);
+uint32_t wuji_dpu_transfers(void);
+void wuji_dpu_command_init(void);
 // [0] flips, [1] latches, [2] latch total us, [3] latch max us, [4] wait timeouts, [5] SMMU faults, [6] maps, [7] map failures.
-void wuji_dpu_counts(uint64_t out[8]);
+// [8] waits using a predicted wakeup, [9] total hardware polls.
+void wuji_dpu_counts(uint64_t out[10]);
 
 // WujiDpuPresent.cpp, called from LegacyDisplayProbe.cpp (see feat-display120.md for the exact edits).
 void wuji_dpu_start(void);            // late probe, after wuji_battery_start(): survey (4 s later) + scanout init on a thread of its own

@@ -437,7 +437,7 @@ dpu_autorefresh_120(void)
 	const uint32_t after = dpu_transfer_rate();
 	WUJI_LOG("wuji dpu: 120 Hz: autorefresh %08x -> %08x (transfer done %u, %u us): intf1 %u -> %u transfers/s\n",
 	    ar, dpu_rd(i + INTF_AUTOREFRESH), (unsigned)idle, us, before, after);
-	if (after == 0u || 2u * after < 3u * before) {
+	if (!idle || after < 110u || after > 130u || 2u * after < 3u * before) {
 		const bool idle2 = dpu_autorefresh_set(ar, vdisplay, &us);
 		WUJI_LOG("wuji dpu: 120 Hz: no gain, autorefresh back to %08x (transfer done %u, %u us): intf1 %u transfers/s\n",
 		    dpu_rd(i + INTF_AUTOREFRESH), (unsigned)idle2, us, dpu_transfer_rate());
@@ -540,12 +540,11 @@ wuji_dpu_probe(uint64_t fb)
 	if ((wuji_dpu_flags() & WUJI_F_DPU_PANEL120) && (intf_used & (1u << 1))) {
 		dpu_autorefresh_120();
 	}
-	/* apfs-108 froze about 1.2 s after this function's "next: first access to apps SMMU (read)" line (Wi-Fi and Bluetooth had not
-	 * touched hardware yet; Wi-Fi reads the same SMMU's global registers fine): the dump also reads the display stream's context
-	 * bank, which Gunyah may keep for itself. Only the scanout (which needs the bank) reads it now. */
-	if (wuji_dpu_flags() & WUJI_F_DPU_SCANOUT) {
-		dpu_smmu_dump(fetch, fb);
-	}
+	/* The optional full survey walks firmware tables. Keep normal scanout on
+	 * the narrower ownership checks in wuji_dpu_scanout_init. */
+	static const char inspect[] __attribute__((section("__DATA_CONST,__const"))) = "wdump";
+	uint32_t dump = 0;
+	if (PE_parse_boot_argn(inspect, &dump, sizeof(dump)) && dump == 1u) dpu_smmu_dump(fetch, fb);
 }
 
 uint32_t
@@ -582,6 +581,8 @@ static struct {
 	unsigned npipes;
 	struct sc_pipe pipes[SC_MAX_PIPES];
 	bool slot_used[SC_SLOTS];
+	uint64_t last_latch, paced, polls;
+	uint32_t last_transfer;
 	uint64_t shows, latches, latch_us, latch_max_us, timeouts, faults, maps, map_failures;
 } sc;
 
@@ -710,6 +711,15 @@ wuji_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t h)
 	if (!(wuji_dpu_flags() & WUJI_F_DPU_SCANOUT)) {
 		return ENOTSUP;
 	}
+	/* The GPU copy path can retire immediately. Direct scanout needs the
+	 * compositor to wait for native_legacy_gpu_complete after the latch. */
+	static const char retire[] __attribute__((section("__DATA_CONST,__const"))) = "early-retire";
+	uint32_t early = 1;
+	if (!PE_parse_boot_argn(retire, &early, sizeof(early)) || early != 0u ||
+	    (wuji_dpu_flags() & WUJI_F_DPU_NOFENCE)) {
+		WUJI_LOG("wuji dpu: direct requires early-retire=0 and GPU fences, keeping copy\n");
+		return ENOTSUP;
+	}
 	if (!dpu_mapped()) {
 		return ENOMEM;
 	}
@@ -737,7 +747,7 @@ wuji_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t h)
 			found_intf = (intf & (1u << 2)) ? 2u : 1u;
 		}
 	}
-	if (found_ctl == ~0u) {
+	if (found_ctl != 0 || found_intf != 1u) {
 		WUJI_LOG("wuji dpu: scanout: no active CTL: GPU copy stays\n");
 		return ENODEV;
 	}
@@ -768,7 +778,7 @@ wuji_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t h)
 			sc.flush_mask |= 1u << dpu_sspp[p].flush_bit;
 		}
 	}
-	if (sc.npipes == 0u) {
+	if (sc.npipes != 2u) {
 		WUJI_LOG("wuji dpu: scanout: no pipe on ctl%u (fetch %08x) reads fb %#llx: GPU copy stays\n", sc.ctl, ctl_fetch,
 		    (unsigned long long)fb_pa);
 		return ENODEV;
@@ -805,6 +815,13 @@ wuji_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t h)
 	const uint32_t ar = dpu_rd(DPU_INTF(sc.intf) + INTF_AUTOREFRESH);
 	const bool video = (dpu_rd(DPU_INTF(sc.intf) + INTF_TIMING_EN) & 1u) != 0u;
 	sc.kick = !video && (ar & AUTOREFRESH_EN) == 0u;
+	if (video || ar != (AUTOREFRESH_EN | 1u) || fb_pa != 0xfc800000ull || fb_bytes != 16384000ull ||
+		w != 1600u || h != 2560u || sc.pipes[0].sspp != 0 || sc.pipes[1].sspp != 1 ||
+		sc.pipes[0].addr_off || sc.pipes[1].addr_off ||
+		sc.pipes[0].orig_stride != 6400u || sc.pipes[1].orig_stride != 6400u) {
+		WUJI_LOG("wuji dpu: unexpected active mode, keeping copy\n");
+		return ENODEV;
+	}
 
 	/* 4. The display stream's SMR / S2CR / bank (pudding_dpu.c:558-591). */
 	const uint32_t id0 = sc_rd(0x20u), id1 = sc_rd(0x24u), id2 = sc_rd(0x28u), nsmr = id0 & 0xffu;
@@ -822,7 +839,9 @@ wuji_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t h)
 			break;
 		}
 	}
-	if (sc.smr == ~0u || ((sc.panel_s2cr >> 16) & 3u) != 0u) {
+	/* Only accept the exact MDSS handoff observed on this board. */
+	if (sc.smr == ~0u || sc_rd(0x800u + 4u * sc.smr) != 0x80020800u ||
+		(sc.panel_s2cr & 0x300ffu) != 2u || (id1 & 0xffu) <= 2u) {
 		WUJI_LOG("wuji dpu: scanout: no translating SMR for %#x (smr %u s2cr %08x): GPU copy stays\n", DPU_SID, sc.smr, sc.panel_s2cr);
 		return ENODEV;
 	}
@@ -831,9 +850,11 @@ wuji_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t h)
 	if (sc.cb_off + 0x1000u > SC_SMMU_BYTES) {
 		return ENODEV;
 	}
+	DPU_NEXT("MDSS bank 2 ownership", DPU_SMMU_PA + sc.cb_off);
 	const uint32_t was_sctlr = sc_rd(sc.cb_off), was_actlr = sc_rd(sc.cb_off + 4u);
 	const uint32_t was_cbar = sc_rd((uint32_t)(page + 4u * sc.bank)), was_cba2r = sc_rd((uint32_t)(page + 0x800u + 4u * sc.bank));
-	if (was_sctlr & 1u) {
+	WUJI_LOG("wuji dpu: bank %u before sctlr %08x cbar %08x cba2r %08x\n", sc.bank, was_sctlr, was_cbar, was_cba2r);
+	if ((was_sctlr & 1u) || ((was_cbar >> 16) & 3u) != 1u) {
 		WUJI_LOG("wuji dpu: scanout: bank %u already translating (sctlr %08x): GPU copy stays\n", sc.bank, was_sctlr);
 		return ENODEV;
 	}
@@ -911,7 +932,7 @@ wuji_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t h)
 	const uint32_t fsr = sc_rd(sc.cb_off + 0x58u);
 	const uint32_t f1 = dpu_rd(intf_base + INTF_FRAME_COUNT), l1 = dpu_rd(intf_base + INTF_LINE_COUNT);
 	const uint32_t tear1 = dpu_rd(intf_base + INTF_TEAR_LINE);
-	const bool alive = (f1 != f0) || (l1 != l0) || (tear1 != tear0) || sc.kick;
+	const bool alive = f1 != f0;
 	WUJI_LOG("wuji dpu: bank %u 100ms: st %d sctlr %08x ttbr0 %#llx fsr %08x far %08x%08x f %u->%u l %u->%u t %u->%u cur %08x->%08x\n",
 	    sc.bank, (int)st, prog.readback.sctlr, (unsigned long long)prog.readback.ttbr0, fsr, sc_rd(sc.cb_off + 0x64u),
 	    sc_rd(sc.cb_off + 0x60u), f0, f1, l0, l1, tear0, tear1, cur0, dpu_rd(sc.pipes[0].rec + SC_CURRENT0));
@@ -927,6 +948,7 @@ wuji_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t h)
 		return EIO;
 	}
 	sc.on_panel = true;
+	WUJI_LOG("wuji dpu: verified early-retire=0, GPU fences, two 6400-byte pipes, paced poll 7300 us\n");
 	sc.ready = true;
 	WUJI_LOG("wuji dpu: scanout READY on bank %u (%u rects, flush %08x)\n", sc.bank, sc.npipes, sc.flush_mask);
 	return 0;
@@ -1024,7 +1046,18 @@ wuji_dpu_wait(uint32_t addr, uint32_t limit_ms)
 		return addr == 0u;
 	}
 	const uint64_t t0 = mach_absolute_time();
-	for (unsigned step = 0; step < 40u + 4u * limit_ms; step++) {
+	uint64_t span, lead;
+	clock_interval_to_absolutetime_interval(limit_ms, NSEC_PER_MSEC, &span);
+	clock_interval_to_absolutetime_interval(7300, NSEC_PER_USEC, &lead);
+	const uint64_t target = sc.last_latch + lead;
+	const uint64_t end = t0 + span;
+	/* The flush has already been issued. Only defer polling, never the
+	 * commit or the GPU fence. Drop phase after a gap or panel restore. */
+	const bool pace = addr && sc.last_latch && t0 < target && target < end &&
+	    sc.last_transfer == wuji_dpu_transfers();
+	sc.last_latch = 0;
+	for (unsigned step = 0; ; step++) {
+		sc.polls++;
 		const uint32_t fsr = sc_rd(sc.cb_off + 0x58u);
 		if (fsr & SC_FSR_FAULT) {
 			sc.faults++;
@@ -1032,13 +1065,18 @@ wuji_dpu_wait(uint32_t addr, uint32_t limit_ms)
 			    fsr, sc_rd(sc.cb_off + 0x64u), sc_rd(sc.cb_off + 0x60u), sc_rd(sc.cb_off + 0x68u), (unsigned long long)sc.shows);
 			sc_wr(sc.cb_off + 0x58u, fsr);
 			sc_restore_panel_pipes();
-			sc.ready = false;
+			__atomic_store_n(&sc.ready, false, __ATOMIC_RELEASE);
 			return false;
 		}
 		if (sc_pipes_at(addr)) {
 			uint64_t ns = 0;
-			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+			const uint64_t now = mach_absolute_time();
+			absolutetime_to_nanoseconds(now - t0, &ns);
 			const uint64_t us = ns / 1000u;
+			if (addr && step) {
+				sc.last_transfer = wuji_dpu_transfers();
+				sc.last_latch = now;
+			}
 			sc.latches++;
 			sc.latch_us += us;
 			if (us > sc.latch_max_us) {
@@ -1046,8 +1084,16 @@ wuji_dpu_wait(uint32_t addr, uint32_t limit_ms)
 			}
 			return true;
 		}
-		/* 40 x 50 us, then 250 us steps (pudding slept 1 ms: at 120 Hz that is an eighth of a frame late). */
-		delay(step < 40u ? 50 : 250);
+		const uint64_t now = mach_absolute_time();
+		if (now >= end) break;
+		if (!step && pace && now < target) {
+			sc.paced++;
+			clock_delay_until(target);
+			continue;
+		}
+		/* About 1 ms before the predicted TE, check at 40 us intervals.
+		 * Use a coarse poll outside that band if phase is unknown. */
+		delay(pace && now < target + lead / 4 ? 40 : (step < 12 ? 50 : 200));
 	}
 	sc.timeouts++;
 	if (sc.timeouts <= 4u) {
@@ -1060,7 +1106,7 @@ wuji_dpu_wait(uint32_t addr, uint32_t limit_ms)
 	if (addr != 0u && sc.shows <= 2u) {
 		WUJI_LOG("wuji dpu: first flip did not latch: scanout off\n");
 		sc_restore_panel_pipes();
-		sc.ready = false;
+		__atomic_store_n(&sc.ready, false, __ATOMIC_RELEASE);
 	}
 	return false;
 }
@@ -1078,7 +1124,7 @@ wuji_dpu_on_panel(void)
 }
 
 void
-wuji_dpu_counts(uint64_t out[8])
+wuji_dpu_counts(uint64_t out[10])
 {
 	out[0] = sc.shows;
 	out[1] = sc.latches;
@@ -1088,4 +1134,54 @@ wuji_dpu_counts(uint64_t out[8])
 	out[5] = sc.faults;
 	out[6] = sc.maps;
 	out[7] = sc.map_failures;
+	out[8] = sc.paced;
+	out[9] = sc.polls;
+}
+
+uint32_t
+wuji_dpu_transfers(void)
+{
+	return dpu_rd(DPU_INTF(1) + INTF_FRAME_COUNT);
+}
+
+// One pinned, read-only MDSS mapping for DSI0. Never borrow a firmware or
+// audio buffer, or truncate an XNU physical address into the 32-bit base.
+typedef bool (*wuji_packet_fn)(const uint32_t *, uint32_t);
+extern bool wuji_backlight_dma_probe(uint32_t, wuji_packet_fn);
+static vm_offset_t packet_va;
+static uint64_t packet_pa;
+static bool
+dpu_packet_write(const uint32_t *words, uint32_t count)
+{
+	if (!packet_va || !__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) ||
+		!words || count != 2u || (sc_rd(sc.cb_off + 0x58u) & SC_FSR_FAULT)) return false;
+	__builtin_memcpy((void *)packet_va, words, 8);
+	clean_dcache64((addr64_t)packet_pa, 8u, TRUE);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	return true;
+}
+
+void
+wuji_dpu_command_init(void)
+{
+	static const char arg[] __attribute__((section("__DATA_CONST,__const"))) = "wdma";
+	uint32_t on = 0;
+	if (!PE_parse_boot_argn(arg, &on, sizeof(on)) || on != 1u || !sc.ready || packet_va) return;
+	if (kmem_alloc_contig(kernel_map, &packet_va, 4096, PAGE_MASK, 0, 0,
+		KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		WUJI_LOG("wuji dsi: no packet page, retaining FIFO\n");
+		return;
+	}
+	packet_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)packet_va));
+	// Reserve before publishing the presenter, never recycle the command slot.
+	const uint32_t dma = packet_pa ? wuji_dpu_map(&packet_pa, 1) : 0;
+	const bool ok = dma && wuji_backlight_dma_probe(dma, dpu_packet_write);
+	const uint32_t fsr = sc_rd(sc.cb_off + 0x58u);
+	WUJI_LOG("wuji dsi: NOP dma %#x done %u fsr %08x\n", dma, (unsigned)ok, fsr);
+	// Do not discard faults. The next flip checks FSR before accepting the page.
+	if (fsr & SC_FSR_FAULT) {
+		sc.faults++;
+		sc_wr(sc.cb_off + 0x58u, fsr);
+		__atomic_store_n(&sc.ready, false, __ATOMIC_RELEASE);
+	}
 }

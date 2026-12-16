@@ -272,12 +272,12 @@ DEVICE_DIR=$PWD NO_COLOR=1 bash scripts/build/package27.sh 2>&1 | tee /tmp/packa
 ### 3.5 内核命令行（`board.toml` `[payload] kernel_args`）
 
 - 当前共 57 个参数，**992 / 1000 字节**（DarwinBoot 的缓冲区是 1024 字节，`payload.py check_args` 的上限是 1000）。wuji 的 XNU **不读 `PE_builtin_boot_args`**，所以新功能一律用 `wuji-f` 位控制，不再新增参数。
-- 关键参数：`native-source-storage=1 native-ufs-root=1 log=1 data-persist=2`（Data 持久化）、`aks=1 aks-sls=3`、`vsync=120 vsync-fixed=1`、`pandora_cpu=2 smp=1 armcpu-spi-ipi=1 armcpu-ipi-clearpend=1 wuji-clear-sigp=1 armcpu-idle-latency-us=50`（**不要加 armcpu-self-ipi**）、`lite=1 disable-jobs=com.apple.cameracaptured`、`log-audio=1`、`wuji-autoreset=900`、`offline-hid-auto-home=200`、`wuji-touch=2 touch-hid=1`、`pudding_gpu=15`（**不能是 14**）、`wuji-gpu-metal=1 gpu-addon=1 fb-gpu=1 fb-bgra=1 pandora_gpu_perf=9`（固定 500 MHz）、`wuji-vmm-hide=1 wuji-battery=2 no-lc=1 wuji-f=0x25a201ae`。
+- 关键参数：`native-source-storage=1 native-ufs-root=1 log=1 data-persist=2`（Data 持久化）、`aks=1 aks-sls=3`、`vsync=120 vsync-fixed=1`、`pandora_cpu=2 smp=1 armcpu-spi-ipi=1 armcpu-ipi-clearpend=1 wuji-clear-sigp=1 armcpu-idle-latency-us=50`（**不要加 armcpu-self-ipi**）、`lite=1 disable-jobs=com.apple.cameracaptured`、`early-retire=0 wdma=1`、`wuji-autoreset=900`、`offline-hid-auto-home=200`、`wuji-touch=2 touch-hid=1`、`pudding_gpu=15`（**不能是 14**）、`wuji-gpu-metal=1 gpu-addon=1 fb-gpu=1 fb-bgra=1 pandora_gpu_perf=9`（固定 500 MHz）、`wuji-vmm-hide=1 wuji-battery=2 no-lc=1 wuji-f=0x25aa01ae`。
 - `[payload] size_mib = 144`。b11b 加入 AppSync 后，payload 文件到了 132 MiB；sheng 用的是 176。tablet 的 ABL 接受 192 MiB 的 ramdisk，256 MiB 不行，固件起不来；GPU addon 本身上限 64 MiB。
 
 ### 3.6 `wuji-f` 位表（32 位已全部用完，下一个功能需要回收调试位或者开第二个字）
 
-| 位 | 名称 | 当前 0x25a201ae | 说明 |
+| 位 | 名称 | 当前 0x25aa01ae | 说明 |
 | --- | --- | --- | --- |
 | 0x1 | USB（CDC ACM 串口控制台） | 关 | 用于 live 内核日志（`/dev/cu.usbmodem*`）。**与 0x100 互斥**（同一个控制器，WujiUsbXdci 会拒绝两者同时开） |
 | 0x2 | WIFI | 开 | Wi-Fi |
@@ -294,7 +294,7 @@ DEVICE_DIR=$PWD NO_COLOR=1 bash scripts/build/package27.sh 2>&1 | tee /tmp/packa
 | 0x10000 | WIFI_SURVEY | 关 | 只调查 |
 | 0x20000 | WIFI_STACK | 开 | 官方 Ath12kWifi 栈，独立 SMMU 上下文，SBL |
 | 0x40000 | AUDIO_LOOK | 关 | 只读的 look 模式 |
-| 0x80000 / 0x100000 | DPU_SCANOUT / DPU_NOFENCE | 关 | DPU 直接 scanout，**从未在真机上跑过** |
+| 0x80000 / 0x100000 | DPU_SCANOUT / DPU_NOFENCE | 开 / 关 | 直出需 early-retire=0 和 GPU fence，关闭等待时拒绝直出 |
 | 0x200000 | DPU_PANEL120 | 开 | 面板以 120 Hz autorefresh 运行 |
 | 0x400000 | CPU_RETENTION | **关** | 0074。apfs-133-A 显示开启后负载被挤到 cpu0 和 P 核 |
 | 0x800000 | THERMAL_LEVEL | 开 | 给 thermalmonitord 提供 mTPL（上限 30） |
@@ -411,7 +411,7 @@ Data 持久化在 `/data/unixnu/wuji-data.img`（8200 MiB）里。store 窗口�
 | 子系统 | 状态 | 证据 / 说明 |
 | --- | --- | --- |
 | 启动、SMP、存储 | ✅ 可用 | 8 核 SMP；UFS 根卷，APFS + Cryptex；Data 持久化（`data-persist=2`，apfs-94 之后） |
-| 显示 | 🟡 部分 | GOP 加 PANEL120：面板以 120 Hz autorefresh 运行，但 iPadOS 仍然按 60 Hz 合成，因为 `IOMFBDisplayRefresh` 没有发布（refresh-research.md）。亮度调节可用（0059）；panel standby 可用（0x20）。DPU 直接 scanout 没跑过 |
+| 显示 | 🟡 部分 | 直出已上机，IOMFBDisplayRefresh 为 120 Hz，单图层，亮度 DMA 有完成记录。桌面正常，UFO 仍有波动。[实测与回退](WUJI_DISPLAY120.md) |
 | 触控和按键 | ✅ 可用 | GT9976N，用 WujiTouchCore（移植自 sheng 的 NvtTouchCore，28×44 grid）。电源键和音量键可用；ButtonProbe 对电源键 ≥300 ms 才上报（b10），这样锁屏键能到 SpringBoard |
 | Wi-Fi | ✅ 可用（每次重启都要手动连接） | 官方 Ath12kWifi + supplicant。MAC 在 launchd 之前发布，所以 MobileGestalt 的 wifi 能力为 true，设置里能看到 Wi-Fi 行（apfs-131，b10-verify）。en0 大约在 95 s 起来。系统存不住网络密码（limits） |
 | 蓝牙 | ✅ 开启 | QCA UART 3.2 Mbaud，bluetoothd 拿到 transport（apfs-129/131），已开电，LE 扫描能收到真实广播。设置里的开关从“关→开”没有测过。RX 是轮询方式，A2DP 吞吐量没有调过 |
@@ -439,7 +439,7 @@ Data 持久化在 `/data/unixnu/wuji-data.img`（8200 MiB）里。store 窗口�
 3. **AKS selector 17 风暴。** apfs-133-B 大约从 90 s 起，在一次不支持的 selector 31 调用之后，出现约 500 次/s 的 `aks_get_device_state`。下一步：在 KeyStoreProbe 里记录调用者的 pid 和进程名（b11a-anomalies.md §2a）。
 4. **260 s 合成锁屏后显示屏自己亮了。** 在 264.9 s 出现 `request_power_change powerstate 1`，期间没有按键也没有触摸，之后一直亮屏合成，约 192 submit/s。下一步：找到唤醒来源（b11a-anomalies.md §1a）。
 5. **向 iPadOS 发布 120 Hz：** 发布 `IOMFBDisplayRefresh`、TimingElements 和 `IOMFBNumLayers`（refresh-research.md、ios-hyper-review.md 的 C 项）。
-6. **零拷贝 DPU scanout：** 参考 ios-hyper `backlight.c` 和 MiniIOMobileFramebuffer 的做法（0x80000 路径，从没跑过）。
+6. **高刷帧稳定性** 记录浏览器帧回调、合成器交帧和 GPU fence，继续定位 UFO 的刷新波动。
 7. **传感器：** 走 ADSP FastRPC/QRTR（SEE service 400）。
 8. **麦克风**（0x10000000 已预留）。
 9. **真正的关机：** 移植 aston 的只读 unmount 补丁，单独一次启动验证。

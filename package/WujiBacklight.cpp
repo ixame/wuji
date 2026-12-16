@@ -102,6 +102,41 @@ bool fifoKick(const uint32_t *words, unsigned count, uint32_t bytes, bool lowPow
     return done;
 }
 
+// DSI0 command DMA using the same packed DCS words as FIFO. The device
+// address comes from the display domain. All callers hold gFifo.
+using PacketWrite = bool (*)(const uint32_t *, uint32_t);
+PacketWrite fillPacket;
+uint32_t commandAddress;
+unsigned dmaLevels;
+enum class DmaResult { skipped, complete, timeout };
+DmaResult commandKick(const uint32_t *words, uint32_t bytes) {
+    if (!fillPacket || !commandAddress || (bytes != 4 && bytes != 8) ||
+        (rd(0x15cu) & 0x30000u) || !fillPacket(words, 2)) return DmaResult::skipped;
+    for (unsigned i = 0; i < 400 && (rd(0x8u) & 4u); ++i) IODelay(50);
+    if (rd(0x8u) & 4u) return DmaResult::skipped;
+    const uint32_t savedCtrl = rd(0x3cu), savedBase = rd(0x48u), savedLen = rd(0x4cu);
+    wr(0x110u, (rd(0x110u) & 0xeeffffffu) | 1u);
+    if (rd(0x110u) & 1u) return DmaResult::skipped;
+    wr(0x3cu, (savedCtrl & 0x2bffffffu) | 0x10000000u);
+    wr(0x48u, commandAddress);
+    wr(0x4cu, bytes);
+    wr(0x90u, 1u);
+    unsigned n = 0;
+    while (n++ < 5000 && !(rd(0x110u) & 1u)) IODelay(10);
+    const bool done = (rd(0x110u) & 1u) != 0;
+    if (done) wr(0x110u, (rd(0x110u) & 0xeeffffffu) | 1u);
+    wr(0x48u, savedBase);
+    wr(0x4cu, savedLen);
+    wr(0x3cu, savedCtrl);
+    if (!done) {
+        fillPacket = nullptr;
+        commandAddress = 0;
+        WUJI_LOG("wuji dsi: DMA timeout, disabling command DMA\n");
+        return DmaResult::timeout;
+    }
+    return DmaResult::complete;
+}
+
 // pudding_dsi_send_bl: DCS long write (0x39, word count 3) of 0x51, high byte, low byte. Called only from the work loop.
 bool sendLevel(uint32_t level, bool last) {
     if (!gDsi || !gCmdMode || !gFifo) return false;
@@ -115,7 +150,14 @@ bool sendLevel(uint32_t level, bool last) {
         return true;
     }
     const uint32_t words[2] = {0xc0390003u, 0xff000000u | ((level & 0xffu) << 16) | (((level >> 8) & 0xffu) << 8) | 0x51u};
-    const bool done = fifoKick(words, 2, 8u, false);
+    const DmaResult result = commandKick(words, 8u);
+    const bool done = result == DmaResult::skipped ? fifoKick(words, 2, 8u, false) : result == DmaResult::complete;
+    if (result == DmaResult::complete) {
+        native_backlight_stats[15] = native_backlight_stats[15] + 1;
+        if (++dmaLevels <= 3) WUJI_LOG("wuji dsi: brightness DMA done %u\n", dmaLevels);
+    } else if (result == DmaResult::timeout) {
+        native_backlight_stats[5] = native_backlight_stats[5] + 1;
+    }
     IOLockUnlock(gFifo);
     gStalled = !done;
     if (done) native_backlight_stats[2] = (int32_t)level;
@@ -422,4 +464,20 @@ extern "C" uint32_t wuji_backlight_wake_level(void) {
 extern "C" uint32_t wuji_backlight_dsi0_read(uint32_t reg) {
     if (!gDsi || (reg != 0x4u && reg != 0x3cu && reg != 0x110u && reg != 0x390u)) return ~0u;
     return rd(reg);
+}
+
+// Use NOP first. Retain FIFO for standby sequences and on a rejected probe.
+extern "C" bool wuji_backlight_dma_probe(uint32_t address, bool (*fill)(const uint32_t *, uint32_t)) {
+    if (!gDsi || !gCmdMode || !gFifo || !address || !fill) return false;
+    IOLockLock(gFifo);
+    bool ok = false;
+    if (!(gGate & kGateAsleep)) {
+        const uint32_t nop[2] = {0x80050000u, 0};
+        commandAddress = address;
+        fillPacket = fill;
+        ok = commandKick(nop, 4u) == DmaResult::complete;
+        if (!ok) {commandAddress = 0; fillPacket = nullptr;}
+    }
+    IOLockUnlock(gFifo);
+    return ok;
 }

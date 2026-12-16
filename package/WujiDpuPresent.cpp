@@ -24,6 +24,7 @@
 #include <machine/machine_routines.h>
 #include "WujiLog.h"
 #include "WujiDpu.h"
+#include "WujiFrameStats.h"
 
 extern "C" {
 bool native_gop_gpu_offer(IOService *, void *display, IOMemoryDescriptor *, uint64_t stride, uint32_t width, uint32_t height, uint32_t format);
@@ -46,7 +47,7 @@ struct Frame {
     IOService *presenter;
     IOMemoryDescriptor *memory;   // retained by the offer, released when the frame is done
     uint64_t stride;
-    uint32_t width, height, format, fence;
+    uint32_t width, height, format, fence, transfer;
 };
 struct Slot {
     IOMemoryDescriptor *memory;   // retained and prepared while mapped
@@ -63,10 +64,11 @@ struct State {
     uint64_t *pages;
     Slot slots[kSlots];
     int shown, previous;          // on screen, and the one before it (still scanned when a latch timed out)
-    uint32_t flags, panelW, panelH;   // the boot framebuffer's size: the pipes' source rectangles fetch exactly this
+    uint32_t panelW, panelH;   // the boot framebuffer's size: the pipes' source rectangles fetch exactly this
     uint64_t clock;
     uint64_t stats[11];
 };
+WujiFrameStats frames;
 State g;   // zero-filled (__bss): the native __DATA has no room for initialized state
 
 void release(Slot &s) {
@@ -134,6 +136,10 @@ void releaseAll() {
 // Not for the pipes: the panel memory again, then the GPU hand-off (it completes the swap itself), or a failure the display driver turns into
 // one CPU-copied frame (NativeLegacyDisplay.cpp finishGpuSwap, gpuBypass for one kick).
 void fallback(const Frame &f) {
+    frames.resetInterval();
+    if (g.stats[2] + g.stats[3] < 3)
+        WUJI_LOG("wuji dpu: fallback format %u size %ux%u stride %llu ready %u\n",
+                 f.format, f.width, f.height, f.stride, (unsigned)wuji_dpu_ready());
     toPanel();
     if (f.presenter && native_gop_gpu_offer(f.presenter, f.display, f.memory, f.stride, f.width, f.height, f.format)) {
         g.stats[2]++;
@@ -152,33 +158,56 @@ void present(const Frame &f) {
                       (f.stride & 3u) == 0u && f.stride * (f.height - 1u) + rowBytes <= f.memory->getLength();
     const int slot = (fits && wuji_dpu_ready()) ? slotFor(f.memory) : -1;
     if (slot < 0) {fallback(f); return;}
-    if (f.fence && !(g.flags & WUJI_F_DPU_NOFENCE)) {
+    uint64_t fenceNs = 0;
+    if (!f.fence) {fallback(f); return;}
+    {
         const uint64_t t0 = mach_absolute_time();
         const int rc = pandora_gpu_wait(f.fence, kFenceNs);
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &fenceNs);
         g.stats[4]++;
-        g.stats[5] += ns / 1000;
-        if (ns / 1000 > g.stats[6]) g.stats[6] = ns / 1000;
-        if (rc) g.stats[7]++;
+        g.stats[5] += fenceNs / 1000;
+        if (fenceNs / 1000 > g.stats[6]) g.stats[6] = fenceNs / 1000;
+        if (rc) {
+            ++g.stats[7];
+            WUJI_LOG("wuji dpu: fence %u rc %d, skipping direct flip\n", f.fence, rc);
+            fallback(f);
+            return;
+        }
     }
     const uint32_t iova = g.slots[slot].iova;
     if (!wuji_dpu_show(iova, (uint32_t)f.stride)) {fallback(f); return;}
+    const uint32_t committed = wuji_dpu_transfers();
     // The scanout may turn itself off here (fault, first flip not latched): the panel memory is back on, the frame goes to the presenter.
     const bool latched = wuji_dpu_wait(iova, kLatchMs);
     if (!latched && !wuji_dpu_ready()) {releaseAll(); fallback(f); return;}
     // After a timeout the pipes may still read the previous surface: it stays mapped until a later flip latches.
     g.previous = latched ? -1 : g.shown;
     g.shown = slot;
-    g.stats[1]++;
+    if (!latched) {
+        frames.resetInterval();
+        native_legacy_gpu_complete(f.display, 0);
+        return;
+    }
+    ++g.stats[1];
+    const uint32_t now = wuji_dpu_transfers();
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const bool report = frames.latch(ns, now, now - f.transfer, now - committed, fenceNs);
     native_legacy_gpu_complete(f.display, 0);
+    if (report) {
+        WUJI_LOG("wuji frames: direct %llu n %u us %llu fps10 %u p50 %u p95 %u p99 %u max %u repeat %u late %u idle %u unknown %u fallback %llu fence8 %u post %u long20 %u\n",
+            g.stats[1], frames.n, frames.elapsedNs / 1000, frames.fps10(), frames.percentile(50),
+            frames.percentile(95), frames.percentile(99), frames.percentile(100), frames.repeats,
+            frames.late, frames.idle, frames.untracked, g.stats[2] + g.stats[3], frames.slowFence, frames.postCommitLate, frames.longFrames);
+        frames.nextWindow();
+    }
     if (g.stats[1] <= 3 || (g.stats[1] & 1023) == 0) {
-        uint64_t c[8];
+        uint64_t c[10];
         wuji_dpu_counts(c);
         WUJI_LOG("wuji dpu: flips %llu (latched %llu, mean %llu us, max %llu us, timeouts %llu, faults %llu) presenter %llu failed %llu "
-                 "fence %llu waits mean %llu us max %llu us timeouts %llu, surfaces %llu/%llu, panel %llu\n",
+                 "fence %llu waits mean %llu us max %llu us timeouts %llu, surfaces %llu/%llu, panel %llu paced %llu polls %llu\n",
                  c[0], c[1], c[1] ? c[2] / c[1] : 0, c[3], c[4], c[5], g.stats[2], g.stats[3], g.stats[4],
-                 g.stats[4] ? g.stats[5] / g.stats[4] : 0, g.stats[6], g.stats[7], g.stats[8], g.stats[9], g.stats[10]);
+                 g.stats[4] ? g.stats[5] / g.stats[4] : 0, g.stats[6], g.stats[7], g.stats[8], g.stats[9], g.stats[10], c[8], c[9]);
     }
 }
 
@@ -202,7 +231,7 @@ void worker(void *, wait_result_t) {
             if (mach_absolute_time() >= due) {
                 g.restoredSeq = seq;
                 IOLockUnlock(g.lock);
-                if (!wuji_dpu_on_panel()) {toPanel(); g.stats[10]++;}
+                if (!wuji_dpu_on_panel()) {frames.resetInterval(); toPanel(); g.stats[10]++;}
                 IOLockLock(g.lock);
                 continue;
             }
@@ -214,9 +243,7 @@ void worker(void *, wait_result_t) {
 }
 
 void startThread(void *, wait_result_t) {
-    // The late probe starts this thread right before pudding_gpu_init, after the USB, backlight and touch starts (LegacyDisplayProbe.cpp):
-    // the survey waits until those are done (the GPU's in about 0.4 s, apfs-101), so its reads never interleave with their bring-up
-    // and a hang in it is told apart from theirs in the log (apfs-103 hung there with no line from any of them).
+    // Keep MDSS probing separate from initial GPU and USB bring-up.
     WUJI_LOG("wuji dpu: survey in %u ms\n", kSurveyDelayMs);
     IOSleep(kSurveyDelayMs);
     PE_Video video = {};
@@ -225,8 +252,10 @@ void startThread(void *, wait_result_t) {
         const uint64_t fb = video.v_baseAddr, bytes = (uint64_t)video.v_rowBytes * video.v_height;
         wuji_dpu_probe(fb);
         if (flags & WUJI_F_DPU_SCANOUT) {
+            // Wait until the touch and Wi-Fi workers have assigned their SMMU banks.
+            // INTF1 has already switched, independently of direct presentation.
+            IOSleep(23000);
             g.shown = g.previous = -1;
-            g.flags = flags;
             g.panelW = (uint32_t)video.v_width;
             g.panelH = (uint32_t)video.v_height;
             g.lock = IOLockAlloc();
@@ -235,6 +264,7 @@ void startThread(void *, wait_result_t) {
             if (g.lock && g.pages && !wuji_dpu_scanout_init(fb, bytes, (uint32_t)video.v_width, (uint32_t)video.v_height) &&
                 kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
                 thread_deallocate(thread);
+                wuji_dpu_command_init();
                 __atomic_store_n(&g.on, true, __ATOMIC_RELEASE);
                 WUJI_LOG("wuji dpu: zero-copy scanout on (tear effect %u Hz)\n", wuji_dpu_te_hz());
             }
@@ -276,7 +306,7 @@ extern "C" bool wuji_dpu_offer(IOService *presenter, void *display, IOMemoryDesc
     const bool taken = !g.pending;
     if (taken) {
         memory->retain();
-        g.frame = {display, presenter, memory, stride, width, height, format, pandora_gpu_issued()};
+        g.frame = {display, presenter, memory, stride, width, height, format, pandora_gpu_issued(), wuji_dpu_transfers()};
         g.pending = true;
         g.offeredSeq = g.prepareSeq;
         g.stats[0]++;

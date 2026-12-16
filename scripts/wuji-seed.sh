@@ -17,7 +17,7 @@
 # Environment: WUJI_SEED_FILE (default ~/code/unixnu/secrets/wuji-seed), ANDROID_SERIAL (several adb devices),
 # WUJI_PACKAGE (default scripts/build/package27.sh), WUJI_RESET_OUT (reset image, default ~/code/unixnu/images/seed-reset/boot.img),
 # WUJI_RESET_AUTORESET (wuji-autoreset of the reset boot, default 1500 as the apfs-94 migration boot),
-# WUJI_RESET_DROP (arguments the reset boot leaves out for room, default "log-audio offline-hid-auto-home"),
+# WUJI_RESET_DROP (arguments the reset boot leaves out for room, default "log-audio offline-hid-auto-home wdma"),
 # WUJI_RESET_MIGRATION=0 (leave out sheng-rerun-migration=1), WUJI_RESET_F (wuji-f of the reset boot; default: the board's).
 
 # ---- sourced: export only (no set -e, no exit: this runs in the caller's shell)
@@ -173,7 +173,7 @@ at = [i for i, l in enumerate(lines) if l.startswith('kernel_args = [')]
 if len(at) != 1:
     sys.exit('board.toml: expected one kernel_args line')
 args = json.loads(lines[at[0]].split('=', 1)[1])
-drop = os.environ.get('WUJI_RESET_DROP', 'log-audio offline-hid-auto-home').split()
+drop = os.environ.get('WUJI_RESET_DROP', 'log-audio offline-hid-auto-home wdma').split()
 sets = ['data-reset=1', f"wuji-autoreset={os.environ.get('WUJI_RESET_AUTORESET', '1500')}"]
 if os.environ.get('WUJI_RESET_MIGRATION', '1') != '0':
     sets.append('sheng-rerun-migration=1')     # 0050 (aston): rebuild the app/group containers the reset drops (as apfs-94)

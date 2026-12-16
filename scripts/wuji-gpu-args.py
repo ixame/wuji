@@ -43,12 +43,17 @@ if a.mode == 'gov':
     words.extend(['wg-log=1', 'wg-max=500'])
 flag=one('wuji-f')
 flags=int(flag.split('=')[1],16)
-check(flags in (0x25a201be,0x25a201ae,0x2da201ae))
+# Keep display mode intact when switching GPU profiles.
+scanout = flags & 0x80000
+check((flags & ~0x80000) in (0x25a201be,0x25a201ae,0x2da201ae))
+if scanout:
+    check(one('early-retire') == 'early-retire=0')
 if any(x.startswith('pandora_gpu_perf=') for x in words):
     check(one('pandora_gpu_perf')=='pandora_gpu_perf=9')
     words.remove('pandora_gpu_perf=9')
 if a.mode!='gov': words.insert(words.index('fb-bgra=1')+1,'pandora_gpu_perf=9')
 newflag={'legacy500':'0x2da201ae','fixed500':'0x25a201ae','gov':'0x25a201be'}[a.mode]
+newflag=hex(int(newflag,16) | scanout)
 words[words.index(flag)]='wuji-f='+newflag
 if a.seconds: words[words.index(one('wuji-autoreset'))]='wuji-autoreset='+str(a.seconds)
 line=' '.join(words).encode()

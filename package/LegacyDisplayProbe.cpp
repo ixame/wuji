@@ -8,6 +8,8 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSDictionary.h>
 #include <kern/task.h>
 #include <kern/thread.h>
 #include "WujiLog.h"
@@ -328,6 +330,14 @@ extern "C" unsigned native_legacy_properties_now(char *out,unsigned cap) {
 }
 void native_legacy_registration_observed(IOService *display) {
     native_legacy_registration_calls=native_legacy_registration_calls+1;
+    // Inspect only the published refresh intervals, without changing display behavior.
+    OSDictionary *refresh = OSDynamicCast(OSDictionary, display->getProperty("IOMFBDisplayRefresh"));
+    OSNumber *minimum = refresh ? OSDynamicCast(OSNumber, refresh->getObject("displayMinRefreshInterval")) : nullptr;
+    OSNumber *maximum = refresh ? OSDynamicCast(OSNumber, refresh->getObject("displayMaxRefreshInterval")) : nullptr;
+    WUJI_LOG("wuji display: refresh dict=%u min32=%llu max32=%llu timing=%u attrCalls=%llu hz=%u\n",
+             (unsigned)(refresh != nullptr), minimum ? minimum->unsigned64BitValue() : 0ULL,
+             maximum ? maximum->unsigned64BitValue() : 0ULL, (unsigned)(display->getProperty("TimingElements") != nullptr),
+             (unsigned long long)vsyncEvents[5], (unsigned)vsyncHz);
     OSSerialize *xml=OSSerialize::withCapacity(2048);
     if(xml && display->serializeProperties(xml)) {
         unsigned size=xml->getLength();if(size>=sizeof(native_legacy_properties))size=sizeof(native_legacy_properties)-1;
@@ -564,7 +574,12 @@ static void wujiFeatureThread(void *, wait_result_t) {
     static const char kAudioService[] __attribute__((section("__DATA_CONST,__const"))) = "audio service";
     // b8e: ShengAudio published at ~52 s (no hardware), before launchd runs (~58 s) and audiomxd's plug-in Initialize (~64 s), which
     // connects only if the service exists (sheng's order). Keep the apfs-127 times for the other devices while moving Wi-Fi into the gap.
-    IOSleep(15000);
+    // Survey the already running INTF1 before launchd. Keep every other slot unchanged.
+    if (&wuji_dpu_start) {
+        IOSleep(2500);
+        wujiFeatureStep(kDpu, wuji_dpu_start);
+        IOSleep(15000 - 2500 - 5500);
+    } else IOSleep(15000);
     wujiFeatureStep(kAudioService, wuji_audio_publish);
     // T+28 s: retain the 1.5 s disk log lead and 4 s isolation after starting the worker.
     // wifiThread still waits for touch SMR setup and the Data firmware before power-up.
@@ -573,7 +588,7 @@ static void wujiFeatureThread(void *, wait_result_t) {
     IOSleep(40000 - 28000 - 5500);
     wujiFeatureStep(kUi, wuji_ui_probe_start);
     wujiFeatureStep(kSensors, wuji_sensors_start);
-    if (&wuji_dpu_start) wujiFeatureStep(kDpu, wuji_dpu_start);
+    IOSleep(5500);   // original display slot
     IOSleep(5500);   // preserve BT and audio timing, including the former Wi-Fi slot
     wujiFeatureStep(kBt, wuji_bt_start);
     wujiFeatureStep(kAudio, wuji_audio_start);   // last: apfs-105/106 froze in its look path
