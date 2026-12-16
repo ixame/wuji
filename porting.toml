@@ -241,6 +241,7 @@ procedure = [
   "Boot with rd=wujiufs0 and confirm the root mount, the Cryptex mount and the launchd start on the console.",
 ]
 findings = [
+  "The earlier Wi-Fi worker retains the wait for firmware on Data. WifiNet.cpp completes cached scans asynchronously without changing UFS or the persistent Data layout.",
   "Persistent Data as UniXNU-sheng runs it (data-persist=2; data-reset=1 for a fresh install): RamBlock serves a Data disk above 2 GiB only through the persistent store, and make-data-seed.py makes at least 3 GiB, so RAM-only Data refused every write (containermanagerd: SQLITE_IOERR_FSYNC, usermanagerd: no persona manifest). The store is the pinned file /data/unixnu/wuji-data.img (8200 MiB) mapped just below the 1 GiB reserve of the virtual userdata disk (scripts/wuji-vud.py DATA.json, 284 segments), writable like the log. With it /private/var holds the system containers and SpringBoard, Dock folders and Control Center extensions run (smp=0 boot, 10 minutes). package/BootReset.c no longer probes the SM8550 SPMI arbiter unless reset-probe=1; wuji returns through PSCI and the Gunyah watchdog.",
   "Observed on the device (docs/HANDOFF.md): wujiufs0 (9168 MiB SHNGROOT) mounts Rave24A446.J817J818J820J821OS with 223,361 files and no errors.",
   "A 4 MiB tmpfs on /private/preboot with /dev/wujiufs1 mounted on /private/preboot/Cryptexes/OS makes the native /System/Cryptexes/OS link resolve; dyld_cache returns 0.",
