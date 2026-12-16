@@ -395,10 +395,11 @@ procedure = [
   "Power, PCIe0 link and BAR0 (milestone 1), BHI and the own SMMU context (milestone 2a) on WujiWifi.c; then the official stack: MHI, QMI, firmware ready, scan. Bluetooth (0x80) stays off while Wi-Fi runs until one WCN power owner exists.",
 ]
 findings = [
-  "Observed on the device (apfs-110, wuji-f 0x10280eb): rails on, WLAN_EN high; PCIe Gen3 x2, PARF LTSSM 0x111; bus 1 device 0: vendor 0x17cb device 0x110e; BAR0 0x40400000; BHI ee 0 (PBL); milestone 1 PASS. Then SID 0x1401 -> bank 79 slot 9 ASID 1; BHI SBL download 0; milestone 2a PASS: Peach in SBL.",
-  "apfs-111 (every feature on, Wi-Fi at about 145 s): the 9.1 MiB physically contiguous arena failed (vm_page_find_contiguous(num=2336) found none with 456122 pages wired): fragmentation late in boot. The arena is now built from single pages mapped through the own context.",
-  "Core decision (official-vs-ours review of 2026-12-16): the official Ath12kWifi with a WCN7860 hw entry carried as a patch, over UniXNU-pudding's Peach core.",
-  "wuji's polled RPMh completion (CMD_STATUS issued+completed, 100 ms bound) is kept over sheng's fixed TCS: wuji's apps RSC DRV 2 has three active TCSs shared by Wi-Fi, Bluetooth, touch, audio, SOCCP start and GPU; the missing part is one lock around pick, write and wait.",
+  "Observed on the device (apfs-110, wuji-f 0x10280eb): rails on, WLAN_EN high; PCIe Gen3 x2, PARF LTSSM 0x111; bus 1 device 0: vendor 0x17cb device 0x110e; BAR0 0x40400000; BHI ee 0 (PBL); milestone 1 PASS: WCN7860 0x110e17cb on PCIe0. Then SID 0x1401 -> bank 79 slot 9 ASID 1, IOVA 0x20000000/0x920000 at pa 0x912238000; firmware stage 0: 7471168 bytes, 14 AMSS segments; BHI SBL download 0; 20 ms after BHI: ee 1 MHI state 1; milestone 2a PASS: Peach in SBL.",
+  "apfs-111 (every feature on, Wi-Fi at about 145 s): milestone 1 passed again, then stopped in own SMMU context for SID 0x1401 (phase 3): 12. The 9.1 MiB physically contiguous arena failed: vm_page_find_contiguous(num=2336) scanned 1199434 pages and found none with 456122 pages wired. This is fragmentation late in boot, not an address limit; the context's translation makes physical contiguity unnecessary. The arena is now built from single pages mapped through the own context.",
+  "Core decision (official-vs-ours review of 2026-12-16): the target is the official Ath12kWifi with a WCN7860 hw entry (Linux xlie-linux wifi7 hw.c wcn7860 hw2.0: fw.dir WCN7860/hw2.0, m3_loader driver, download_aux_ucode, qcc2072_ops) carried as a patch and upstreamed; the board fw_get maps amss/m3/aux_ucode/board names to the cnss files (phy_ucode20.elf as m3 is a hypothesis; board-2.bin is built from the bdwlan files as sheng's make-wifi-fw.py does). Go/no-go is one boot reaching QMI WLFW firmware ready and calibration; otherwise the UniXNU-pudding u0er Peach core behind an nw_abi adapter, which reached FW_INIT_DONE, CAL_DONE and passive scans on the same SoC but no association. Decided by apfs-114: the official stack reached firmware ready.",
+  "apfs-112 (f4c38b8, wuji-f 0x000a1) did not run Wi-Fi: Bluetooth was tested alone (see bluetooth).",
+  "wuji's polled RPMh completion (CMD_STATUS issued+completed, 100 ms bound) is kept over sheng's fixed TCS: wuji's apps RSC DRV 2 has three active TCSs shared by Wi-Fi, Bluetooth, touch, audio, SOCCP start and GPU, and the poll is proven on every Wi-Fi and touch vote; the missing part is one lock around pick, write and wait.",
   "The official stack is built and linked (128 objects, check-mainline-link and check-ath12k-exports pass).",
   "apfs-114 (e5db09a): firmware ready, WMI up, en0 up for wifid; wifid read caps/power/country but never scanned (no UI client, no known network) and no supplicant held the control channel.",
   "apfs-117 (0894c3a, with the supplicant userspace and no-lc=1): control owner up, then auto join rounds saw 25 and up to 48 networks; 600 s clean.",
@@ -407,7 +408,7 @@ findings = [
 completion = ["The interface associates and transfers packets."]
 limits = [
   "MSI delivery on SPI 141 through Gunyah is unproven (the probe falls back to polling; PCIe0 MSIs go to the GIC ITS).",
-  "The mainline runtime scans only through the supplicant: nw_wifi_scan queues NW_CONTROL_SCAN_REQUEST, which needs a control owner.",
+  "The mainline runtime scans only through the supplicant: nw_wifi_scan queues NW_CONTROL_SCAN_REQUEST, which needs a control owner (apfs-114: control owner 0, no scan).",
   "wifid scans only for interactive clients (Settings > Wi-Fi, Control Center, Setup) or auto-join candidates; an unattended boot with no known network never scans.",
   "The system cannot save the network password (network.md): every reboot needs a manual join.",
   "aonsensed respawns every 10 s and reads CARD_CAPABILITIES each time (separate issue).",
