@@ -1,62 +1,35 @@
-# Lenovo Legion Y700 AI Infinite 5G (TB324ZC / wuji) UniXNU Porting Roadmap
+# wuji（TB324ZC，SM8850）iPadOS 27.0.1 移植路线图
 
-## 1. Verified Hardware Baseline (`TB324ZC` / `wuji`)
+**更新：** 2026-12-17（`align/official` @ `d65fae6`）。状态和证据见 [HANDOFF.md](HANDOFF.md) 第 6–9 节，硬件和逐区记录见 [`porting.toml`](../porting.toml)，设计笔记见 [`notes/`](notes/)。所有测试只用 RAM 启动（`fastboot boot`），从不刷写分区。
 
-| Subsystem | Verified Hardware Value | Verification Source |
+## 已完成（真机验证）
+
+| 阶段 | 关键提交 | 证据启动 |
 | --- | --- | --- |
-| SoC | Qualcomm **SM8850-AC** (`qcom,canoe` / Kaanapali, `SOC_TYPE = 0`) | Live `/proc/cpuinfo`, `vendor_dtb_8.dts` |
-| CPU Topology | 8x Oryon: `cpu0..cpu5` (`Aff2=0`, `0x0..0x500`) + `cpu6..cpu7` Prime 4.74 GHz (`Aff2=1`, `0x10000`, `0x10100`) | `sm8850.dtsi`, `vendor_dtb_8.dts` |
-| PAC / `arm64e` | `paca` + `pacg` active at EL1/EL0 (**capable of iPadOS 27 `arm64e`**) | Live `/proc/cpuinfo` |
-| RAM | **16 GB SKU** (`MemTotal: 15,584,684 kB`); high bank mapped `0x8C0000000 + 5 GiB` | Live `/proc/meminfo`, `dts/wuji.dts` |
-| Panel | Tianma `RM693A0` AMOLED DSC CMD (`1600x2560`, 360 dpi, 30/60/120/144/165Hz) | `dtbo_wuji_35.dts`, live boot GOP |
-| Framebuffer | `Display_Reserved` @ `0xFC800000`, size `0x02B00000`, stride `6400` (32 bpp) | `xbl_config_dtb_3.dtb`, live boot screen |
-| UEFI FD | `0xC6900000` (size `0x00300000`, stack `0xC6E0D000` / `0x40000`) | `wuji.toml`, `MemoryMapLib.c` |
-| TZ XPU Gap | `0xD8800000` - `0xE0000000` (`TZ_XPU_Gap`, size `0x07800000`, protected) | Live hardware External Abort `FAR 0xD887C000` |
-| Kernel RAM (`HLOS_XNU`) | `0xE0000000` - `0xF3800000` (`0x13800000`, **312 MiB** free & unprotected) | Live Green+Blue+Magenta probe boot |
-| UFS & SMMU | `ufshc@1d84000`, `ufsphy@1d80000`, `apps-smmu@15000000` (`qcom,qsmmu-v500`, SID `0x60`) | `vendor_dtb_8.dtb`, `sm8850.dtsi` |
-| GPU / GMU | **Adreno 840v2** (`qcom,kgsl-3d0@3d00000`, `chipid = 0x44050a01`, `ubwc-mode = 6`), **GMU** (`0x3d37000`, HFI SPI `0x130`, GMU SPI `0x131`, freq `475/575/700/750 MHz`) | `vendor_dtb_8.dts` |
-| Touch IC | Goodix `gt9976n_thp` (`vendor=0x27c6`, `product=0x0200` touch / `0x0210` stylus, SPI 30 MHz) | `dtbo_wuji_35.dts` |
-| Buttons | `vol_up`: TLMM GPIO `101` (`0x65`, active-low); `power`/`vol_down`: PMK8850 PON | `dtbo_wuji_35.dts` |
-| Boot Image Format | `header_version = 0` (`boot_img` v4 drops ramdisk on TB324ZC ABL) | Live ABL boot verification |
+| UEFI 和 DarwinBoot，进入 XNU，8 核 SMP，UFS 根卷，APFS 加 Cryptex | 0001–0013、0040–0043 | apfs-14/15 |
+| 官方存储和 Data 持久化（RamBlock seed + pinned `wuji-data.img`） | 0036、0050、`data-persist=2` | apfs-94/95 |
+| SpringBoard 桌面、触控（WujiTouchCore）、按键、亮度、电池 | a27fe62、c8a814c、00c61c1 | apfs-71…98 |
+| GPU 合成（Turnip + Adreno Metal，`pudding_gpu=15`，固定 500 MHz） | ad49ddd、79950e1 | apfs-71、apfs-93（1800 s） |
+| USB 设备模式和配对，live USB 串口 | 50e31bf、d09fea6 | apfs-104 |
+| Wi-Fi（官方 Ath12kWifi，设置里有 Wi-Fi 行），蓝牙（QCA UART，bluetoothd 在线） | e5db09a、4418efa | apfs-129/131 |
+| 音频：ADSP、功放，扬声器播放系统声音 | e2c95fe、02b6013（0073） | apfs-132 |
+| 性能和功耗 B1：governor、触摸 boost、温控、ThermalLevel 服务、低电保护 | 4418efa、c7fa0a4 | apfs-131/133 |
+| securityd 和 dyld pager 死锁修复（0072） | 768665c | apfs-131 |
+| AppSync 和 USB 安装 IPA | d3e8e8c | apfs-134 |
 
-## 2. Current Bring-Up Status
+## 下一步（按优先级）
 
-1. **Completed & Verified on Live TB324ZC Hardware**:
-   - Unlocked bootloader & WinUSB fastboot connectivity (`fastboot boot`, RAM-only).
-   - `uefi-wuji` builds clean pure-open-source Mu-Silicium UEFI (`SILICIUM_UEFI.fd`) with `SimpleFbDxe` + `UniXNURamDiskDxe` + `UniXNU` + `DarwinBoot`.
-   - `DarwinBoot` v2 (`EL1`) loads `kernel.macho` into `HLOS_XNU` (`0xE007C000`) and enters native XNU `10063` up through MMU enable (**Green + Blue + Magenta** entry-probe squares verified on panel).
-2. **Staged Offline (Ready to Test / Build)**:
-   - Live framebuffer text console `wuji_fbcon` (`1600x2560`, stride `6400`, scale `2` = 100x80 console) + DT interrupt null guards + SM8850 Oryon `Aff2:Aff1:Aff0` `#0xFFFFFF` SMP patches (`patches/xnu/*` and `patches/xnu-12377/*`).
-   - Rebuilt local `iPadOS 17.7.11` (`arm64`) `wuji-xnu-boot.img` with `wuji_fbcon` active.
-   - Configured GitHub Actions `macos-26` workflow (`.github/workflows/package.yml`) to build **`iPadOS 27.0.1` (`24A446`, `arm64e`)** on Apple Silicon runners without needing a local Mac.
+1. **GPU 频率表二分：** 启动 `images/apfs-136-gpu-{A,B,C}`，并重跑 `apfs-135-gpu1-fixed500`。找出引起 165 s reset 的那一部分，然后测 governor 和 step test（`wuji-f 0x10`）。目标是在不 reset 的前提下超过 500 MHz，或者在低负载时降频省电。
+2. **SpringBoard ImageIO fault：** 从 b11b 开始出现。用关掉 AppSync 的镜像（`0x5a201ae`）做对照，再对调用帧做符号化。
+3. **亮屏空闲功耗：** 显示屏在 260 s 后自己亮起，原因待查；backboardd 在画面不变时仍有约 192 次 submit/s。另外要查 AKS selector 17 风暴的调用者。
+4. **让 iPadOS 知道是 120 Hz：** 发布 `IOMFBDisplayRefresh`、TimingElements 和 `IOMFBNumLayers`（refresh-research.md）。之后做零拷贝 DPU scanout（`wuji-f 0x80000`，参考 ios-hyper 的做法）。
+5. **传感器：** 在 ADSP 上走 QRTR/FastRPC（SEE service 400）。**麦克风**（`0x10000000` 已预留）。
+6. **电源：** 真正的关机（aston 只读 unmount），平台睡眠（`sleep-disabled=1` 需要改掉），core retention（0074，目前关闭）再评估。
+7. **身份和联网：** 序列号显示（可选，只用本机的 Lenovo 序列号）、AirDrop/AWDL（上游已有相关工作）、蜂窝（gap-cellular.md）、Apple ID 调研（gap-account.md）。任何情况下都不伪造真实的 Apple 设备身份。
+8. **工程整理：** 把 `fix-wuji-prelink.py` 并入 XnuPrelink；整理 `wuji-f`（字已满，回收调试位或者开第二个字）；更新 `porting.toml` 里过时的 limits；改用 board 的 `payload.runtime` 来代替手工 stage 出来的 addon。
 
-## 3. GitHub Actions: Building `iPadOS 27.0.1` (`arm64e`)
+## 不做或暂缓
 
-Because `xnu-12377` (`arm64e`) requires Apple Clang (`__ptrauth(..., "authenticates-null-values")`), build OS profile `27` via GitHub Actions:
-
-1. Push `UniXNU-wuji` and `uefi-wuji` under your GitHub account (making sure both repositories' submodules resolve cleanly; if `uefi-wuji` lives under another owner, pass it via the workflow's `uefi_repo` input).
-2. In your GitHub `UniXNU-wuji` repository, go to **Settings -> Secrets and variables -> Actions -> New repository secret**:
-   - Name: `UNIXNU_UNIQUE_CHIP_ID`
-   - Value: 8-16 hex digits (e.g. `0000000000000001` or the tablet's 8-hex platform seed).
-3. Go to **Actions -> package -> Run workflow**, choose `os = 27` (default), wait for `macos-26` completion (~35-55 min first run), download artifact **`wuji-ipados-27-images`** (`boot.img`, `payload.img`, `kernel.macho`, `package.manifest.json`), and test via RAM-only `fastboot boot boot.img`.
-
-## 4. Next Stages (`userdata` Storage + Adreno 840 GPU + Oryon CPU Freq)
-
-Reference implementation for SM8850 (`PANDORA`) in `~/unixnu-wuji/data-a-live` (`yechenan/data-a-live`):
-
-### Stage A: Early XNU `kprintf` Console & Secondary Cores
-- Boot the rebuilt `wuji-xnu-boot.img` (iPadOS 17) or GitHub Actions `iPadOS 27` `boot.img` via `fastboot boot`.
-- Read live `wuji_fbcon` boot log on the 8.4" screen; remove `cpus=1` in `board.toml` once CPU0 boots past IOKit/PSCI to enable all 8 Oryon cores (`0003-wuji-smp-oryon-aff2.patch`).
-
-### Stage B: UFS Storage & `userdata` APFS Rootfs (`iPadOS 27`)
-- Enable `apps-smmu@15000000` (SID `0x60`) and `ufshc@1d84000` driver bring-up on `xnu-12377` / UniXNU `ShengUfs` + `ArmSmmu4K` to mount the iPadOS `userdata` / `Cryptex1,SystemOS` root image.
-
-### Stage C: Adreno 840v2 GPU (`0x44050a01`) + GMU/HFI + NativeMetal
-Port the SM8850 GPU & GMU stack from `~/unixnu-wuji/data-a-live/xnu/patches/` onto `xnu-12377` / `NativeAdreno`:
-- **GMU & HFI bring-up** (`0162`–`0172`): `0167-pandora-gpu-hfi-perf.patch`, `0168-pandora-gpu-hfi-start.patch`, `0169-pandora-gpu-gx-on.patch`, `0170-pandora-gpu-gx-vote-first.patch`, `0171-pandora-gpu-smmu-sqe.patch`, `0172-pandora-gpu-cp.patch`, plus TB324ZC `gen80200_gmu.bin` / `gen80200_sqe.fw` / `gen80200_aqe.fw` / `gen80200_zap.mbn`.
-- **ZAP, IB submission & IOKit user client** (`0173`–`0188`): `0173-pandora-gpu-zap.patch` through `0188-pandora-fb-gpu-coherent.patch` (`IOGPUFamily` / `AGX` user-client shim & BO pool).
-- **Display scanout sync, DCVS & stability** (`0189`–`0198`, `0216`–`0224`, `0316`–`0332`): `0196-pandora-gpu-perf-vote.patch`, `0197-pandora-gpu-dcvs.patch`, `0216-pandora-gic-gpu-interrupt.patch`, `0217-pandora-scanout.patch`, `0316-gpu-smmu-hupcf.patch`–`0332-gpu-15-clients.patch`.
-
-### Stage D: Oryon CPU Frequency Scaling, Thermal & Touch Input
-- **Oryon CPU frequency / PerfCtl** (`0200`–`0207` in `data-a-live`): `0200-pandora-cpu-probe.patch` through `0207-pandora-perfctl-table.patch` for `Aff2=0` Perf + `Aff2=1` Prime 4.74 GHz OPP tables.
-- **Touch (`gt9976n_thp`) & Buttons**: Goodix SPI HID driver on QUPv3 SPI (30 MHz) + TLMM GPIO 101 `vol_up`.
+- 6 GiB 内存窗口扩展（机主已决定暂缓）。
+- USB 网络共享（NCM）：只做 Wi-Fi。
+- 解密或运行 FairPlay（App Store）应用。
