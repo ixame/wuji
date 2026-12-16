@@ -81,6 +81,12 @@ volatile int32_t wuji_bt_stats[8];
 volatile uint64_t native_bluetooth_stats[32];
 // BootLog.c's [bluetooth proc] row (sheng): live pid and starts seen of bluetoothd, then of BlueTool.
 volatile uint32_t native_bluetooth_processes[4];
+// b10: BootLog.c's [bluetooth ibs] and [bluetooth scan] rows (read weak; BootLogDefaults' weak zeros until now), filled in stats() as
+// sheng BluetoothProbe.cpp:492-503 fills them: IBS wake/sleep counts, and per discovery command (inquiry, LE scan parameters / enable,
+// extended scan parameters / enable) sent, replied and last status, then the inquiry results and (extended) LE reports qbt counted.
+// [5] unarmed, [6] cancel timeouts and [7] wakes come from sheng's GENI interrupt path, which wuji's polled UART does not have: 0.
+volatile uint64_t native_bluetooth_ibs[8];
+volatile uint32_t native_bluetooth_discovery[18];
 extern volatile int32_t wuji_touch_stats[8];   // TouchProbe.cpp: [0] 1..3 while its thread runs, 4 or <0 when done; [4] detect tries
 }
 struct proc;
@@ -948,6 +954,17 @@ void stats() {
     s[15] = b.sErrors; s[17] = info.product; s[18] = info.soc; s[19] = ((uint32_t)info.rom << 16) | info.patch;
     s[20] = (unsigned)b.powered | ((unsigned)b.service << 1); s[21] = wuji_wcn_power_owners();
     s[26] = st.malformed; s[27] = st.unmatched_events; s[28] = b.refusedHost;
+    native_bluetooth_ibs[0] = st.wake_ind; native_bluetooth_ibs[1] = st.wake_ack; native_bluetooth_ibs[2] = st.sleep_ind;
+    native_bluetooth_ibs[3] = st.clock_reverts; native_bluetooth_ibs[4] = st.tx_refused;
+    static_assert(QBT_DISCOVERY_COMMANDS == 5, "the [bluetooth scan] row's layout");
+    for (unsigned i = 0; i < QBT_DISCOVERY_COMMANDS; i++) {
+        native_bluetooth_discovery[i * 3] = st.discovery.sent[i];
+        native_bluetooth_discovery[i * 3 + 1] = st.discovery.replied[i];
+        native_bluetooth_discovery[i * 3 + 2] = st.discovery.status[i];
+    }
+    native_bluetooth_discovery[15] = st.discovery.inquiry_results;
+    native_bluetooth_discovery[16] = st.discovery.le_reports;
+    native_bluetooth_discovery[17] = st.discovery.le_extended_reports;
 }
 // sheng powerResult(): the transport learns the result (the first success registers com.apple.uart.sk.bluetooth and answers
 // kern.qbt_boot / kern.qbt_power_on), BootLog's rows the state.

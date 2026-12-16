@@ -1707,6 +1707,19 @@ gpu_level7(void)
 #define GMU_PWR_CLK_STATUS        0x1f7e8u     /* A8XX GMUCX_GFX_PWR_CLK_STATUS */
 #define RBBM_STATUS_A8XX          0x012u
 
+/*
+ * b10 (perf P8): the fixed level's DDR vote is the DT's bus-min of that level (wuji DT qcom,gpu-pwrlevels-1, speed bin 0xfc, in
+ * gpu_opps order 160 .. 1200 MHz) instead of index 1 for every level: 500 MHz (pandora_gpu_perf=9) votes index 2, 5285156 KBps, where
+ * index 1 (2136718 KBps) was under the DT's range for the level (bus-min 2, bus-freq 3, bus-max 5). The official boards (myron
+ * MyronGpuPower.cpp, sheng gpuVote) vote the level's bus-freq (gpu_opp_bw[], 3 here); bus-min is the smaller step while the
+ * starvation is unproven (P11's busy row and the SUBMIT split decide 3). Only the DDR vote changes: the GX level and corner do not.
+ * pandora_gpu_bw still overrides; wuji-f 0x80000000 (WUJI_F_GPU_BW_LOW) goes back to index 1.
+ */
+#define WUJI_F_GPU_BW_LOW 0x80000000u
+static const uint8_t gpu_opp_bw_min[] __attribute__((section("__DATA_CONST,__const"))) = { 1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 5, 6, 6, 8, 8, 10, 11 };
+static const char gpu_wuji_f_arg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-f";
+static uint32_t gpu_fixed_perf, gpu_fixed_bw;   /* the level-8 vote, for P11's row */
+
 static bool
 gpu_level8(void)
 {
@@ -1726,11 +1739,17 @@ gpu_level8(void)
 	/* 0196: boot-args pandora_gpu_perf (perf index 1..18 into gpu_opps, default 1 = 160 MHz) and
 	 * pandora_gpu_bw (bw index 1..11 into gpu_ddr_kbps, default 1). bb22: frames of ~100 draws took
 	 * 10-15 ms at the lowest level; there is no DCVS yet, the vote holds for the whole boot. */
-	uint32_t perf = 1, bwi = 1;
+	uint32_t perf = 1, bwi = 1, wf = 0;
 	(void)PE_parse_boot_argn("pandora_gpu_perf", &perf, sizeof(perf));
-	(void)PE_parse_boot_argn("pandora_gpu_bw", &bwi, sizeof(bwi));
 	perf = MAX(1u, MIN(perf, (uint32_t)NGPU - 1));
+	_Static_assert(sizeof(gpu_opp_bw_min) == NGPU - 1, "a bus-min index per level");
+	(void)PE_parse_boot_argn(gpu_wuji_f_arg, &wf, sizeof(wf));
+	if (!PE_parse_boot_argn("pandora_gpu_bw", &bwi, sizeof(bwi))) {
+		bwi = (wf & WUJI_F_GPU_BW_LOW) ? 1u : gpu_opp_bw_min[perf - 1];   /* b10 P8 */
+	}
 	bwi = MAX(1u, MIN(bwi, (uint32_t)NBW - 1));
+	gpu_fixed_perf = perf;
+	gpu_fixed_bw = bwi;
 	vote[1] = 1;            /* ack_type: blocking */
 	vote[2] = perf;         /* perf index */
 	vote[3] = bwi;          /* bw index */
@@ -4619,6 +4638,51 @@ gpu_level_for(uint64_t hz, uint32_t top)
 	return l;
 }
 
+/*
+ * b10 (perf P11): the GPU's busy share at the fixed vote, without DCVS (pandora_gpu_perf set): the GMU's XO busy counter, set up with
+ * the three writes gpu_dcvs_thread makes (CX busy mask, countable 5 on power counter 0, enable; Linux a8xx hw_init) and then only
+ * read: no vote, no level, no corner change. Sampled every second; a row every 30 s: the share busy, the busiest second, the seconds
+ * over 50 % and 90 %, and the submissions. Busy near 100 % in the UI stretch says the fixed 500 MHz is the limit; low busy with slow
+ * frames points at the CPU (SUBMIT) or DDR (P8) instead.
+ */
+static void
+gpu_busy_thread(void *arg, wait_result_t result)
+{
+	(void)arg;
+	(void)result;
+	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
+	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
+	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
+	GPU_LOG("[PUGPU] BUSY: counting at the fixed %u MHz, %u KBps (no DCVS), a row every 30 s\n",
+	    gpu_opps[gpu_fixed_perf ? gpu_fixed_perf - 1 : 0].hz / 1000000, gpu_ddr_kbps[gpu_fixed_bw]);
+	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), win_busy = 0, win_ns = 0, peak = 0;
+	uint32_t last_seq = gpu_seqno, over50 = 0, over90 = 0;
+	for (unsigned s = 1; ; s++) {
+		gpu_sleep(1000);
+		const uint64_t busy = gpu_busy_ticks(), t = mach_absolute_time();
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(t - last_t, &ns);
+		const uint64_t busy_ns = MIN(ns, (busy - last_busy) * 625 / 12);   /* 52.083 ns per XO tick */
+		last_busy = busy;
+		last_t = t;
+		win_busy += busy_ns;
+		win_ns += ns;
+		const uint64_t permille = ns ? busy_ns * 1000 / ns : 0;
+		peak = MAX(peak, permille);
+		over50 += permille >= 500;
+		over90 += permille >= 900;
+		if (s % 30 == 0 && win_ns) {
+			const uint32_t seq = gpu_seqno;
+			GPU_LOG("[PUGPU] BUSY: %u s: busy %llu.%llu%% (%llu ms), busiest second %llu%%, seconds over 50%% %u, over 90%% %u, "
+			    "%u submissions\n", s, win_busy * 100 / win_ns, win_busy * 1000 / win_ns % 10, win_busy / 1000000, peak / 10, over50,
+			    over90, seq - last_seq);
+			last_seq = seq;
+			win_busy = win_ns = peak = 0;
+			over50 = over90 = 0;
+		}
+	}
+}
+
 static void
 gpu_dcvs_thread(void *arg, wait_result_t result)
 {
@@ -4854,6 +4918,11 @@ gpu_thread(void *arg, wait_result_t result)
 																thread_t dcvs;   /* 0197 */
 																if (kernel_thread_start(gpu_dcvs_thread, NULL, &dcvs) == KERN_SUCCESS) {
 																	thread_deallocate(dcvs);
+																}
+															} else if (u) {
+																thread_t busy;   /* b10 P11: read-only busy row */
+																if (kernel_thread_start(gpu_busy_thread, NULL, &busy) == KERN_SUCCESS) {
+																	thread_deallocate(busy);
 																}
 															}
 															if (u && metal) {

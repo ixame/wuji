@@ -16,6 +16,11 @@
 // Read only, polled every 20 ms as pandora does while a key is down or changed in the last 10 s, every 50 ms after that (a press
 // shorter than 50 ms is the only one that can be missed): sheng's interrupt path (PDC pin 1 to the GIC through armcpu_spi_attach)
 // is not mapped on wuji yet. The only stores are observer EXT_READL commands.
+// b10: a power report is held at least kPowerMinMs (physical presses and sheng_buttons_press alike), the iOS form of sheng's macOS
+// 420 ms hold (its ButtonProbe.cpp, PR #154): iOS's IOHIDKeyboardFilter delays Consumer Power from a keyboard-conforming service
+// (NativeHidInput's report 2) by kLockKeyDelayMS = 150 ms and drops the press when the release comes inside that delay
+// (processLockKeyDelay), so apfs-131's 150 ms synthetic press never reached backboardd. 300 ms leaves SpringBoard a ~150 ms press,
+// under its 0.4 s long-press timeout.
 // [0] stage (1 mapped, 2 found, 3 polling; negatives: the step that failed), [1] polls, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO 101 control word, [6] arbiter version, [7] bus 0 APIDs, [8] last error, [9] failed reads
 #include <IOKit/IOLib.h>
@@ -39,6 +44,7 @@ constexpr unsigned kPollMs = 20, kIdlePollMs = 50, kIdleAfterMs = 10000;
 constexpr unsigned kBeatMs = 30000, kBeats = 20;
 // Report 2 bits (NativeHidInput): 1 Power, 2 Volume Increment, 3 Volume Decrement.
 constexpr uint32_t kReportPower = 1u << 1, kReportVolumeUp = 1u << 2, kReportVolumeDown = 1u << 3;
+constexpr unsigned kPowerMinMs = 300;
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gCore, gMap, gOwner, gObs, gTlmm;
@@ -122,10 +128,11 @@ void buttonsThread(void *, wait_result_t) {
     if (!setup()) return;
     native_buttons_stats[0] = 3;
     uint32_t last = 0;
-    unsigned quietMs = 0, beatMs = 0, beats = 0;
+    unsigned quietMs = 0, beatMs = 0, beats = 0, powerMs = 0;
     for (;;) {
-        const uint32_t mask = pressed();
+        uint32_t mask = pressed();
         native_buttons_stats[1] = native_buttons_stats[1] + 1;
+        if (!(mask & kReportPower) && (last & kReportPower) && powerMs < kPowerMinMs) mask |= kReportPower;   // b10: held to kPowerMinMs
         if (mask) quietMs = 0;
         if (mask != last) {
             quietMs = 0;
@@ -145,6 +152,7 @@ void buttonsThread(void *, wait_result_t) {
             }
         }
         IOSleep(period);
+        powerMs = (last & kReportPower) ? powerMs + period : 0;
         if (quietMs < kIdleAfterMs) quietMs += period;
     }
 }
@@ -155,10 +163,12 @@ extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *co
     __atomic_store_n(&gSink, sink, __ATOMIC_RELEASE);
 }
 
-// A synthetic press for unattended tests: the mask (report 2 bits) is held for `ms` milliseconds, then released. Returns false without a sink.
+// A synthetic press for unattended tests: the mask (report 2 bits) is held for `ms` milliseconds (power: at least kPowerMinMs), then
+// released. Returns false without a sink.
 extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms) {
     void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
     if (!sink) return false;
+    if ((mask & kReportPower) && ms < kPowerMinMs) ms = kPowerMinMs;
     sink(gSinkContext, mask);
     IOSleep(ms);
     sink(gSinkContext, 0);

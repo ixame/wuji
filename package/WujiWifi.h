@@ -15,6 +15,9 @@ extern "C" {
 #define WUJI_F_WIFI          0x2u        /* survey + milestone 1 (power, PCIe0 link, endpoint, BAR0) */
 #define WUJI_F_WIFI_SURVEY   0x10000u    /* with 0x2: reads only, stop before the first write */
 #define WUJI_F_WIFI_STACK    0x20000u    /* with 0x2: the official stack: own SMMU arena, iMSI, Ath12kWifi nw_wifi_start */
+/* b10 (perf P7) off switch: the stack's worker polls every 1 ms while no MSI is trusted, as before, instead of backing off to 10/20 ms
+ * while the station is off or idle (WujiWifiProbe.cpp idleBackoff). Was a GPU experiment bit of another worktree; nothing here reads it. */
+#define WUJI_F_WIFI_POLL_1MS 0x40000000u
 
 #define WUJI_WIFI_IOVA       0x20000000ull   /* inside the Android cnss window [0x18000000, 0xb0000000) */
 #define WUJI_WIFI_DMA_MIB    96u             /* default arena size (sheng NativeUfs.cpp wifi-dma-mib default) */

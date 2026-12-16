@@ -704,6 +704,31 @@ int controlStart() {
     return 0;
 }
 
+// b10 (perf P7): while no MSI is trusted the worker polled every 1 ms for good, ~840 rounds/s and 4-7 % of a core with nothing to do
+// (apfs-131: "worker rounds 25364 ... cpu-ms 1336 ... frames 0 interrupts 0" every 30 s, never associated). It now backs off once the
+// interface is up, the station is off or idle (no scan, authentication, association or link), no disconnect or power change is
+// draining and the step has had nothing to do for kBackoffAfterMs: it sleeps until the module's next timer, at most kBackoffMs
+// (kDeepBackoffMs after kDeepAfterMs quiet), in msiWait, which returns at once on an MSI or sheng_wifi_wake (a frame queued by
+// WifiNet.cpp, a control request from wifid: scan, join, power). Any busy step, a scan count change or another station state goes
+// straight back to 1 ms. The module's own timer need is read with its interrupt polling briefly off (nw_wifi_wait_ms answers 1 in
+// polling mode). wuji-f 0x40000000 (WUJI_F_WIFI_POLL_1MS) keeps the old 1 ms loop. The real fix stays MSI delivery, then ASPM L1.
+constexpr uint64_t kBackoffAfterMs = 2000, kDeepAfterMs = 30000;
+constexpr unsigned kBackoffMs = 10, kDeepBackoffMs = 20;
+struct Backoff {bool off; uint64_t activeAt; uint32_t scans; uint64_t waits, sleptMs;};
+// Milliseconds to sleep now (0: poll again after the usual 1 ms).
+unsigned idleBackoff(Backoff &b, bool netDone) {
+    const uint64_t now = pNow();
+    const uint32_t scans = nw_wifi_stats.scans;
+    if (b.off || !netDone || scans != b.scans) {b.scans = scans; b.activeAt = now; return 0;}
+    if (now - b.activeAt < kBackoffAfterMs) return 0;
+    nw_wifi_status st{}; nw_wifi_status_get(&st);
+    if ((st.state != NW_STA_OFF && st.state != NW_STA_IDLE) || nw_wifi_teardown_pending()) {b.activeAt = now; return 0;}
+    nw_wifi_irq_mode(1);   // the timers' own wait, not the polling mode's 1
+    const unsigned wait = nw_wifi_wait_ms(now - b.activeAt >= kDeepAfterMs ? kDeepBackoffMs : kBackoffMs);
+    nw_wifi_irq_mode(msiTrusted());
+    return wait > 1 ? wait : 0;
+}
+
 void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
     volatile uint32_t *st = native_wifi_mhi;
     if (!arenaInit(arena)) {st[0] = (uint32_t)-11; return;}
@@ -763,6 +788,10 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
     uint64_t nextReport = 0, sliceStarted = pNowNs(), reportStarted = sliceStarted;
     uint64_t activeNs = 0, longestStep = 0, rounds = 0, yields = 0, reportedCpu = thread_get_runtime_self();
     uint32_t reportedFrames = 0, reportedMsis = 0;
+    Backoff backoff{};
+    backoff.off = (wuji_wifi_board_flags() & WUJI_F_WIFI_POLL_1MS) != 0;
+    pLog(6, backoff.off ? K("wifi: idle back-off off (wuji-f 0x40000000): 1 ms polling until an MSI")
+                        : K("wifi: idle back-off 10/20 ms while polling with the station off or idle"));
     for (uint64_t n = 0;; ++n) {
         const uint64_t began = pNowNs();
         const int busy = nw_wifi_step();
@@ -773,12 +802,21 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
         msiConfirm();
         if (!busy) {
             if (msiTrusted()) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
-            else IOSleep(1);
+            else if (const unsigned wait = idleBackoff(backoff, netDone)) {
+                const uint64_t from = pNow();
+                msiWait(wait);
+                backoff.waits++; backoff.sleptMs += pNow() - from;
+            } else {
+                IOSleep(1);
+            }
             sliceStarted = pNowNs();
-        } else if (pNowNs() - sliceStarted >= 4000000) {
-            // Let ready network/input threads run between sustained batches.
-            // This checks pending preemption without adding a fixed sleep.
-            thread_yield_to_preemption(); yields++; sliceStarted = pNowNs();
+        } else {
+            backoff.activeAt = pNow();   // frames move: the 1 ms loop for at least kBackoffAfterMs after the last busy step
+            if (pNowNs() - sliceStarted >= 4000000) {
+                // Let ready network/input threads run between sustained batches.
+                // This checks pending preemption without adding a fixed sleep.
+                thread_yield_to_preemption(); yields++; sliceStarted = pNowNs();
+            }
         }
         const uint64_t now = pNow();
         if (now >= nextReport) {
@@ -796,8 +834,9 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
             // waits), the frames handed to the network side and the interrupts that woke it.
             const uint64_t cpu = thread_get_runtime_self(); uint64_t cpuNs = 0; absolutetime_to_nanoseconds(cpu - reportedCpu, &cpuNs);
             const uint32_t frames = nw_wifi_stats.frames, msis = gMsiCount;
-            native_wifi_logf(6, K("wifi: worker cpu-ms %llu step-ms %llu frames %u interrupts %u"), cpuNs / 1000000, activeNs / 1000000,
-                            frames - reportedFrames, msis - reportedMsis);
+            native_wifi_logf(6, K("wifi: worker cpu-ms %llu step-ms %llu frames %u interrupts %u back-off %llu ms in %llu waits"),
+                            cpuNs / 1000000, activeNs / 1000000, frames - reportedFrames, msis - reportedMsis, backoff.sleptMs, backoff.waits);
+            backoff.sleptMs = backoff.waits = 0;
             reportedCpu = cpu; reportedFrames = frames; reportedMsis = msis;
             activeNs = longestStep = rounds = yields = 0; reportStarted = end;
         }

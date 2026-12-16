@@ -42,8 +42,9 @@
 // ring with every taken frame cleared, kKeepMs, the request / memory / diag entry points, publishService, the lock-sound press) in
 // wuji's idiom: WUJI_LOG / WA_STR, everything in the run-time State, gPending bit 2 for a request, the polled link. wuji-specific: the
 // AW88480 ladder at each start (zeros proven back, ON, 60 ms of zeros with a return, 8 slots of zeros queued, UNMUTE; down: 80 ms of
-// zeros, DOWN, then the graph stops) and the b6 safety rules; without wuji-f 0x400 (or with the battery under 30 %, a latched amplifier
-// fault, three DSP stalls, or after wuji_audio_quiesce) the same ladder runs "dry": the same timing, the amplifiers never called.
+// zeros, DOWN, then the graph stops) and the b6 safety rules; without wuji-f 0x400 or 0x1000000 (or with the battery under 30 %, a
+// latched amplifier fault, three DSP stalls, or after wuji_audio_quiesce) the same ladder runs "dry": the same timing, the amplifiers
+// never called. b10: 0x1000000 (WUJI_F_AUDIO_SPEAKERS) is the service with the speakers and no boot tone (loadForService).
 #include <IOKit/IOLib.h>
 #include "WujiLog.h"
 #include <IOKit/IOMemoryDescriptor.h>
@@ -167,7 +168,7 @@ constexpr uint32_t kTonePeriods = 100, kTailMs = 120, kBatteryMin = 30, kWriteMs
 // speakers (then dry), the dry ladder's stand-ins for the amplifier calls (apfs-123: ON about 6 ms an amplifier, UNMUTE about 22 ms),
 // the dry boot's lock-sound press (after offline-hid-auto-home=200 and apfs-123's ~125 s service start).
 constexpr uint32_t kRingFrames = SHENG_AUDIO_RING_FRAMES, kLeadFrames = 30 * kPeriodFrames, kKeepMs = 5000;
-constexpr uint32_t kCheckMs = 50, kStallMs = 200, kMaxStalls = 3, kDryOnMs = 12, kDryUnmuteMs = 44, kLockPressS = 260;
+constexpr uint32_t kCheckMs = 50, kStallMs = 200, kMaxStalls = 3, kDryOnMs = 12, kDryUnmuteMs = 44, kLockPressS = 260, kLockHoldMs = 300;
 constexpr int64_t kDriftLimit = 3 * kPeriodFrames;
 static_assert(kPeriodFrames == SHENG_AUDIO_PERIOD_FRAMES && kRate == SHENG_AUDIO_RATE && kChannels == SHENG_AUDIO_OUT_CHANNELS, "ABI");
 static_assert((kRingFrames & (kRingFrames - 1)) == 0, "the ring index wraps with a mask");
@@ -824,6 +825,18 @@ bool pathUp() {
     return true;
 }
 
+// The speakers may play: the boot tone's bit (0x400) or b10's service-only bit (0x1000000). Each start still checks the battery, the
+// loaded scripts, a latched fault, the stalls and the quiesce (startOutput).
+bool speakersAsked() {return (g->flags & (WUJI_F_AUDIO_TONE | WUJI_F_AUDIO_SPEAKERS)) != 0;}
+// Both amplifiers' scripts read, written and read back (LOAD: powered down and muted afterwards, no I2S clock needed); once a boot.
+unsigned loadAmps() {
+    const unsigned scripts = wuji_audio_amp_load();
+    g->loadTried = true;
+    g->ampsLoaded = scripts ? wuji_audio_amp_power(WUJI_AMP_LOAD) : 0;
+    WUJI_LOG("audio: amplifiers loaded %#x (scripts %#x)\n", g->ampsLoaded, scripts);
+    return g->ampsLoaded;
+}
+
 // The boot tone (wuji-f 0x400, b6), before the service: once a boot, the battery at kBatteryMin % or more (BOP and the boost run from
 // VBAT), both amplifiers' scripts written and read back before anything clocks. The path goes down again after it (the service brings
 // it up once more). Without 0x400 nothing here: the service's pathUp is the graphs' check.
@@ -834,12 +847,7 @@ void speaker() {
         WUJI_LOG("audio: tone skipped: battery %d%% (state %d), tones %d\n", percent, state, native_audio_stats[14]);
         return;
     }
-    const unsigned scripts = wuji_audio_amp_load();
-    const unsigned loaded = scripts ? wuji_audio_amp_power(WUJI_AMP_LOAD) : 0;
-    g->loadTried = true;
-    g->ampsLoaded = loaded;
-    WUJI_LOG("audio: amplifiers loaded %#x (scripts %#x)\n", loaded, scripts);
-    if (!loaded || !pathUp()) return;
+    if (!loadAmps() || !pathUp()) return;
     if (graphs(WAR_OP_GRAPH_PREPARE) && graphs(WAR_OP_GRAPH_START)) {
         native_audio_stats[14] = native_audio_stats[14] + 1;
         g->next = g->done = 0;
@@ -1045,6 +1053,14 @@ void runLine(const char *what) {
 // plug-in asks again.
 void abortOutput() {
     if (!g->dry) (void)wuji_audio_amp_power(WUJI_AMP_DOWN);
+    // b10 review: a latched amplifier fault (a bad status, a failed status read, one that did not come on or unmute) also drives both
+    // reset pins low (wuji_audio_quiesce: one TLMM write each, no I2C), before the graph stops: the I2C DOWN above returns no result
+    // and may not have reached a part whose bus just failed. With b10 the ladder runs at every system sound, not once a boot. The rest
+    // of the boot is dry either way (ampFault, quiesced).
+    if (!g->dry && g->ampFault) {
+        wuji_audio_quiesce();
+        WUJI_LOG("audio: amplifiers held in reset\n");
+    }
     g->ampsOn = 0;
     graphs(WAR_OP_GRAPH_STOP);
     g->running = g->warm = false;
@@ -1081,14 +1097,10 @@ bool startOutput() {
     if (g->running) return true;
     g->runAt = nowMs();
     const int32_t state = &native_battery_stats ? native_battery_stats[0] : -1, percent = state == 4 ? native_battery_stats[1] : -1;
-    const bool speakersAsked = (g->flags & WUJI_F_AUDIO_TONE) != 0;
-    if (speakersAsked && !g->loadTried && percent >= (int32_t)kBatteryMin) {   // no boot tone ran: the scripts once, here
-        g->loadTried = true;
-        const unsigned scripts = wuji_audio_amp_load();
-        g->ampsLoaded = scripts ? wuji_audio_amp_power(WUJI_AMP_LOAD) : 0;
-        WUJI_LOG("audio: amplifiers loaded %#x (scripts %#x)\n", g->ampsLoaded, scripts);
-    }
-    const bool speakers = speakersAsked && g->ampsLoaded && !g->ampFault && g->stalls < kMaxStalls && !g->quiesced &&
+    const bool asked = speakersAsked();
+    // Neither the tone nor loadForService loaded them (the battery was under kBatteryMin then): the scripts once, here.
+    if (asked && !g->loadTried && percent >= (int32_t)kBatteryMin) (void)loadAmps();
+    const bool speakers = asked && g->ampsLoaded && !g->ampFault && g->stalls < kMaxStalls && !g->quiesced &&
                           percent >= (int32_t)kBatteryMin;
     g->dry = !speakers;
     g->why = WhyNone;
@@ -1220,14 +1232,17 @@ bool publishEarly() {
     return true;
 }
 
-// sheng lockSoundThread (no wuji-f bit: dry runs only): at kLockPressS of uptime one synthetic power press locks the screen and
-// SpringBoard plays its lock sound through the audio server, the plug-in and this service.
+// sheng lockSoundThread (no wuji-f bit; dry and b10 speaker boots, not with the boot tone): at kLockPressS of uptime one synthetic power
+// press locks the screen and SpringBoard plays its lock sound through the audio server, the plug-in and this service. b10: held
+// kLockHoldMs, not sheng's 150 ms: iOS's IOHIDKeyboardFilter (processLockKeyDelay, kLockKeyDelayMS 150) holds Consumer Power from a
+// keyboard-conforming service back for 150 ms and drops the press if the release comes first, as apfs-131's 149 ms press was dropped
+// (no 0xC/0x30 event in backboardd in any boot). ButtonProbe.cpp's sheng_buttons_press enforces the same minimum.
 void lockSoundThread(void *, wait_result_t) {
     uint64_t up = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &up);
     const uint64_t at = (uint64_t)kLockPressS * 1000000000ULL;
     if (up < at) IOSleep((uint32_t)((at - up) / 1000000ULL));
-    native_audio_service[6] = sheng_buttons_press(1u << 1, 150) ? 1 : -1;
+    native_audio_service[6] = sheng_buttons_press(1u << 1, kLockHoldMs) ? 1 : -1;
     WUJI_LOG("audio: lock-sound press: %d\n", native_audio_service[6]);
 }
 
@@ -1241,16 +1256,26 @@ void serviceUp() {
     }
     __atomic_store_n(&g->serving, 1u, __ATOMIC_RELEASE);
     __atomic_or_fetch(&g->ctl->state, ShengAudioOutputReady, __ATOMIC_ACQ_REL);
-    native_audio_serve[0] = (g->flags & WUJI_F_AUDIO_TONE) ? 0 : 1;
+    native_audio_serve[0] = speakersAsked() ? 0 : 1;
     astage(AuServing);
     WUJI_LOG("audio: service serving (%d, %s) after %d ms, %d requests before, want %#x\n", native_audio_service[0],
-             (g->flags & WUJI_F_AUDIO_TONE) ? kSpeakers : kDry, (int32_t)msSince(g->threadAt), native_audio_service[3],
+             speakersAsked() ? kSpeakers : kDry, (int32_t)msSince(g->threadAt), native_audio_service[3],
              __atomic_load_n(&g->want, __ATOMIC_ACQUIRE));
     if (!(g->flags & WUJI_F_AUDIO_TONE)) {
         thread_t thread = nullptr;
         if (kernel_thread_start(lockSoundThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     }
     serve();
+}
+
+// b10 (wuji-f 0x1000000 without 0x400): the scripts once, before the path comes up, in the boot tone's proven order (speaker(): load,
+// then pathUp); nothing is powered (LOAD leaves both amplifiers down and muted). With the battery under kBatteryMin now, startOutput
+// loads them at the first start that finds it at kBatteryMin or more.
+void loadForService() {
+    if (!(g->flags & WUJI_F_AUDIO_SPEAKERS) || (g->flags & WUJI_F_AUDIO_TONE) || g->loadTried) return;
+    const int32_t state = &native_battery_stats ? native_battery_stats[0] : -1, percent = state == 4 ? native_battery_stats[1] : -1;
+    if (percent >= (int32_t)kBatteryMin) (void)loadAmps();
+    else WUJI_LOG("audio: amplifiers not loaded yet: battery %d%% (state %d)\n", percent, state);
 }
 
 // For wuji_audio_quiesce: the amplifiers' reset pins (WujiAudioAmp.c wa_reset, DT reset-gpio <&tlmm 0x72 0> / <&tlmm 0x45 0>), mapped
@@ -1330,6 +1355,7 @@ void bringUp() {
     stage(StSpf);
     WUJI_LOG("audio: SPF ready after %d ms\n", native_audio_stats[15]);
     speaker();
+    loadForService();
     serviceUp();   // serves for good once serving
     // Without the service the link is kept alive (the DSP's messages read, SMP2P answered): every 250 ms, or at once when WujiSoccp.cpp
     // forwards one of the DSP's doorbells.

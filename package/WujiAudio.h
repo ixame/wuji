@@ -19,6 +19,12 @@
  *                                  (never off), resets high, ids read); never starts the DSP, never writes an amplifier register
  *   0x04000000 WUJI_F_AUDIO_32     32-bit I2S slots (3.072 MHz bit clock) instead of 16-bit (1.536 MHz): the board's format
  *                                  (resourcemanager MI2S-LPAIF-RX-PRIMARY 48 kHz, 2 x 32 bits; the amplifiers' I2SCTRL1 0x24e8)
+ *   0x01000000 WUJI_F_AUDIO_SPEAKERS  b10: the service with the speakers and no boot tone: the scripts loaded once before the path
+ *                                  comes up (the tone's order), then every start runs the AW88480 ladder with the same rules as
+ *                                  0x400's service (battery >= 30 %, -6 dB clamp, status every 50 ms, DOWN before the graph stops,
+ *                                  quiesce on reboot and panic); the lock-sound press at 260 s as in the dry mode. Clear: dry (the
+ *                                  fallback). The bit is outside the << 8/16/24 slots (audio's three are taken); it was the sleep
+ *                                  test's (WUJI_F_SLEEP_DRY_RUN), which left this tree, and nothing here reads it otherwise.
  */
 #ifndef WUJI_AUDIO_H
 #define WUJI_AUDIO_H
@@ -32,6 +38,7 @@ extern "C" {
 #define WUJI_F_AUDIO_TONE 0x00000400u
 #define WUJI_F_AUDIO_LOOK 0x00040000u
 #define WUJI_F_AUDIO_32   0x04000000u
+#define WUJI_F_AUDIO_SPEAKERS 0x01000000u
 
 /* WujiAudio.cpp: the start hook (LegacyDisplayProbe.cpp, after wuji_battery_start()). Returns at once; does nothing when the bit
  * is clear. */
