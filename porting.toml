@@ -491,19 +491,19 @@ evidence = []
 id = "audio"
 status = "implemented"
 components = []
-paths = ["firmware/adsp/**", "package/*Audio*", "package/GeniI2c.*"]
+paths = ["firmware/adsp/**", "firmware/audio/**", "package/*Audio*", "package/GeniI2c.*", "scripts/stage-audio-firmware.py"]
 inputs = [
   "ADSP (LPASS Q6) firmware from the tablet's /vendor/firmware_mnt/image: adsp.mdt with adsp.b00-b54 and adsp_dtb.mdt with adsp_dtb.b00-b02 (PAS images), plus the adsp*.jsn service-registry files (proprietary-files.txt ADSP section, firmware/adsp/manifest.json).",
   "Two Awinic AW882xx smart amplifiers on i2c@a90000 (QUP SE4, SDA/SCL GPIO 36/37): 0x34 (channel 0, reset GPIO 114) and 0x37 (channel 1, reset GPIO 69); supplies L1G_E0 1.2 V and L12B_E0 1.8 V; speakers fed from the primary MI2S (GPIO 122 SCK, 123 DATA0, 124 DATA1, 125 WS).",
   "ADSP numbers: SMEM pid 2, SMP2P items 443 in / 429 out, crash item 423, IPCC client 3 (LPASS) on SPI 246; audio streams SID 0x1001/0x80 and 0x1041/0x20 (see memory).",
 ]
 configuration = [
-  "No audio component is selected. wuji-f 0x4 starts package/WujiAudio.cpp (the GLINK/SMEM engine of WujiSoccp.cpp, itself sheng AdspProbe.cpp, plus sheng AudioProbe.cpp's GPR/APM commands) last in the staged feature thread; 0x40000 is the read-only look mode, 0x400 a 3 s 750 Hz tone, 0x4000000 32-bit I2S slots.",
-  "WujiAudioPas.c loads the ADSP with SCM PAS from /private/var/ngpu/firmware/qcom/adsp/ (Data addon, staged by hand so far); WujiAudioAmp.c replays Android register dumps aw882xx-34.txt/aw882xx-37.txt from /private/var/ngpu/firmware/audio/.",
+  "No audio component is selected. wuji-f 0x4 starts package/WujiAudio.cpp (the GLINK/SMEM engine of WujiSoccp.cpp, itself sheng AdspProbe.cpp, plus sheng AudioProbe.cpp's GPR/APM commands) last in the staged feature thread; 0x40000 is the read-only look mode, 0x400 the tone (once per boot, battery >= 30 %: both amplifiers loaded from their scripts, powered with Awinic's start sequence and unmuted 12 dB below the acf's volume while zeros stream, a 1 s 1 kHz -24 dBFS tone on the primary MI2S SD1, the DSP's return of zero periods required before the power-up and the unmute, the amplifiers' status read every 50 ms, muted and down before the graph stops), 0x4000000 32-bit I2S slots (the board's 48 kHz 2 x 32-bit format; the tone boot is wuji-f 0x42204af).",
+  "WujiAudioPas.c loads the ADSP with SCM PAS from /private/var/ngpu/firmware/qcom/adsp/; WujiAudioAmp.c replays the register scripts aw882xx-34.txt/aw882xx-37.txt from /private/var/ngpu/firmware/audio/. scripts/stage-audio-firmware.py OUT stages both for the Data addon (addon-add-dir.py IN.bin OUT.bin firmware OUT/firmware): the ADSP files checked against firmware/adsp/manifest.json and adsp.mdt (bss segments 29 and 53 have no file), and the scripts derived from the tablet's aw882xx_acf.bin Music profile (channel 0 = 0x34, 1 = 0x37; 106 registers 0x03-0x89 in Android's load order with aw_dev_reg_value_check's masks, so a replay leaves the amp powered down and muted; pinned in firmware/audio/manifest.json). The kernel takes 0x03-0x7f (96) and never writes the test, trim and efuse registers among them (0x2f, 0x30, 0x6f-0x75: read and compared only).",
   "Period buffer: 64 KiB at 0xAF000000 (below 4 GiB, Device mapping), 48 kHz stereo, 480-frame periods, 4 in flight.",
 ]
 procedure = [
-  "Boot with wuji-f 0x40004 (look) and read the audio: lines, then 0x4 to start the ADSP, then 0x404 for the tone.",
+  "Stage the audio firmware (scripts/stage-audio-firmware.py) into the Data addon, boot with wuji-f 0x42204af and read the audio: lines (expected ladder: amplifiers loaded -> ADSP started -> SPF ready -> SMMU -> PRM 3072000 Hz -> graphs -> on (muted) -> unmuted -> tone done -> down). Back to look mode: 0x2600af.",
 ]
 findings = [
   "Observed on the device (apfs-109, apfs-111, look mode): audio: adsp survey items 0x30c sk 0xffffffff ours 0 theirs 0, so the boot loaders leave the ADSP off and wuji must start it; no PAS, ARC or BCM line has been logged yet.",
@@ -514,7 +514,7 @@ findings = [
 completion = ["The ADSP reaches SPF ready, both amplifiers answer, and the tone plays through the primary MI2S.", "Playback and capture work through the DSP route and the official audio service."]
 limits = [
   "The ADSP has never been started on wuji and no sound has played.",
-  "The amplifier register dumps (aw882xx-34.txt, aw882xx-37.txt) are not pinned in proprietary-files.txt yet: they have not been captured into a known location.",
+  "The tablet's aw882xx_acf.bin (sha256 adb968a5...) differs from the public vendor-tree copy (8db79c0e...) in BSTCTRL14 0x42 (0x81a0, not 0x89a0): only the device file is pinned and used.",
   "There is no AudioProbe/ShengAudioService/HAL plug-in path; the DSP route ends at a test tone.",
 ]
 next_action = [

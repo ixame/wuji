@@ -33,8 +33,8 @@
  *      the SE interrupt is never routed: the transfers poll).
  *   5. The first transfer.
  * b5 amp stage 1 (wuji only; GeniI2c.c stays byte-identical to sheng): after a failed transfer the engine's late CMD_FAILURE / CMD_DONE
- * are awaited (1 ms) and cleared, so they cannot fail the next one; SE4's I/O registers and the pads are logged at open; GPIO 37's pad
- * can be sampled through one transfer; wuji_audio_i2c_rung gives the id ladder's rungs B (SE I/O init), C (I2C pull) and D (100 kHz).
+ * are awaited (1 ms) and cleared, so they cannot fail the next one; SE4's I/O registers and the pads are logged at open. apfs-121: both
+ * amplifiers answered on the bus as opened, so b5's id ladder (rungs B-D: SE I/O init, I2C pull, 100 kHz) and its SCL pad sampler are gone.
  *
  * apfs-109 freeze: ml_io_map's entries are KMA_PERMANENT (osfmk/arm/io_map.c), and ml_io_unmap of one panics in vm_map_delete with
  * kernel_map locked. Every window here comes from ml_io_map_unmappable (VM_WIMG_IO), which ml_io_unmap can take back.
@@ -144,18 +144,11 @@ wuji_audio_gpio(unsigned n, unsigned func, unsigned pull, unsigned ma, int out)
 #define WA_CGC_CTRL      0x28u
 #define WA_DMA_GEN_CFG   0xe30u
 #define WA_GENI_IOS      0x908u
-/* b5 amp rung D: 100 kHz from 19.2 MHz (Linux geni_i2c_clk_map_19p2mhz {100 kHz, 7, 10, 12, 26}). */
-#define WA_CLK_CFG_100K  ((7u << 4) | 1u)
-#define WA_SCL_100K      ((10u << 20) | (12u << 10) | 26u)
-/* TLMM control bit 13: the I2C pull (pinctrl-kaanapali.c i2c_pull_bit = 13; DT qupv3_se4_i2c pins qcom,i2c_pull). */
-#define WA_I2C_PULL      (1u << 13)
-
 typedef struct {
 	GeniI2c bus;
 	vm_offset_t vote, gcc18, se;   /* kept mapped while the bus is open (vote and gcc18 for good) */
 	uint32_t vote_before;
-	int level;                     /* SE4's 19.2 MHz CLK_SEL level found at open (-1: none) */
-	bool open, announced, sample;  /* sample: GPIO 37's pad level sampled through the next transfer (wuji_audio_i2c_sample_scl) */
+	bool open, announced;
 } WaBus;
 
 static WaBus *wa;   /* IOMallocZero at the first open: the kernel's __DATA has one page left */
@@ -274,7 +267,7 @@ se4_setup(vm_offset_t se, int level, uint32_t dfsr)
 		WUJI_LOG("audio i2c: SE4 keeps the boot loader's clock %#x, SCL counters %#x\n", clk, scl);
 	} else {
 		if (level < 0 && !(dfsr & 1u) && se4_rcg_xo()) {
-			level = wa->level = 0;
+			level = 0;
 		}
 		if (level < 0) {
 			WUJI_LOG("audio i2c: SE4: no 19.2 MHz source level (DFS %#x): not set up\n", dfsr);
@@ -333,7 +326,6 @@ wuji_audio_i2c_open(void)
 	}
 	uint32_t cfg = 0, dfsr = 0;
 	const int level = se4_xo_level(&cfg, &dfsr);
-	wa->level = level;
 	WUJI_LOG("audio i2c: SE4 RCG cmd %#x cfg %#x dfs %#x: 19.2 MHz level %d\n", io_rd(wa->gcc18, WA_GCC_SE4_RCG), cfg, dfsr, level);
 	/* The SE: I2C firmware, idle, FIFO not fused off, then its clock and timing. */
 	WUJI_LOG("audio i2c: next: SE4 %#x\n", WA_SE_PA);
@@ -392,65 +384,6 @@ wuji_audio_i2c_state(void)
 	    io_rd(se, WA_CLK_SEL), io_rd(se, GENI_CLK_CFG), io_rd(se, GENI_SCL_COUNTERS), WA_SDA, csda, sda, WA_SCL, cscl, scl);
 }
 
-/* b5 amp critic C2: GPIO 37's pad (TLMM io bit 0) sampled through the next transfer; its log line counts the lows and the edges. */
-void
-wuji_audio_i2c_sample_scl(void)
-{
-	if (wa) {
-		wa->sample = true;
-	}
-}
-
-/* b5 amp stage 1 ladder, one rung on the open bus (the caller retries the ids after each):
- *   1 (B) geni_se_init's I/O writes, only when OUTPUT_CTRL is not 0x7f or the clock gating controls are off; the clock is kept.
- *   2 (C) GPIO 36/37 control bit 13, the I2C pull (DT qcom,i2c_pull: 0x7 -> 0x2007); only on pins muxed to qup1_se4. The caller has
- *         the amplifiers' rails up before (a strong pull into an unpowered part back-powers it).
- *   3 (D) 100 kHz from the 19.2 MHz level (CLK_CFG 0x71, SCL counters 0x00a0301a).
- * The engine is set up again (geni_i2c_prepare) after B and D. 0: applied; EALREADY: nothing to change; ENOTSUP: no 19.2 MHz level. */
-int
-wuji_audio_i2c_rung(unsigned rung)
-{
-	if (!wa || !wa->open) {
-		return ENXIO;
-	}
-	const vm_offset_t se = wa->se;
-	if (rung == 1) {
-		const uint32_t out = io_rd(se, WA_OUTPUT_CTRL), cgc = io_rd(se, WA_CGC_CTRL);
-		if (out == 0x7fu && (cgc & 0x7fu) == 0x7fu) {
-			WUJI_LOG("audio i2c: rung B: output_ctrl %#x cgc %#x already set: skipped\n", out, cgc);
-			return EALREADY;
-		}
-		se4_io_init(se);
-	} else if (rung == 2) {
-		bool changed = false;
-		static const uint8_t pin[2] __attribute__((section("__DATA_CONST,__const"))) = {WA_SDA, WA_SCL};
-		for (unsigned i = 0; i < 2; i++) {
-			const uint32_t ctl = wuji_audio_gpio_read(pin[i], NULL);
-			if (ctl != 0xffffffffu && ((ctl >> 2) & 0xfu) == 1u && !(ctl & WA_I2C_PULL)) {
-				wuji_audio_gpio(pin[i], 1, WA_I2C_PULL | 3u, 2, -1);
-				changed = true;
-			}
-		}
-		return changed ? 0 : EALREADY;
-	} else if (rung == 3) {
-		if (wa->level < 0) {
-			WUJI_LOG("audio i2c: rung D: no 19.2 MHz level: skipped\n");
-			return ENOTSUP;
-		}
-		io_wr(se, WA_CLK_SEL, (uint32_t)wa->level);
-		io_wr(se, GENI_CLK_CFG, WA_CLK_CFG_100K);
-		io_wr(se, GENI_SCL_COUNTERS, WA_SCL_100K);
-	} else {
-		return EINVAL;
-	}
-	uint32_t config = 0;
-	const GeniIo gio = {wa_se_rd, wa_se_wr, (void *)se};
-	const int err = geni_i2c_prepare(&wa->bus, &gio, 0, &config) ? EIO : 0;
-	WUJI_LOG("audio i2c: rung %c: engine set up again: %d (config %#x)\n", 'A' + (int)rung, err, config);
-	wuji_audio_i2c_state();
-	return err;
-}
-
 /* Write nw (1..8) bytes; or write nw (1..4) bytes holding the stop condition, then read nr (1..4) bytes. AudioProbe.cpp transfer(). */
 int
 wuji_audio_i2c(uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r, unsigned nr)
@@ -468,43 +401,20 @@ wuji_audio_i2c(uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r, unsigned
 	}
 	GeniI2c *g = &wa->bus;
 	g->address = addr;
-	/* b5 amp critic C2: GPIO 37's pad sampled in bursts of 32 reads in place of the 20 us waits (and once before the first poll),
-	 * 16384 samples at most, then the plain waits again. The window is mapped before the transfer starts. */
-	vm_offset_t pin = 0;
-	uint32_t lows = 0, edges = 0, samples = 0, level = 1;
-	if (wa->sample) {
-		wa->sample = false;
-		pin = wa_map(WA_TLMM_PA + WA_SCL * 0x1000u, 0x1000);
-	}
 	if (nr ? geni_i2c_start_read_bytes(g, w, nw, nr) : geni_i2c_start_write_bytes(g, w, nw)) {
-		if (pin) ml_io_unmap(pin, 0x1000);
 		return EBUSY;
 	}
 	int res = GeniPending;
 	for (unsigned stage = 0; stage < 3 && res == GeniPending; stage++) {
 		for (unsigned i = 0; i < 1000 && res == GeniPending; i++) {
-			const bool sampling = pin && samples < 16384u;
-			if (sampling) {
-				for (unsigned k = 0; k < 32; k++) {
-					const uint32_t b = io_rd(pin, 4) & 1u;
-					lows += b ^ 1u;
-					edges += b ^ level;
-					level = b;
-				}
-				samples += 32;
-			}
 			res = geni_i2c_poll(g);
-			if (res == GeniPending && !sampling) {
+			if (res == GeniPending) {
 				delay(20);
 			}
 		}
 		if (res == GeniPending) {
 			res = geni_i2c_timeout(g);   /* cancel, then abort, then give up: the third call always ends the transfer */
 		}
-	}
-	if (pin) {
-		ml_io_unmap(pin, 0x1000);
-		WUJI_LOG("audio i2c: GPIO %u (SCL) io through %#x: %u low of %u samples, %u edges\n", WA_SCL, addr, lows, samples, edges);
 	}
 	if (res == GeniDone) {
 		for (unsigned i = 0; i < nr; i++) {

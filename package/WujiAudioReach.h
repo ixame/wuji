@@ -2,7 +2,8 @@
 /* wuji audio (wuji-f 0x4): the audio DSP's packet router (GPR) and graph manager (APM/PRM) packets, as UniXNU-sheng's ShengGpr.h and
  * ShengAudioReach.h (package/ShengGpr.h, ShengAudioReach.h; same opcodes, module ids, instance ids and layouts) with the speaker's I2S
  * interface as a parameter: sheng plays through the secondary MI2S (SD1), wuji through the primary MI2S (DT canoe_snd
- * qcom,pri-mi2s-gpios, msm-mi2s-master; data 0 on GPIO 123) and the sample width is a choice (16 or 32 bits). Names carry a wuji_
+ * qcom,pri-mi2s-gpios, msm-mi2s-master; the speakers on SD1 = data 1, GPIO 124, as the board's ACDB has it) and the sample width is a
+ * choice (16 or 32 bits). Names carry a wuji_
  * prefix so that a build holding sheng's own files links. Pure encoding: no I/O, no waits. */
 #ifndef WUJI_AUDIO_REACH_H
 #define WUJI_AUDIO_REACH_H

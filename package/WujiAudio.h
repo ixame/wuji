@@ -8,11 +8,13 @@
  * The bitmask boot argument "wuji-f" (uint32): nothing in these files runs unless WUJI_F_AUDIO is set. Sub-options follow the
  * convention "feature bit << 8, << 16, << 24" so that features with bits below 0x100 never collide:
  *   0x00000004 WUJI_F_AUDIO        ADSP start (or attach) + GLINK + "adsp_apps" + SPF ready + amplifier ids + graphs opened (silent)
- *   0x00000400 WUJI_F_AUDIO_TONE   also: amplifiers powered from their register scripts, graphs started, 3 s 750 Hz tone at -18 dBFS
- *   0x00040000 WUJI_F_AUDIO_LOOK   survey only: SMEM/SMP2P state, amplifier ids (b5 amp stage 1: resets low, amp rails L12B_E0 /
- *                                  L1G_E0 voted on (never off), resets high, then the id ladder: SE4 I/O init, I2C pull, 100 kHz);
- *                                  never starts the DSP, never writes an amplifier register
- *   0x04000000 WUJI_F_AUDIO_32     32-bit I2S slots (3.072 MHz bit clock) instead of 16-bit (1.536 MHz), for amplifiers set up so
+ *   0x00000400 WUJI_F_AUDIO_TONE   also, once per boot and only with the battery at 30 % or more: the amplifiers loaded from their
+ *                                  register scripts, the graphs started on the primary MI2S SD1, a 1 s 1 kHz tone at -24 dBFS (10 ms
+ *                                  ramps) between zeros, the amplifiers unmuted 12 dB below the acf's volume (WujiAudioAmp.c)
+ *   0x00040000 WUJI_F_AUDIO_LOOK   survey only: SMEM/SMP2P state, amplifier ids (resets low, amp rails L12B_E0 / L1G_E0 voted on
+ *                                  (never off), resets high, ids read); never starts the DSP, never writes an amplifier register
+ *   0x04000000 WUJI_F_AUDIO_32     32-bit I2S slots (3.072 MHz bit clock) instead of 16-bit (1.536 MHz): the board's format
+ *                                  (resourcemanager MI2S-LPAIF-RX-PRIMARY 48 kHz, 2 x 32 bits; the amplifiers' I2SCTRL1 0x24e8)
  */
 #ifndef WUJI_AUDIO_H
 #define WUJI_AUDIO_H
@@ -59,23 +61,28 @@ int wuji_audio_i2c(uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r, unsi
 void wuji_audio_i2c_close(void);
 /* b5 amp stage 1 (reads only): SE4 FORCE_DEFAULT / OUTPUT_CTRL / CGC_CTRL / GENI_IOS / clock and the GPIO 36/37 pads logged. */
 void wuji_audio_i2c_state(void);
-/* GPIO 37's pad level sampled through the next transfer (one log line: lows, samples, edges). */
-void wuji_audio_i2c_sample_scl(void);
-/* One rung of the id ladder on the open bus: 1 SE4 I/O init (only if OUTPUT_CTRL != 0x7f or CGC off), 2 GPIO 36/37 I2C pull (bit 13),
- * 3 100 kHz. 0 applied, EALREADY nothing to change, ENOTSUP / EIO / ENXIO not applied. */
-int wuji_audio_i2c_rung(unsigned rung);
 
 /* ---- WujiAudioAmp.c ---- */
 #define WUJI_AUDIO_AMPS 2u
 /* Reads both reset pins, holds them low, votes the rails (L12B_E0 1.8 V, L1G_E0 1.2 V, on only), releases the resets and reads each
- * amplifier's id register (0x00; Android: 0x2418) up the bus ladder, then SYSST / SYSCTRL / SYSCTRL2. Bit per amplifier that answered. */
+ * amplifier's id register (0x00), then SYSST / SYSCTRL / SYSCTRL2. Bit per amplifier that answered with 0x2418 (AW88480). */
 unsigned wuji_audio_amp_probe(void);
-/* Loads each amplifier's register scripts (firmware/audio/aw882xx-<addr>.txt: Android's sysfs "reg" dump while playing, optional
- * "[idle]" section) once. Bit per amplifier with a script. */
+/* Reads each amplifier's register script (firmware/audio/aw882xx-<addr>.txt, scripts/stage-audio-firmware.py: the acf's Music
+ * profile with Android's load masks) once. Bit per amplifier with a usable script (no script: never powered). */
 unsigned wuji_audio_amp_load(void);
-/* Powers the amplifiers that have a script up (play values, PLL lock awaited) or down (idle values, else PWDN|AMPPD). Bit per
- * amplifier that reached the state. The I2S bit clock must run before a power-up. */
-unsigned wuji_audio_amp_power(int on);
+/* The amplifier phases, in order (each acts on the amplifiers the previous one left; bit per amplifier that reached it):
+ *   WUJI_AMP_LOAD    soft reset, the script written and read back; powered down, muted (no I2S clock needed)
+ *   WUJI_AMP_ON      PWDN = 0, PLL lock, AMPPD = 0, boost: still muted (the I2S bit clock must run)
+ *   WUJI_AMP_UNMUTE  ULS_HMUTE and HMUTE off, VOL ramped from mute to the capped playing value (the DSP must stream zeros)
+ *   WUJI_AMP_DOWN    every amplifier that is on: mute, 10 ms, TX off, AMPPD, PWDN (before the I2S stops; every error path) */
+#define WUJI_AMP_DOWN   0
+#define WUJI_AMP_LOAD   1
+#define WUJI_AMP_ON     2
+#define WUJI_AMP_UNMUTE 3
+unsigned wuji_audio_amp_power(int phase);
+/* SYSST and SYSINT of every amplifier that is on: bit per amplifier with a fault (UVLS, BSTOCS, OCDS, OTHS) or a failed read. The
+ * caller mutes (WUJI_AMP_DOWN) on any bit; it runs this at least every 100 ms while an amplifier is on. */
+unsigned wuji_audio_amp_check(void);
 
 /* ---- shared state for the boot log (BootLog.c prints these weak symbols; layout in WujiAudio.cpp) ---- */
 extern volatile int32_t native_adsp_stats[16];

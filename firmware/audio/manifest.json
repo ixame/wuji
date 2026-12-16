@@ -1,0 +1,30 @@
+{
+  "repository": null,
+  "commit": null,
+  "source": "/vendor/firmware/aw882xx_acf.bin; /vendor/etc/acdbdata/canoe_qrd/QRD_acdb_cal.acdb",
+  "prefix": "firmware/audio",
+  "consumer": "package/WujiAudioAmp.c (/private/var/ngpu/firmware/audio/aw882xx-<addr>.txt)",
+  "sources": {
+    "aw882xx_acf.bin": {
+      "bytes": 3580,
+      "sha256": "adb968a510977bd6738c6cc40e336c5ef3cae9d57e4a918a7db1da9d1add1fa5"
+    }
+  },
+  "derived": {
+    "aw882xx-34.txt": {
+      "bytes": 1632,
+      "sha256": "94dbef7075978545824fb4ca37c6376e389c8213af1ee1308686a58a16c338f4"
+    },
+    "aw882xx-37.txt": {
+      "bytes": 1632,
+      "sha256": "0f2181492b86d57410f569239117d5c41119f1dee26e873ef08b095467d029b0"
+    }
+  },
+  "not_staged": {
+    "QRD_acdb_cal.acdb": {
+      "bytes": 3711304,
+      "sha256": "20ddb8ab95127c674ad2ed27c0922bfca280ea5ff0d73f06d2f4e7a2c22dd8ac"
+    }
+  },
+  "provenance": "aw882xx_acf.bin and QRD_acdb_cal.acdb pulled read-only from the TB324ZC (wuji) stock Android on 2026-12-16. The tablet's acf differs from the public proprietary_vendor_lenovo_wuji copy (3628 bytes, sha256 8db79c0e...956a1): BSTCTRL14 0x42 = 0x81a0 instead of 0x89a0 in every profile. scripts/stage-audio-firmware.py turns its Music profile (chip 0x2418, AW88480; channel 0 = 0x34, channel 1 = 0x37) into the derived register scripts, Android's load order with aw_dev_reg_value_check's masks; the acf itself is not staged. The ACDB (canoe_qrd: speaker RX on SD1, VI feedback on SD0) is recorded for the later ACDB-graph route and not staged. Never committed."
+}

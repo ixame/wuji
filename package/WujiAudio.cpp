@@ -2,7 +2,9 @@
 // wuji audio (wuji-f 0x4): the audio DSP (ADSP, LPASS Q6) of wuji (Lenovo TB324ZC, SM8850 "canoe") and the speaker path behind it.
 // Milestone 1: the ADSP started (or found running), SMP2P and GLINK to it, the GPR channel "adsp_apps" up, the DSP's signal processing
 // framework (SPF) ready, the two AW882xx amplifiers answering on their I2C bus, the speaker graphs accepted by the DSP. wuji-f 0x400
-// goes on to a 3 s 750 Hz tone (sheng's 64-sample sine at 48 kHz, -18 dBFS) through the primary MI2S and both amplifiers. Bits: WujiAudio.h.
+// goes on, once per boot and with the battery at 30 % or more, to a 1 s 1 kHz tone at -24 dBFS (10 ms ramps, zeros around it) through
+// the primary MI2S SD1 and both AW88480 amplifiers (WujiAudioAmp.c: loaded, on, unmuted while zeros stream, polled, muted and down
+// before the graph stops, on every path). Bits: WujiAudio.h.
 //
 // Taken over (reuse, not rewrite):
 //   - wuji's WujiSoccp.cpp (itself UniXNU-sheng package/AdspProbe.cpp, whose DSP this is): windows (mapWindow), SMEM under the TCSR
@@ -11,8 +13,8 @@
 //     ADSP's numbers: pid 2, SMP2P 443 in / 429 out, crash item 423, IPCC client 3 (LPASS), as pandora_adsp.c AD_PID, AD_ITEM_P2P_IN/OUT,
 //     AD_ITEM_CRASH and sheng's QCOM_IPCC_CLIENT_LPASS. The QcomSmem / QcomSmp2p / QcomGlink libraries are the ones WujiSoccp.cpp links.
 //   - UniXNU-sheng package/AudioProbe.cpp: the answer ring, command() (one APM command, its basic result), openGraphs, graphs(), submit,
-//     the tone (kSine, playTone), the PRM commands from the PRM's own port (i504), the DSP address = PA | stream index << 32 (i491-i495),
-//     low DRAM for the buffer because the DSP refuses buffers above 4 GiB (i491-i495).
+//     the tone (playTone; its kSine became a 1 kHz -24 dBFS quarter table, b6), the PRM commands from the PRM's own port (i504), the
+//     DSP address = PA | stream index << 32 (i491-i495), low DRAM for the buffer because the DSP refuses buffers above 4 GiB (i491-i495).
 //   - wuji's TouchProbe.cpp smmuStreams mode 3: the S2CR of the firmware's GPI stream 0xb6 (stage 1 off, stage 2 bypass) copied to a free
 //     stream match register for each of the DSP's streams; sheng's lesson that translating contexts for audio streams reset the board.
 //
@@ -48,6 +50,7 @@ extern "C" {
 #include "AppsSmmuLock.h"
 
 extern "C" volatile int32_t wuji_soccp_stats[16] __attribute__((weak_import));
+extern "C" volatile int32_t native_battery_stats[16] __attribute__((weak_import));   // WujiBattery.cpp: [0] 4 published, [1] percent
 // BootLog.c prints these (weak there). native_adsp_stats: [0] stage (Stage; negative: the step that failed), [1] last error, [2] DSP
 // doorbells forwarded by WujiSoccp.cpp, [3] slave-kernel bits (-1 no item), [4] items (bit 0 SMP2P in 443, 1 out 429, 2 GLINK 478, 3 479,
 // 4 480, 8 apps-ADSP partition, 9 global partition), [5] the GLINK descriptor found: our FIFO tail | head << 16, [6] theirs, [7] 1 started by
@@ -56,7 +59,7 @@ extern "C" volatile int32_t wuji_soccp_stats[16] __attribute__((weak_import));
 // native_audio_stats (BootLog [audio] row): [0] stage (AudioStage), [1] last DSP status, [2] answers, [3] map handle, [4] buffers sent,
 // [5] returned, [6] amplifiers answering, [7] PLL locked, [8] graph steps failed (bit per step), [9] SMMU result, [10] I2C open result,
 // [11] PRM results (macro | dcodec << 8 | clock << 16), [12] last opcode, [13] I2C failures, [14] tone starts, [15] ms from thread start to
-// SPF ready. native_audio_amps[i]: (addr << 16 | id register), reset pin control << 8 | io, SYSST, play << 16 | idle register counts.
+// SPF ready. native_audio_amps[i]: (addr << 16 | id register), reset pin control << 8 | io, SYSST, script registers << 16 | playing VOL.
 extern "C" {
 volatile int32_t native_adsp_stats[16];
 char native_adsp_text[96];
@@ -84,6 +87,10 @@ WA_STR(kUp, "up");
 WA_STR(kDown, "down");
 WA_STR(kAccepted, "accepted");
 WA_STR(kRefused, "REFUSED");
+WA_STR(kPlaying, "playing");
+WA_STR(kStopping, "stopping");
+WA_STR(kDone, "done");
+WA_STR(kStopped, "stopped");
 
 enum Stage {StMapped = 1, StSurveyed = 2, StWaited = 3, StSmp2p = 4, StStarted = 5, StReady = 6, StGlink = 7, StChannel = 8, StSpf = 9};
 enum AudioStage {AuAmps = 10, AuLook = 11, AuSmmu = 20, AuPins = 21, AuPrm = 30, AuGraphs = 40, AuMapped = 50, AuPlaying = 60,
@@ -101,9 +108,10 @@ constexpr uint32_t kOpenByMs = 5000;
 constexpr uint32_t kIntentSize = 512, kIntentCount = 20, kRing = 16;
 constexpr uint32_t kPort = 0x2001;   // sheng kPort: our GPR port
 
-// The tone: sheng's kPeriodFrames / kSlots / kInFlight / kBufferBytes at 48 kHz stereo.
+// The tone: sheng's kPeriodFrames / kSlots / kInFlight / kBufferBytes at 48 kHz stereo. b6 speaker safety: 1 kHz (48 samples a cycle,
+// 10 whole cycles a period: every period is DC-free), -24 dBFS, 100 periods = 1 s, the first and the last period ramped (10 ms).
 constexpr uint32_t kRate = 48000, kChannels = 2, kPeriodFrames = 480, kSlots = 8, kInFlight = 4, kBufferBytes = 64 * 1024;
-constexpr uint32_t kToneMs = 3000, kTailPeriods = 8;
+constexpr uint32_t kTonePeriods = 100, kTailMs = 120, kBatteryMin = 30, kWriteMs = 30;
 // Low DRAM for the DSP's buffer (sheng setupBuffer: the DSP refuses buffers above 4 GiB, and xnu owns only 0x8c0000000 up on wuji).
 // 0xAF000000 lies in UEFI's "DBI_Dump" (0xAA980000 + 0x5770000, NoHob), which Android's /memory node gives to the HLOS (0xa5a00000 +
 // 0x1e3d0000) and nothing of wuji's boot uses after UEFI: an assumption, logged before the first store.
@@ -112,13 +120,13 @@ constexpr uint64_t kBufferPa = 0xaf000000ULL;
 // DSP takes buffer addresses as stream index (0x1001 & 0xf = 1) << 32 | PA, as sheng's client sends them.
 constexpr uint64_t kSmmu = 0x15000000;
 constexpr uint32_t kDspStreamIndex = 1;
-// Primary MI2S: wuji DT canoe_snd qcom,pri-mi2s-gpios: GPIO 122 SCK, 123 DATA0, 124 DATA1, 125 WS, function 1, 8 mA, no pull.
-constexpr unsigned kMi2sFirst = 122, kMi2sCount = 4;
+// Primary MI2S: wuji DT canoe_snd qcom,pri-mi2s-gpios: GPIO 122 SCK, 123 DATA0, 124 DATA1, 125 WS, function 1, 8 mA, no pull; sleep:
+// GPIO, 2 mA, pull-down, input. The board's ACDB (every speaker graph's I2S sink: sd_line 2) and resourcemanager put the speakers' RX
+// on SD1 = GPIO 124 and the amplifiers' V/I feedback (their DATAO) on SD0 = GPIO 123: 123 stays an input in its sleep state.
+constexpr unsigned kSck = 122, kSd0 = 123, kSd1 = 124, kWs = 125;
 
-const int16_t kSine[64] WA_CONST = {0, 3212, 6393, 9512, 12539, 15446, 18204, 20787, 23170, 25329, 27245, 28898, 30273, 31356, 32137,
-    32609, 32767, 32609, 32137, 31356, 30273, 28898, 27245, 25329, 23170, 20787, 18204, 15446, 12539, 9512, 6393, 3212, 0, -3212, -6393,
-    -9512, -12539, -15446, -18204, -20787, -23170, -25329, -27245, -28898, -30273, -31356, -32137, -32609, -32767, -32609, -32137,
-    -31356, -30273, -28898, -27245, -25329, -23170, -20787, -18204, -15446, -12539, -9512, -6393, -3212};   // sheng AudioProbe.cpp kSine
+// A quarter of a 1 kHz cycle at 48 kHz, peak 2048 (-24.08 dBFS): round(2048 * sin(2 pi j / 48)), j = 0..12.
+const int16_t kQuarter[13] WA_CONST = {0, 267, 530, 784, 1024, 1247, 1448, 1625, 1774, 1892, 1978, 2030, 2048};
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
 
@@ -141,7 +149,8 @@ struct State {
     uint32_t token, handle;
     // Tone.
     uint64_t dspAddr;
-    uint32_t phase, next, done, inFlight, bits;
+    uint32_t next, done, inFlight, bits, toneLeft, ampsOn;
+    uint64_t doneAt;
 };
 State *g;
 volatile uint32_t gPending;
@@ -353,11 +362,11 @@ bool nextAnswer(WarAnswer &a, uint32_t ms, uint32_t step) {
     return waitUntil(ms, step, [&a] {return pop(a);});
 }
 
-// One GPR packet out; waits (polling) for a remote intent or FIFO room, up to 2 s.
-bool send(const uint8_t *packet, uint32_t length) {
+// One GPR packet out; waits (polling) for a remote intent or FIFO room, up to ms (2 s).
+bool send(const uint8_t *packet, uint32_t length, uint32_t ms = 2000) {
     if (!length || !g->channel) return false;
     int rc = QcomGlinkAgain;
-    const bool sent = waitUntil(2000, 1, [&] {
+    const bool sent = waitUntil(ms, 1, [&] {
         if (!g->channel->up) return false;
         rc = qcom_glink_send(&g->glink, g->channel, packet, length);
         if (rc == QcomGlinkOk) native_adsp_audio[0] = native_adsp_audio[0] + 1;
@@ -554,7 +563,7 @@ uint32_t periodBytes() {return kPeriodFrames * kChannels * 2;}   // the stream i
 
 bool openGraphs(const WarFormat &stream, const WarFormat &dev) {
     uint8_t b[WGPR_MAX_PACKET];
-    static const WarI2s i2s WA_CONST = {WAR_I2S_PRIMARY, WAR_I2S_SD0, WAR_WS_INTERNAL};
+    static const WarI2s i2s WA_CONST = {WAR_I2S_PRIMARY, WAR_I2S_SD1, WAR_WS_INTERNAL};   // the ACDB's speaker sink: SD1
     int failed = 0;
     if (!command(wuji_ar_open_speaker_device(b, sizeof b, kPort, ++g->token), b, WAR_OP_GRAPH_OPEN)) failed |= 1;
     if (!failed && !command(wuji_ar_config_speaker_device(b, sizeof b, kPort, ++g->token, &dev, &i2s), b, WAR_OP_SET_CFG)) failed |= 2;
@@ -575,18 +584,31 @@ bool graphs(uint32_t opcode) {
     return a && c;
 }
 
-// Fills slot n % kSlots with the next period of the tone (or silence) using aligned 32-bit stores (Device memory), then sends it.
-bool submit(bool tone) {
+// One sample of the 1 kHz cycle (k = 0..47) from the quarter table.
+int32_t sine(uint32_t k) {
+    return k <= 12 ? kQuarter[k] : k <= 24 ? kQuarter[24 - k] : k <= 36 ? -kQuarter[k - 24] : -kQuarter[48 - k];
+}
+// Fills slot n % kSlots with the next period, using aligned 32-bit stores (Device memory), then sends it: a tone period while
+// toneLeft counts down (the first ramped up, the last down), zeros otherwise.
+bool submit() {
     uint8_t b[WGPR_MAX_PACKET];
     const uint32_t slot = g->next % kSlots, bytes = periodBytes();
     volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(g->buffer.va + slot * bytes);
+    const uint32_t left = g->toneLeft;
     for (uint32_t i = 0; i < kPeriodFrames; ++i) {
-        const uint16_t s = tone ? (uint16_t)(kSine[(g->phase + i) & 63] >> 3) : 0;   // -18 dBFS
-        dst[i] = (uint32_t)s | (uint32_t)s << 16;
+        int32_t v = 0;
+        if (left) {
+            const uint32_t gain = left == kTonePeriods ? i : left == 1 ? kPeriodFrames - 1 - i : kPeriodFrames;
+            v = sine(i % 48) * (int32_t)gain / (int32_t)kPeriodFrames;
+        }
+        const uint32_t s16 = (uint16_t)(int16_t)v;
+        dst[i] = s16 | s16 << 16;
     }
-    g->phase = (g->phase + kPeriodFrames) & 63;
+    if (left) g->toneLeft = left - 1;
     __asm__ volatile("dsb sy" ::: "memory");
-    if (!send(b, wuji_ar_write(b, sizeof b, kPort, g->next, g->dspAddr + slot * bytes, g->handle, bytes))) return false;
+    // While an amplifier is on a write may not block the status reads: kWriteMs, then the caller mutes.
+    if (!send(b, wuji_ar_write(b, sizeof b, kPort, g->next, g->dspAddr + slot * bytes, g->handle, bytes), g->ampsOn ? kWriteMs : 2000))
+        return false;
     native_audio_stats[4] = native_audio_stats[4] + 1;
     g->next++;
     g->inFlight++;
@@ -595,23 +617,37 @@ bool submit(bool tone) {
 void handleWriteDone(const WarAnswer &a) {
     if (g->inFlight) g->inFlight--;
     g->done++;
+    g->doneAt = nowMs();
     native_audio_stats[5] = native_audio_stats[5] + 1;
     if (a.status) native_audio_stats[1] = (int32_t)a.status;
 }
-// Keeps kInFlight periods queued for ms milliseconds.
-void play(uint32_t ms, bool tone) {
+// Keeps kInFlight periods queued for ms milliseconds. While an amplifier is on, its status is read on entry and then every 50 ms
+// (b6: at most 100 ms apart; every step between two reads is bounded: one write of at most kWriteMs, or a 20 ms answer wait). False
+// at once on an amplifier fault, a write that fails or is refused, or no buffer returned for 200 ms: the caller mutes.
+bool play(uint32_t ms) {
     const uint64_t end = nowMs() + ms;
+    uint64_t checked = 0;
+    g->doneAt = nowMs();
     while (nowMs() < end) {
-        while (g->inFlight < kInFlight && submit(tone)) {}
+        if (g->ampsOn && nowMs() - checked >= 50) {
+            checked = nowMs();
+            if (wuji_audio_amp_check()) return false;
+        }
+        if (nowMs() - g->doneAt > 200) {WUJI_LOG("audio: no buffer back for 200 ms\n"); return false;}
+        if (g->inFlight < kInFlight) {
+            if (!submit()) {WUJI_LOG("audio: write not sent\n"); return false;}
+            continue;
+        }
         WarAnswer a;
-        if (!nextAnswer(a, 100, 2)) continue;
+        if (!nextAnswer(a, 20, 2)) continue;
         if (a.opcode == WAR_OP_WRITE_DONE) handleWriteDone(a);
-        else if (a.opcode == WGPR_OP_BASIC_RESULT && a.status) {   // a write the DSP refused: its status, once per opcode change
-            if (native_audio_stats[1] != (int32_t)a.status) WUJI_LOG("audio: opcode %#x refused: %#x\n", a.result_opcode, a.status);
+        else if (a.opcode == WGPR_OP_BASIC_RESULT && a.status) {   // a command the DSP refused
+            WUJI_LOG("audio: opcode %#x refused: %#x\n", a.result_opcode, a.status);
             native_audio_stats[1] = (int32_t)a.status;
-            if (a.result_opcode == WAR_OP_WRITE && g->inFlight) g->inFlight--;
+            if (a.result_opcode == WAR_OP_WRITE) return false;
         }
     }
+    return true;
 }
 
 // The PRM's votes and the bit clock, from the PRM's own port (sheng micPrm, i504). Non-fatal: the I2S endpoint may vote itself.
@@ -637,59 +673,93 @@ void prm(bool on, uint32_t bitHz) {
     }
 }
 
+// Milestone 1 (and the tone's fallback): the DSP takes the graphs (modules, I2S interface, formats) and closes them again; no
+// hardware runs.
+void checkGraphs(const WarFormat &stream, const WarFormat &dev) {
+    const bool ok = openGraphs(stream, dev);
+    graphs(WAR_OP_GRAPH_CLOSE);
+    WUJI_LOG("audio: graphs %s (failed steps %#x)\n", ok ? kAccepted : kRefused, native_audio_stats[8]);
+    if (ok) astage(AuGraphsChecked); else afail(AuGraphs, native_audio_stats[1]);
+}
+
+// The I2S pins: SCK and WS as Android's active state (function 1, 8 mA, no pull), SD1 the same at 2 mA (b6: the first run bounds the
+// current into a wrongly driven line); SD0 in Android's sleep state (GPIO input, pull-down, 2 mA), never driven. off: all back to sleep.
+void pins(bool on) {
+    wuji_audio_gpio(kSd0, 0, 1, 2, -1);
+    wuji_audio_gpio(kSck, on ? 1 : 0, on ? 0 : 1, on ? 8 : 2, -1);
+    wuji_audio_gpio(kWs, on ? 1 : 0, on ? 0 : 1, on ? 8 : 2, -1);
+    wuji_audio_gpio(kSd1, on ? 1 : 0, on ? 0 : 1, 2, -1);
+}
+
 void speaker() {
     const bool tone = (g->flags & WUJI_F_AUDIO_TONE) != 0;
     g->bits = (g->flags & WUJI_F_AUDIO_32) ? 32 : 16;
     static const WarFormat stream WA_CONST = {kRate, 16, kChannels};
     WarFormat dev = {kRate, 16, kChannels};
     dev.bits = (uint16_t)g->bits;
-    if (!tone) {
-        // Milestone 1: the DSP takes the graphs (modules, I2S interface, formats) and closes them again; no hardware runs.
-        const bool ok = openGraphs(stream, dev);
-        graphs(WAR_OP_GRAPH_CLOSE);
-        WUJI_LOG("audio: graphs %s (failed steps %#x)\n", ok ? kAccepted : kRefused, native_audio_stats[8]);
-        if (ok) astage(AuGraphsChecked); else afail(AuGraphs, native_audio_stats[1]);
+    if (!tone) {checkGraphs(stream, dev); return;}
+    // b6: once per boot (this thread runs speaker() once; the count is the guard), the battery at kBatteryMin % or more (BOP and the
+    // boost run from VBAT), and both amplifiers' scripts written and read back before anything clocks: otherwise the silent check.
+    const int32_t state = &native_battery_stats ? native_battery_stats[0] : -1, percent = state == 4 ? native_battery_stats[1] : -1;
+    if (native_audio_stats[14] || percent < (int32_t)kBatteryMin) {
+        WUJI_LOG("audio: tone skipped: battery %d%% (state %d), tones %d\n", percent, state, native_audio_stats[14]);
+        checkGraphs(stream, dev);
         return;
     }
+    const unsigned scripts = wuji_audio_amp_load();
+    const unsigned loaded = scripts ? wuji_audio_amp_power(WUJI_AMP_LOAD) : 0;
+    WUJI_LOG("audio: amplifiers loaded %#x (scripts %#x)\n", loaded, scripts);
+    if (!loaded) {checkGraphs(stream, dev); return;}
     const int smmu = smmuStreams();
     native_audio_stats[9] = smmu;
     if (smmu < 0) {afail(AuSmmu, smmu); return;}
     astage(AuSmmu);
     if (!setupBuffer()) {afail(AuMapped, -12); return;}
-    for (unsigned p = kMi2sFirst; p < kMi2sFirst + kMi2sCount; ++p) wuji_audio_gpio(p, 1, 0, 8, -1);
+    pins(true);
     astage(AuPins);
     const uint32_t bitHz = kRate * kChannels * g->bits;
     prm(true, bitHz);
     astage(AuPrm);
-    const unsigned scripts = wuji_audio_amp_load();
-    if (!openGraphs(stream, dev)) {afail(AuGraphs, native_audio_stats[1]); graphs(WAR_OP_GRAPH_CLOSE); prm(false, 0); return;}
-    astage(AuGraphs);
     uint8_t b[WGPR_MAX_PACKET];
-    if (!command(wuji_ar_map(b, sizeof b, kPort, ++g->token, g->dspAddr, kBufferBytes), b, WAR_OP_MEM_MAP)) {
+    if (!openGraphs(stream, dev)) {
+        afail(AuGraphs, native_audio_stats[1]);
+    } else if (astage(AuGraphs), !command(wuji_ar_map(b, sizeof b, kPort, ++g->token, g->dspAddr, kBufferBytes), b, WAR_OP_MEM_MAP)) {
         afail(AuMapped, native_audio_stats[1]);
-        graphs(WAR_OP_GRAPH_CLOSE);
-        prm(false, 0);
-        return;
-    }
-    astage(AuMapped);
-    if (graphs(WAR_OP_GRAPH_PREPARE) && graphs(WAR_OP_GRAPH_START)) {
+    } else if (astage(AuMapped), graphs(WAR_OP_GRAPH_PREPARE) && graphs(WAR_OP_GRAPH_START)) {
         native_audio_stats[14] = native_audio_stats[14] + 1;
-        g->next = g->done = g->inFlight = g->phase = 0;
-        play(40, true);                                   // the bit clock runs before the amplifiers' PLLs are asked to lock
-        const unsigned amps = scripts ? wuji_audio_amp_power(1) : 0;
-        WUJI_LOG("audio: playing; amplifiers up %#x (scripts %#x)\n", amps, scripts);
-        astage(AuPlaying);
-        play(kToneMs, true);
-        play(kTailPeriods * 10, false);                   // sheng: silence through the queue before the amplifiers go down
-        if (amps) (void)wuji_audio_amp_power(0);
+        g->next = g->done = g->inFlight = g->toneLeft = g->ampsOn = 0;
+        // Zeros first: the bit clock runs before the PLLs lock, and HMUTE goes off only while zeros stream. "Stream" is proven, not
+        // assumed: the DSP has returned zero periods before the power-up, and one of the periods sent in the last zeros window before
+        // the unmute (returns come in order, so done > first means a buffer sent in that window came back).
+        bool ok = play(100) && g->done > 0;
+        if (ok) g->ampsOn = wuji_audio_amp_power(WUJI_AMP_ON);
+        const uint32_t first = g->next;
+        ok = ok && g->ampsOn && play(60) && g->done > first;
+        // Every slot queued with zeros (80 ms; play() reuses a slot only after its return) so the unmute (~16 ms an amplifier) runs
+        // well inside streaming zeros, not into an underrun.
+        while (ok && g->inFlight < kSlots) ok = submit();
+        const unsigned on = g->ampsOn, unmuted = ok ? wuji_audio_amp_power(WUJI_AMP_UNMUTE) : 0;
+        ok = ok && unmuted == on;                   // all on, or none plays
+        WUJI_LOG("audio: amplifiers on %#x unmuted %#x (zeros returned %u, window from %u): %s\n", on, unmuted, g->done, first,
+                 ok ? kPlaying : kStopping);
+        if (ok) {
+            astage(AuPlaying);
+            g->toneLeft = kTonePeriods;
+            ok = play(kTonePeriods * 10 + kTailMs);  // the tone, then zeros through the queue
+        }
+        (void)wuji_audio_amp_power(WUJI_AMP_DOWN);   // muted and down before the graph stops, on every path
+        g->ampsOn = 0;
         graphs(WAR_OP_GRAPH_STOP);
-        WUJI_LOG("audio: tone done: sent %d returned %d status %d\n", native_audio_stats[4], native_audio_stats[5], native_audio_stats[1]);
-        astage(AuToneDone);
+        WUJI_LOG("audio: tone %s: sent %d returned %d status %d\n", ok ? kDone : kStopped, native_audio_stats[4],
+                 native_audio_stats[5], native_audio_stats[1]);
+        if (ok) astage(AuToneDone); else afail(AuPlaying, native_audio_stats[1]);
     } else {
         afail(AuPlaying, native_audio_stats[1]);
     }
+    (void)wuji_audio_amp_power(WUJI_AMP_DOWN);       // nothing to do unless an amplifier is still on
     graphs(WAR_OP_GRAPH_CLOSE);
     prm(false, 0);
+    pins(false);
 }
 
 // Waits (up to 60 s) for the SOCCP thread to be past its SMEM allocations: same TCSR mutex, same owner value.

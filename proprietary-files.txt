@@ -6,12 +6,13 @@
 # read-only on 2026-12-15 (GPU) and 2026-12-16; Lenovo does not publish them, so there is no @fetch mirror: run extract-files.py DUMP, where DUMP holds
 # the paths below. A path is the file's place under the Data addon's firmware/ prefix (/private/var/ngpu/firmware/<path> on
 # the device), as UniXNU-sheng stages qcom/sm8550/sheng/vpu30_4v.mbn; the GPU files, which the kernel embeds, go under
-# wuji-gpu/ as sheng's go under sheng-gpu/. Sizes and provenance: firmware/{gpu,bluetooth,adsp}/manifest.json and the Wi-Fi
+# wuji-gpu/ as sheng's go under sheng-gpu/. Sizes and provenance: firmware/{gpu,bluetooth,adsp,audio}/manifest.json and the Wi-Fi
 # job's firmware/peach/manifest.json. Blobs never enter the repository. Make DUMP with adb, for example:
 #   adb pull /vendor/firmware/gen80200_sqe.fw DUMP/wuji-gpu/   (likewise gmu.bin, aqe.fw; zap.mbn from /odm/firmware)
 #   adb pull /vendor/bt_firmware/image/. DUMP/qca/
 #   adb pull /vendor/firmware_mnt/image/peach/. DUMP/qcom/peach/
 #   adb pull /vendor/firmware_mnt/image/adsp.mdt DUMP/qcom/adsp/   (and every adsp.bNN, adsp_dtb.*, adsp*.jsn)
+#   adb pull /vendor/firmware/aw882xx_acf.bin DUMP/audio/   (and /vendor/etc/acdbdata/canoe_qrd/QRD_acdb_cal.acdb)
 
 # Adreno 840v2 (chipid 0x44050a01), embedded by build-wuji-legacy-display-27.py (WUJI_GPU_FW). sqe and aqe are byte-identical to
 # UniXNU-pudding's Xiaomi 17 pins; gmu is a different build; zap is signed for this tablet and authenticated by TrustZone (PAS 13).
@@ -201,3 +202,12 @@ qcom/adsp/adsp_dtb.mdt|4ea26bc8d5ddd843526d5fdb6465d9442e78dee2018e06ec3606aaac7
 -qcom/adsp/adsps.jsn|12ac2f3ae8ced12aa4b06b3ab3a01bc4d8efe1c92ebea503c002f209a6ec176f
 -qcom/adsp/adspua.jsn|982a99853495e34726b8e44697fdfad303334de0a67cbf6cde306c8f1731000b
 -qcom/adsp/adspuo.jsn|92402f429bedf262f1ab4ea5b21a39b2f65ef52f1c46fb0e885a40b5ff442a4d
+
+# Speaker amplifiers (two Awinic AW88480, chip id 0x2418, at 0x34 and 0x37) and the audio calibration database. The tablet's own acf
+# is not the public proprietary_vendor_lenovo_wuji copy (3628 bytes, sha256 8db79c0e...): BSTCTRL14 0x42 is 0x81a0, not 0x89a0.
+# scripts/stage-audio-firmware.py derives firmware/audio/aw882xx-34.txt and -37.txt (Music profile, Android's load order and masks)
+# from it for WujiAudioAmp.c; the acf and the ACDB themselves are not staged (firmware/audio/manifest.json). The ACDB (canoe_qrd)
+# routes the speakers' RX on SD1 and the VI feedback on SD0; it is kept for the later ACDB-graph route.
+# Audio
+audio/aw882xx_acf.bin|adb968a510977bd6738c6cc40e336c5ef3cae9d57e4a918a7db1da9d1add1fa5
+-audio/QRD_acdb_cal.acdb|20ddb8ab95127c674ad2ed27c0922bfca280ea5ff0d73f06d2f4e7a2c22dd8ac
