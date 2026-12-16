@@ -9,13 +9,13 @@
 #   scripts/wuji-seed.sh               device in Android: read the serial, write the seed file, mark the Data reset pending
 #   scripts/wuji-seed.sh --from-file F the same from a serial already read into F (decimal or 0x hex, mode 600): no adb
 #   scripts/wuji-seed.sh --status      seed: device|example, and whether the Data reset is still pending
-#   scripts/wuji-seed.sh --reset       build the one-boot Data-reset image (needs WUJI_PACKAGE=<path of package27.sh>)
+#   scripts/wuji-seed.sh --reset       build the one-boot Data-reset image (WUJI_PACKAGE, default scripts/build/package27.sh)
 #   scripts/wuji-seed.sh --reset-done  after that one boot: clear the pending mark, so normal images build again
-#   scripts/wuji-seed.sh --build       build the normal image with the seed exported (needs WUJI_PACKAGE)
+#   scripts/wuji-seed.sh --build       build the normal image with the seed exported (WUJI_PACKAGE, default scripts/build/package27.sh)
 #   . scripts/wuji-seed.sh --env       (sourced, bash or zsh) export UNIXNU_UNIQUE_CHIP_ID from the seed file, silently
 #
 # Environment: WUJI_SEED_FILE (default ~/code/unixnu/secrets/wuji-seed), ANDROID_SERIAL (several adb devices),
-# WUJI_PACKAGE (the local package27.sh), WUJI_RESET_OUT (reset image, default ~/code/unixnu/images/seed-reset/boot.img),
+# WUJI_PACKAGE (default scripts/build/package27.sh), WUJI_RESET_OUT (reset image, default ~/code/unixnu/images/seed-reset/boot.img),
 # WUJI_RESET_AUTORESET (wuji-autoreset of the reset boot, default 1500 as the apfs-94 migration boot),
 # WUJI_RESET_DROP (arguments the reset boot leaves out for room, default "log-audio offline-hid-auto-home"),
 # WUJI_RESET_MIGRATION=0 (leave out sheng-rerun-migration=1), WUJI_RESET_F (wuji-f of the reset boot; default: the board's).
@@ -144,7 +144,7 @@ lock_take() {
 lock_drop() { [ -n "$LOCK" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = $$ ] && rm -rf "$LOCK"; LOCK=; }
 
 run_package() {   # $1: boot name; the rest: env assignments
-  local pkg=${WUJI_PACKAGE:-}
+  local pkg=${WUJI_PACKAGE:-$ROOT/scripts/build/package27.sh}
   [ -n "$pkg" ] && [ -f "$pkg" ] || die "set WUJI_PACKAGE to the local package27.sh"
   seed_valid || die "no valid seed file at $SEED_FILE: run scripts/wuji-seed.sh with the tablet in Android first"
   local name=$1; shift
@@ -157,7 +157,7 @@ reset_build() {
   backup=$(cd "$ROOT" && git rev-parse --path-format=absolute --git-path wuji-seed-board.toml)
   [ ! -e "$backup" ] || die "an earlier --reset did not restore board.toml; check it, then: cp '$backup' '$board' && rm '$backup'"
   [ -f "$PENDING" ] || echo "wuji-seed: note: no Data reset is pending (the seed did not change); building the reset image anyway"
-  local pkg=${WUJI_PACKAGE:-}
+  local pkg=${WUJI_PACKAGE:-$ROOT/scripts/build/package27.sh}
   [ -n "$pkg" ] && [ -f "$pkg" ] || die "set WUJI_PACKAGE to the local package27.sh"
   seed_valid || die "no valid seed file at $SEED_FILE: run scripts/wuji-seed.sh with the tablet in Android first"
   trap 'lock_drop' EXIT

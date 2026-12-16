@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Local mirror of wuji's .github/workflows/package.yml "Build UniXNU package" step for os = 27 (iPadOS 27.0.1 24A446).
+#
+#   DEVICE_DIR=<worktree> [WUJI_GPU_ADDON=<addon dir>] [WUJI_GOP_DIR=<GopFramebuffer>] [QCA_BLUETOOTH_DIR=<QcaBluetooth>] \
+#     NO_COLOR=1 bash scripts/build/package27.sh
+#
+# Output: ../UniXNU/out/wuji/ipados-27.0.1-24A446/wuji_ipados27/boot/boot.img, copied to $WUJI_BOOTS_DIR/<worktree>.img and, with
+# WUJI_BOOT_OUT, to that path (use images/<label>/boot.img). Paths and defaults: scripts/build/env.sh. docs/HANDOFF.md section 3.
+# The worktree must sit next to UniXNU/ and uefi-wuji/ (board.toml [package] unixnu = "../UniXNU").
+set -euo pipefail
+S=$(cd "$(dirname "$0")" && pwd)
+. "$S/env.sh"
+# One build at a time: every build writes ../UniXNU/out/wuji. mkdir is atomic; stale locks (dead pid) are taken over.
+LOCK=$WUJI_BUILD_LOCK
+[ "${1:-}" = --lock-path ] && { echo "$LOCK"; exit 0; }   # for wuji-seed.sh --reset, which holds the lock across its board.toml edit
+if [ -n "${WUJI_BUILD_LOCK_HELD:-}" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$WUJI_BUILD_LOCK_HELD" ]; then
+  echo "== build lock held by the caller $WUJI_BUILD_LOCK_HELD for ${DEVICE_DIR:-$WUJI_REPO}"   # released by the caller
+else
+  while ! mkdir "$LOCK" 2>/dev/null; do
+    pid=$(cat "$LOCK/pid" 2>/dev/null); if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then rm -rf "$LOCK"; continue; fi
+    sleep 10
+  done
+  echo $$ > "$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT
+  echo "== build lock taken by $$ for ${DEVICE_DIR:-$WUJI_REPO}"
+fi
+# Platform seed (UniXNU docs/porting/packaging.md, scripts/unixnu/payload.py:182): per device, never in a repository.
+# The unit's own seed comes from the untracked secret file written by scripts/wuji-seed.sh (mode 600); without it the docs'
+# example 0000000000000001 is used. Only "seed: device" or "seed: example" is printed, never the value.
+SEED_FILE=${WUJI_SEED_FILE:-$WUJI_HOME/secrets/wuji-seed}
+if [ -f "$SEED_FILE" ]; then
+  [ "$(stat -f %Lp "$SEED_FILE")" = 600 ] || { chmod 600 "$SEED_FILE"; echo "== seed file mode set to 600"; }
+  IFS= read -r seed_value < "$SEED_FILE" || true
+  seed_value=${seed_value//[[:space:]]/}
+  if ! [[ "$seed_value" =~ ^[0-9a-fA-F]{16}$ ]] || [[ "$seed_value" =~ ^0+$ ]]; then
+    echo "== seed file $SEED_FILE is not 16 nonzero hex digits; rerun scripts/wuji-seed.sh" >&2; exit 1
+  fi
+  norm() { printf '%s' "${1#0x}" | tr 'A-F' 'a-f' | sed 's/^0*//'; }
+  if [ -n "${UNIXNU_UNIQUE_CHIP_ID:-}" ] && [ "$(norm "$UNIXNU_UNIQUE_CHIP_ID")" != "$(norm "$seed_value")" ]; then
+    echo "== UNIXNU_UNIQUE_CHIP_ID in the environment differs from the seed file; the seed file wins"
+  fi
+  export UNIXNU_UNIQUE_CHIP_ID=$seed_value; unset seed_value
+  echo "seed: device"
+  # Until the one Data-reset boot has run, an image with the new seed must not meet the old Data (its keybags are wrapped with
+  # the old seed): only the reset variant (kernel_args with data-reset=1, built by wuji-seed.sh --reset) is built.
+  if [ -f "$SEED_FILE.reset-pending" ] && [ -z "${WUJI_SEED_ALLOW_PENDING:-}" ] &&
+     ! grep -q '"data-reset=1"' "${DEVICE_DIR:-$WUJI_REPO}/board.toml"; then
+    echo "== the Data reset for the new seed has not run yet: build the reset image (scripts/wuji-seed.sh --reset), boot it once," >&2
+    echo "   then scripts/wuji-seed.sh --reset-done (or set WUJI_SEED_ALLOW_PENDING=1 to build anyway)" >&2
+    exit 1
+  fi
+elif [ -n "${UNIXNU_UNIQUE_CHIP_ID:-}" ] && [ "$(printf '%s' "${UNIXNU_UNIQUE_CHIP_ID#0x}" | sed 's/^0*//')" != 1 ]; then
+  echo "seed: device"   # set by the caller (CI secret or an explicit export); no seed file on this machine
+else
+  export UNIXNU_UNIQUE_CHIP_ID=0000000000000001
+  echo "seed: example"
+fi
+cd "${DEVICE_DIR:-$WUJI_REPO}"
+PROFILE=ipados-27.0.1-24A446
+TC_STATIC="../UniXNU/out/ipsw/24A446/043-68950-668.dmg.aea.trustcache"
+TC_SYS="../UniXNU/out/ipsw/24A446/043-69086-713.dmg.aea.trustcache"
+if [ ! -f "$TC_STATIC" ] || [ ! -f "$TC_SYS" ]; then
+  echo "== fetch IPSW trust caches"
+  python3 ../UniXNU/unixnu fetch -D . --os "$PROFILE"
+fi
+BUNDLE="$WUJI_STATE_DIR/wuji-24A446-trustcache.bundle"
+python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$BUNDLE" "$TC_STATIC" "$TC_SYS"
+# GPU addon (make-gpu-addon.py) with its owner trust bundle (IPSW caches + the plugin's CDHashes), as build-boot-runtime.py pairs them.
+TRUST=(--trust-cache "$BUNDLE")
+# Sm8550Platform (Adreno740's dependency) is a git kit whose files sit under kits/Sm8550Platform of its repository; sheng gets it
+# from its SoC source, wuji (sm8850) names the subdirectory.
+SM8550=$(ls -d ../UniXNU/out/feeds/UniXNU-sm8550-common-*/kits/Sm8550Platform 2>/dev/null | head -1)
+LOCAL=(); [ -n "$SM8550" ] && LOCAL=(--local-module "kit:Sm8550Platform=$(cd "$SM8550" && pwd)")
+# GopFramebuffer main f39d82b (PR #15, display standby hooks) until the catalog pin moves past 2bb3503
+[ -n "${WUJI_GOP_DIR:-}" ] && LOCAL+=(--local-module "driver:GopFramebuffer=$WUJI_GOP_DIR")
+if [ -n "${WUJI_GPU_ADDON:-}" ]; then
+  TRUST=(--owner-trust-cache "$WUJI_GPU_ADDON/owner-trust.bundle" --gpu-addon "$WUJI_GPU_ADDON/gpuaddon.bin")
+fi
+echo "== package.sh"
+SEED=${WUJI_DATA_SEED:-$WUJI_HOME/seed/wuji-data-24A446.dbr}
+scripts/package.sh --os 27 --uefi ../uefi-wuji "${TRUST[@]}" "${LOCAL[@]}" --data-ramdisk "$SEED" --skip-setup
+OUT_DIR="../UniXNU/out/wuji/$PROFILE/wuji_ipados27"
+echo "== fix-wuji-prelink"
+python3 scripts/fix-wuji-prelink.py "$OUT_DIR/kernel/kernel.macho"
+echo "== payload repack"
+python3 ../UniXNU/unixnu payload -D . --os "$PROFILE" --uefi ../uefi-wuji --kernel "$OUT_DIR/kernel/kernel.macho" "${TRUST[@]}" "${LOCAL[@]}" --data-ramdisk "$SEED" --skip-setup
+echo "== splice"
+python3 scripts/fix-wuji-prelink.py --splice "$OUT_DIR/boot/boot.img" "$OUT_DIR/payload/payload.img"
+ls -la "$OUT_DIR/boot/boot.img" "$OUT_DIR/payload/payload.img" "$OUT_DIR/kernel/kernel.macho"
+shasum -a 256 "$OUT_DIR/boot/boot.img" "$OUT_DIR/kernel/kernel.macho"
+# Copy the image while the lock is held, so a second build cannot overwrite it first (WUJI_BOOT_NAME: the reset variant of
+# wuji-seed.sh --reset gets its own name, so boots/<worktree>.img is never the Data-reset image)
+mkdir -p "$WUJI_BOOTS_DIR"; cp "$OUT_DIR/boot/boot.img" "$WUJI_BOOTS_DIR/${WUJI_BOOT_NAME:-$(basename "${DEVICE_DIR:-$WUJI_REPO}")}.img"
+if [ -n "${WUJI_BOOT_OUT:-}" ]; then mkdir -p "$(dirname "$WUJI_BOOT_OUT")"; cp "$OUT_DIR/boot/boot.img" "$WUJI_BOOT_OUT"; fi
+exit 0
