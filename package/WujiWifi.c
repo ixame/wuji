@@ -46,6 +46,7 @@
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/counter.h>
 #include <pexpert/pexpert.h>
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
@@ -59,6 +60,11 @@
 #include "Sm8850Platform/Sm8850Rpmh.h"
 #include "Sm8850Platform/Sm8850GeniUart.h"   /* sm8850_apps_smmu_lock */
 
+/* VM counters for the arena's log lines (b6: no free count was ever logged; vm_resident.c, vm_compressor.c). */
+extern unsigned int vm_page_free_count, vm_page_free_target, vm_page_free_min, vm_page_free_reserved, vm_page_speculative_count,
+    vm_page_active_count, vm_page_inactive_count, vm_page_wire_count;
+extern uint32_t vm_compressor_pool_size(void);   /* VM_PAGE_COMPRESSOR_COUNT */
+SCALABLE_COUNTER_DECLARE(vm_page_purgeable_count);
 extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
@@ -94,6 +100,7 @@ static const char *wifi_step;
 static uint32_t wifi_flags;
 struct wifi_dma_state;
 static struct wifi_dma_state *wifi_dmas;   /* the stack's arena and context; heap, lives for the boot */
+static struct wifi_dma_state *wifi_early;  /* wuji_wifi_reserve_early's arena and tables until wuji_wifi_board_dma takes them */
 static int wifi_dma_health(void);
 
 static void
@@ -661,8 +668,10 @@ wifi_mhi_peek(void)
 /* ---- the stack's DMA: own SMMU context for SID 0x1401 (pudding_wifi.c:454-466, 847-1000) over a wired arena ----
  * apfs-110 proved this context with a 9.1 MiB contiguous arena (bank 79, BHI SBL through it). Ath12kWifi needs sheng's window size
  * (96 MiB default, 48..128 MiB: sheng NativeUfs.cpp wifi-dma-mib; "the former 48 MiB window exhausted before HTC startup"), and one
- * contiguous request that large this late in the boot is the likely failure (board study R2): the arena is VA-contiguous wired
- * pages instead, handed to the table builder as their physically contiguous runs. */
+ * contiguous request that large this late in the boot is the likely failure (board study R2; apfs-121 found 0 runs at 94.5 s).
+ * b7 (the official way, sheng NativeUfs.cpp:1279-1380 reserves its window at storage start): wuji_wifi_reserve_early takes the
+ * arena at 36.6 s, right after the 1 GiB GPU pool (same API, 295 ms), 2 MiB-aligned contiguous first, else VA-contiguous wired pages.
+ * Either way the table builder gets the arena's physically contiguous runs (1 for the contiguous one). */
 #define WIFI_DMA_LIMIT   0x30000000ull   /* leaf budget: 256 MiB of IOVA above WUJI_WIFI_IOVA; the arena stays below */
 #define WIFI_TABLE_BYTES 0x50000u        /* 128 MiB of 4K leaves: 1 root + 1 level 2 + 64 level 3 = 66 of these 80 pages */
 #define WIFI_RANGES_MAX  32768u          /* 128 MiB of 4K pages. ArmSmmu4KBuild's alias loop is quadratic in the range count, but
@@ -680,7 +689,7 @@ struct wifi_dma_state {
 	uint64_t tables_pa, context_offset, check_at, gr1;
 	size_t bytes;
 	uint32_t context_control;
-	unsigned bank, slot, ranges, contig;
+	unsigned bank, slot, ranges, contig, early;   /* early: arena from wuji_wifi_reserve_early */
 };
 static unsigned wifi_restored;    /* times the health check put a cleared BAR0/command back (sheng WifiProbe.cpp linkRecover) */
 
@@ -699,6 +708,34 @@ wifi_contig(size_t bytes, uint64_t *pa, kma_flags_t extra)
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) return 0;
 	*pa = ptoa_64(pmap_find_phys(kernel_pmap, va));
 	return va;
+}
+
+#define WIFI_ARENA_PNUM_MASK 0x1ffu   /* kmem_alloc_contig pnum_mask: first page 2 MiB-aligned physically (mask is VA only) */
+
+static unsigned
+wifi_dma_mib(unsigned mib)
+{
+	if (mib < WUJI_WIFI_DMA_MIB_MIN) mib = WUJI_WIFI_DMA_MIB_MIN;
+	if (mib > WUJI_WIFI_DMA_MIB_MAX) mib = WUJI_WIFI_DMA_MIB_MAX;
+	return mib;
+}
+
+/* The pageout state around the arena's allocation (b6 critic: decides launch settling versus the GC thread). Pages of 4 KiB. */
+static void
+wifi_vm_log(const char *when)
+{
+	WUJI_LOG("wuji wifi: vm %s: free %u target %u min %u reserved %u speculative %u active %u inactive %u wire %u compressor %u "
+	    "purgeable %llu\n", when, vm_page_free_count, vm_page_free_target, vm_page_free_min, vm_page_free_reserved,
+	    vm_page_speculative_count, vm_page_active_count, vm_page_inactive_count, vm_page_wire_count, vm_compressor_pool_size(),
+	    counter_load(&vm_page_purgeable_count));
+}
+
+static uint64_t
+wifi_ms_since(uint64_t t0)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	return ns / 1000000;
 }
 
 /* The arena's physically contiguous runs, in VA (= IOVA) order; ranges NULL only counts. 0: a page without a translation. */
@@ -721,12 +758,14 @@ wifi_arena_runs(struct wifi_dma_state *d, ArmSmmu4KRange *ranges)
 	return n;
 }
 
-/* Wired, zeroed pages; one contiguous try when they come in more than WIFI_RANGES_MAX runs. Not freed once mapped. */
+/* Wired, zeroed pages; one contiguous try when they come in more than WIFI_RANGES_MAX runs. Not freed once mapped. d->contig is set
+ * by whoever allocated the arena (wuji_wifi_reserve_early, or the contiguous try below). */
 static int
 wifi_arena_alloc(struct wifi_dma_state *d, ArmSmmu4KRange **out)
 {
-	d->contig = 0;
-	if (!d->arena &&   /* wifi_dma_setup reserved it before the lock; this is the old single try */
+	/* Normally reserved already (early, or the waiting try before the lock). Here only after that failed, under the apps-SMMU
+	 * lock: no page wait while touch and audio may wait on the lock. */
+	if (!d->arena &&
 	    kmem_alloc(kernel_map, &d->arena, d->bytes, KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
 		d->arena = 0;
 	unsigned n = d->arena ? wifi_arena_runs(d, NULL) : 0;
@@ -734,6 +773,7 @@ wifi_arena_alloc(struct wifi_dma_state *d, ArmSmmu4KRange **out)
 		WUJI_LOG("wuji wifi: wired arena in %u runs: one contiguous %#zx instead\n", n, d->bytes);
 		kmem_free(kernel_map, d->arena, d->bytes);
 		d->arena = 0;
+		d->early = 0;
 	}
 	if (!d->arena) {
 		uint64_t pa;
@@ -817,7 +857,7 @@ wifi_dma_setup_locked(struct wifi_dma_state *d)
 	WIFI_TRY(wifi_wr(W_SMMU, 0xc00 + d->slot * 4, 2u << 16));   /* the free slot's S2CR faults before anything is attached */
 	ArmSmmu4KStream route = {d->slot, 0x1401};
 	if (ArmSmmu4KCheckFaultedStreams(&d->io, &route, 1, d->bank, &d->sres) != ArmSmmu4KSuccess) return EBUSY;
-	d->tables = wifi_contig(WIFI_TABLE_BYTES, &d->tables_pa, KMA_PERMANENT);
+	if (!d->tables) d->tables = wifi_contig(WIFI_TABLE_BYTES, &d->tables_pa, KMA_PERMANENT);   /* else reserved early */
 	if (!d->tables) return ENOMEM;
 	ArmSmmu4KRange *ranges = NULL;
 	int err = wifi_arena_alloc(d, &ranges);
@@ -844,8 +884,8 @@ wifi_dma_setup_locked(struct wifi_dma_state *d)
 		return err;
 	}
 	wifi_nocache(ranges, d->ranges);
-	WUJI_LOG("wuji wifi: DMA arena %#zx bytes in %u physical runs (contiguous allocation %u), first at pa %#llx; %zu table pages\n",
-	    d->bytes, d->ranges, d->contig, ranges[0].physical, d->tres.table_pages);
+	WUJI_LOG("wuji wifi: DMA arena %#zx bytes in %u physical runs (contiguous allocation %u, early %u), first at pa %#llx; "
+	    "%zu table pages\n", d->bytes, d->ranges, d->contig, d->early, ranges[0].physical, d->tres.table_pages);
 	IOFreeData(ranges, d->ranges * sizeof(*ranges));
 	clean_dcache64(d->tables_pa, WIFI_TABLE_BYTES, TRUE);
 	d->ctx = (ArmSmmu4KContextConfig){&d->tcfg, NULL, &d->tres, NULL, id0, id2, asid, 0, 0, 0, 0};
@@ -876,17 +916,19 @@ wifi_dma_setup_locked(struct wifi_dma_state *d)
 static int
 wifi_dma_setup(struct wifi_dma_state *d)
 {
-	/* apfs-121: started at 94 s (no 25 s sleep), 96 MiB of free pages were not there yet and the NOPAGEWAIT try failed at once
-	 * (it worked at 151 s). Reserve the wired arena first, outside the apps-SMMU lock so touch and audio never wait on this:
-	 * retry for up to 60 s while boot memory settles, then one try that may wait for pages. */
-	d->arena = 0;
-	for (unsigned t = 0; t <= 30 && !d->arena; t++) {
-		if (t) IOSleep(2000);
-		if (kmem_alloc(kernel_map, &d->arena, d->bytes, KMA_DATA | KMA_ZERO | (t < 30 ? KMA_NOPAGEWAIT : KMA_NONE),
-		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
-			d->arena = 0;
-		else if (t)
-			WUJI_LOG("wuji wifi: wired arena after %u retries\n", t);
+	/* apfs-121 (start 94 s): the NOPAGEWAIT try and the contiguous fallback both failed (ENOMEM), and it never got an arena.
+	 * apfs-122: 16 NOPAGEWAIT retries 2 s apart, arena at 127 s. A no-wait 96 MiB try needs 24.7k free pages while the 4K pageout
+	 * daemon only keeps ~2000 (VM_PAGE_FREE_TARGET_LIMIT), so it is a gamble on timing (b6). Normally wuji_wifi_reserve_early took
+	 * the arena at 36.6 s; else one try here that may wait for pages (the pageout daemon reclaims them, as for any large wired
+	 * kernel allocation), outside the apps-SMMU lock so touch and audio never wait on this. */
+	static const char vm_kept[] WIFI_CONST = "at DMA setup (early arena)";
+	static const char vm_late[] WIFI_CONST = "before the late arena try";
+	wifi_vm_log(d->arena ? vm_kept : vm_late);
+	if (!d->arena) {
+		uint64_t t0 = mach_absolute_time();
+		if (kmem_alloc(kernel_map, &d->arena, d->bytes, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) d->arena = 0;
+		WUJI_LOG("wuji wifi: late wired arena %#zx (page wait allowed): allocated %u in %llu ms\n", d->bytes, d->arena != 0,
+		    wifi_ms_since(t0));
 	}
 	if (!sm8850_apps_smmu_lock()) {
 		if (d->arena) kmem_free(kernel_map, d->arena, d->bytes);
@@ -984,11 +1026,18 @@ wuji_wifi_board_dma(unsigned mib, struct wuji_wifi_arena *arena)
 {
 	if (wifi_phase < 3 || wifi_fault) return ENODEV;
 	if (wifi_dmas) return EBUSY;
-	if (mib < WUJI_WIFI_DMA_MIB_MIN) mib = WUJI_WIFI_DMA_MIB_MIN;
-	if (mib > WUJI_WIFI_DMA_MIB_MAX) mib = WUJI_WIFI_DMA_MIB_MAX;
-	struct wifi_dma_state *d = IOMallocZeroData(sizeof(*d));
+	const size_t bytes = (size_t)wifi_dma_mib(mib) << 20;
+	/* the early arena and tables (wuji_wifi_reserve_early), if any; taken once, so wuji_wifi_board_done never frees them */
+	struct wifi_dma_state *d = __atomic_exchange_n(&wifi_early, NULL, __ATOMIC_ACQ_REL);
+	if (d && d->arena && d->bytes != bytes) {   /* the same wifi-dma-mib parse, so not expected: keep only the tables */
+		WUJI_LOG("wuji wifi: early arena %#zx is not the %#zx asked for: released\n", d->bytes, bytes);
+		kmem_free(kernel_map, d->arena, d->bytes);
+		d->arena = 0;
+		d->contig = d->early = 0;
+	}
+	if (!d) d = IOMallocZeroData(sizeof(*d));
 	if (!d) return ENOMEM;
-	d->bytes = (size_t)mib << 20;
+	d->bytes = bytes;
 	/* Everything handed to the endpoint stays mapped and allocated for the rest of the boot, also on failure (pudding's rule:
 	 * nothing is freed while the endpoint might still master the bus): d is never freed. */
 	wifi_dmas = d;
@@ -1099,9 +1148,55 @@ wuji_wifi_board_fault(uint32_t out[10])
 	return 1;
 }
 
+/* Before launchd (load_init_program at 37.4 s) and the cs-4k pass, ~900k pages free: the 1 GiB GPU pool took 295 ms here through
+ * the same kmem_alloc_contig. 2 MiB-aligned physically (pnum_mask), as sheng's window; no max_pnum (all of XNU's RAM is at
+ * pa >= 0x8_0000_0000, apfs-122 low-page requests failed) and no NOPAGEWAIT. Fallback: wired pages, page wait allowed. The SMMU
+ * table pages too. Only memory: the slot, bank, cache attributes (wifi_nocache) and bus mastering stay with wuji_wifi_board_dma. */
+void
+wuji_wifi_reserve_early(void)
+{
+	const uint32_t f = wuji_wifi_board_flags();
+	if (!(f & WUJI_F_WIFI) || !(f & WUJI_F_WIFI_STACK) || (f & WUJI_F_WIFI_SURVEY) || __atomic_load_n(&wifi_early, __ATOMIC_ACQUIRE) ||
+	    wifi_dmas) return;
+	static const char mib_arg[] WIFI_CONST = "wifi-dma-mib";
+	static const char vm_early[] WIFI_CONST = "before the early arena";
+	uint32_t mib = WUJI_WIFI_DMA_MIB;   /* as WujiWifiProbe.cpp parses it for wuji_wifi_board_dma */
+	PE_parse_boot_argn(mib_arg, &mib, sizeof(mib));
+	struct wifi_dma_state *d = IOMallocZeroData(sizeof(*d));
+	if (!d) return;
+	d->bytes = (size_t)wifi_dma_mib(mib) << 20;
+	wifi_vm_log(vm_early);
+	uint64_t t0 = mach_absolute_time();
+	if (kmem_alloc_contig(kernel_map, &d->arena, d->bytes, PAGE_MASK, 0, WIFI_ARENA_PNUM_MASK, KMA_DATA | KMA_ZERO,
+	    VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS)
+		d->contig = 1;
+	else if (kmem_alloc(kernel_map, &d->arena, d->bytes, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
+		d->arena = 0;
+	const uint64_t arena_ms = wifi_ms_since(t0);
+	d->early = d->arena != 0;
+	d->tables = wifi_contig(WIFI_TABLE_BYTES, &d->tables_pa, KMA_PERMANENT);
+	const unsigned runs = d->arena ? wifi_arena_runs(d, NULL) : 0;
+	const uint64_t pa = d->arena ? ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)d->arena)) : 0;
+	WUJI_LOG("wuji wifi: early DMA arena %#zx: allocated %u (contiguous %u) in %llu ms, %u physical runs, first pa %#llx "
+	    "(2 MiB aligned %u); tables %#x at pa %#llx\n", d->bytes, d->early, d->contig, arena_ms, runs, pa,
+	    pa && !(pa & 0x1fffffull), WIFI_TABLE_BYTES, d->tables ? d->tables_pa : 0);
+	if (!d->arena && !d->tables) {IOFreeData(d, sizeof(*d)); return;}
+	__atomic_store_n(&wifi_early, d, __ATOMIC_RELEASE);   /* taken by the Wi-Fi thread (wujiFeatureThread, ~57 s later) */
+}
+
 void
 wuji_wifi_board_done(int err)
 {
+	/* An error before wuji_wifi_board_dma took the early arena: nothing maps it, give the 96 MiB back (the KMA_PERMANENT table
+	 * pages stay). After that wifi_early is NULL, so a later stop (the health check) never frees a mapped arena. */
+	struct wifi_dma_state *e = err ? __atomic_exchange_n(&wifi_early, NULL, __ATOMIC_ACQ_REL) : NULL;
+	if (e) {
+		if (e->arena) {
+			WUJI_LOG("wuji wifi: early DMA arena %#zx released (stopped before the SMMU mapping)\n", e->bytes);
+			kmem_free(kernel_map, e->arena, e->bytes);
+		}
+		IOFreeData(e, sizeof(*e));
+	}
 	wuji_wifi_stats[1] = err;
 	wuji_wifi_stats[0] = err ? -(int32_t)wifi_phase - 1 : (int32_t)wifi_phase;
 	if (err && wifi_step) WUJI_LOG("wuji wifi: stopped in %s (phase %u): %d\n", wifi_step, wifi_phase, err);

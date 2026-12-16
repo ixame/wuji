@@ -43,6 +43,10 @@ struct wuji_wifi_arena {
 extern volatile int32_t wuji_wifi_stats[8];
 
 uint32_t wuji_wifi_board_flags(void);                  /* the boot argument wuji-f, read once */
+/* Early boot (LegacyDisplayProbe.cpp, right after pudding_gpu_init, before launchd): with wuji-f 0x2|0x20000 and not 0x10000, reserve
+ * the wired DMA arena (wifi-dma-mib, 2 MiB-aligned contiguous first, as sheng's NativeUfs window) and its SMMU table pages, for
+ * wuji_wifi_board_dma to take later. Memory only: no register access, no SMMU slot or bank. */
+void wuji_wifi_reserve_early(void);
 int wuji_wifi_board_link(void);                        /* survey, then milestone 1 (ECANCELED after a survey-only run) */
 int wuji_wifi_board_endpoint(struct wuji_wifi_ep *ep); /* after a successful link */
 int wuji_wifi_board_dma(unsigned mib, struct wuji_wifi_arena *arena);   /* own context bank for SID 0x1401, bus mastering still off */
@@ -51,7 +55,8 @@ int wuji_wifi_board_cfg_read(int off, int size, uint32_t *v);    /* nw_board cfg
 int wuji_wifi_board_cfg_write(int off, int size, uint32_t v);
 int wuji_wifi_board_health(void);                      /* 0, or the error that stopped the board (SMMU fault, link down) */
 int wuji_wifi_board_fault(uint32_t out[10]);           /* sheng native_ufs_extra_fault layout; 0 before the arena exists */
-void wuji_wifi_board_done(int err);                    /* records the result in wuji_wifi_stats[0..1] and logs a failure */
+void wuji_wifi_board_done(int err);                    /* records the result in wuji_wifi_stats[0..1] and logs a failure; an error
+                                                        * before wuji_wifi_board_dma took the early arena gives that arena back */
 
 #ifdef __cplusplus
 }

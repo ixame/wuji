@@ -536,6 +536,7 @@ extern "C" void wuji_usb_start(void);             // WujiUsb.cpp (wuji-f bit 0x1
 extern "C" void wuji_usb_xdci_start(void);        // WujiUsbXdci.cpp (wuji-f bit 0x100)
 extern "C" void sheng_display_standby_probe(void);   // WujiDisplayStandby.cpp (disp-standby=1/2), as UniXNU-sheng PR #183
 extern "C" void wuji_wifi_probe(void);            // WujiWifiProbe.cpp (wuji-f 0x2; 0x20000: Ath12kWifi, the official stack)
+extern "C" void wuji_wifi_reserve_early(void);   // WujiWifi.c (wuji-f 0x2|0x20000, not 0x10000: the DMA arena before launchd)
 extern "C" void wuji_audio_start(void);           // WujiAudio.cpp (wuji-f 0x4)
 extern "C" void wuji_sensors_start(void);         // WujiSensors.c (wuji-f 0x40)
 extern "C" void wuji_bt_start(void);              // WujiBt.cpp (wuji-f 0x80)
@@ -656,6 +657,7 @@ void native_legacy_display_late_probe(void) {
     wuji_usb_xdci_start();
     {thread_t t = nullptr; if (kernel_thread_start(wujiFeatureThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);}
     if (&pudding_gpu_init) pudding_gpu_init();
+    wuji_wifi_reserve_early();   // right after the GPU pool, before launchd fragments memory (b7; sheng reserves at storage start)
     wuji_adreno_publish();
     sheng_display_standby_probe();   // after the backlight (its DSI0 FIFO); sheng PR #183 order: after the DPU, before HID input
     native_hid_input_probe();
