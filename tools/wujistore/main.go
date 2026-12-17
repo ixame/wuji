@@ -39,7 +39,7 @@ const maxOutput = 12000
 var bundleID = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 type config struct {
-	root, payload, enrollment, ipatool, unfairplay, appinst, model, home, socket string
+	root, payload, enrollment, ipatool, unfairplay, appinst, appopen, model, home, socket string
 }
 
 func envOr(name, fallback string) string {
@@ -58,6 +58,7 @@ func loadConfig() config {
 		ipatool:    envOr("WUJI_IPATOOL", filepath.Join(payload, "ipatool")),
 		unfairplay: envOr("WUJI_UNFAIRPLAY", filepath.Join(payload, "unfairplay")),
 		appinst:    envOr("WUJI_APPINST", "/usr/libexec/unixnu-appinst"),
+		appopen:    envOr("WUJI_APPOPEN", "/usr/libexec/wuji-appopen"),
 		model:      envOr("WUJI_STORE_MODEL", filepath.Join(root, "model")),
 		home:       envOr("WUJI_STORE_HOME", filepath.Join(root, "home")),
 		socket:     envOr("WUJI_INSTALLER_SOCKET", "/var/run/com.ioshyper.installerd.sock"),
@@ -192,6 +193,9 @@ func preparePrivateState(c config) error {
 	if _, err := os.Stat(c.appinst); err != nil {
 		return fmt.Errorf("AppSync installer missing at %s", c.appinst)
 	}
+	if _, err := os.Stat(c.appopen); err != nil {
+		return fmt.Errorf("app launcher missing at %s", c.appopen)
+	}
 	return nil
 }
 
@@ -310,6 +314,24 @@ func (s *store) apiStorefront(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"country": country})
+}
+
+func (s *store) apiOpen(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, loginResponse{Message: "GET or POST only"})
+		return
+	}
+	bundle := r.URL.Query().Get("bundle")
+	if !bundleID.MatchString(bundle) {
+		writeJSON(w, http.StatusBadRequest, loginResponse{Message: "invalid bundle identifier"})
+		return
+	}
+	out, err := s.command(20*time.Second, "", s.cfg.appopen, bundle)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, loginResponse{Message: oneLine(out + " " + err.Error())})
+		return
+	}
+	writeJSON(w, http.StatusOK, loginResponse{OK: true, Message: oneLine(out)})
 }
 
 /* installerConn speaks ios-hyper's installerd socket protocol:
@@ -790,6 +812,7 @@ func main() {
 	mux.HandleFunc("/api/install", s.apiInstall)
 	mux.HandleFunc("/api/status", s.apiStatus)
 	mux.HandleFunc("/api/storefront", s.apiStorefront)
+	mux.HandleFunc("/api/open", s.apiOpen)
 	addr := envOr("WUJI_STORE_ADDR", "127.0.0.1:8099")
 	log.Printf("wujistored listening on %s", addr)
 	go s.serveInstaller()

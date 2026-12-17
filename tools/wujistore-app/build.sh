@@ -69,6 +69,10 @@ CC=$(xcrun --sdk iphoneos --find clang)
 cp "$HERE/Info.plist" "$OUT/WujiStore.app/Info.plist"
 codesign --force --sign - --entitlements "$HERE/entitlements.plist" "$OUT/WujiStore.app"
 codesign --verify --strict "$OUT/WujiStore.app"
+"$CC" -fobjc-arc -Os -target arm64-apple-ios15.0 -isysroot "$SDK" \
+    -framework Foundation -o "$OUT/wuji-appopen" "$HERE/open.m"
+codesign --force --sign - "$OUT/wuji-appopen"
+codesign --verify --strict "$OUT/wuji-appopen"
 (cd "$OUT" && rm -rf Payload WujiStore.ipa && mkdir -p Payload && cp -R WujiStore.app Payload/ &&
     zip -qr WujiStore.ipa Payload)
 echo "$OUT/WujiStore.ipa"

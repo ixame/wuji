@@ -38,9 +38,10 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
 ## 启动与使用
 
 1. RAM 启动 `images/wujistore-final/boot.img`（不刷分区）。
-   镜像的 `wuji-f=0x35aa01fe`：当前默认 `0x5aa01fe`（传感器 0x40 等）+ F1/F2/F3 `0x10000000` +
-   AppSync `0x20000000`。其中 AppSync 的 `/usr/libexec` overlay 提供
-   `unixnu-appinst`，F2/F3 的解禁本身不是 wujistore 的必需条件，但保留方便对照。
+   镜像的 `wuji-f=0x25aa01fe`：当前默认 `0x5aa01fe`（传感器 0x40 等）+ AppSync
+   `0x20000000`。AppSync 的 `/usr/libexec` overlay 提供 `unixnu-appinst`。这条路线
+   不需要 F1/F2/F3（`0x10000000`，系统 Apple ID daemon 放行）：设备内 ipatool 用
+   自己的 keychain item，不依赖系统 Settings 登录。
 2. 在设备上加入 Wi-Fi（当前 Wi-Fi 密码/关联需要人工操作）。
 3. Mac 侧安装一次商店 app：
 
@@ -50,6 +51,9 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
    ```
 
    该 IPA 的 `application-identifier` 是 `WUJI000000.com.wuji.wujistore`。
+   `wujistored` 另有 `GET /api/open?bundle=com.wuji.wujistore`（或 POST），调用
+   `/usr/libexec/wuji-appopen`（`LSApplicationWorkspace openApplicationWithBundleID:`）
+   把 app 带到前台；这也可用于 Mac 侧通过 `iproxy 18098:8099` 做无 USB DDI 的验证。
 4. 主屏打开 **Wuji Store**。也可以回到 Safari 打开 `http://127.0.0.1:8099/`
    作为备用。
 5. 输入与 Mac App Store 属于**同一个 Apple ID/enrollment** 的账号、密码、2FA。
@@ -83,7 +87,8 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
   `WujiStore`；`kStoreCountry` 改读 `http://127.0.0.1:8099/api/storefront`，回退到
   `NSUserDefaults` 的 `WujiStoreCountry` 再回退到设备 locale），加一个带场景的
   `main.m`，链接 UIKit/Foundation/QuartzCore/CoreGraphics，ad-hoc 签名并打包 IPA。
-  输出 `build-state/wujistore-app/WujiStore.ipa`（约 123 KB）。
+  输出 `build-state/wujistore-app/WujiStore.ipa`（约 123 KB）。同一脚本编译
+  `wuji-appopen`（Foundation，约 66 KB），由 addon 放进 `/usr/libexec`。
 - **addon**：
 
   ```sh
@@ -91,7 +96,7 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
   ```
 
   脚本将 `ipatool`/`unfairplay` 放进 `appstore/`，将 `wujistored` 放进
-  `appsync/libexec/`（挂到 `/usr/libexec`），在 launchd cache 中加入
+  `appsync/libexec/`（挂到 `/usr/libexec`，同时复制 `wuji-appopen`），在 launchd cache 中加入
   `org.unixnu.wujistore`（指向 `/usr/libexec/wujistored`），保留其余 daemon，追加新
   CDHash 到 owner trust。addon 为 62.5 MB（上限 64 MiB）。
 
@@ -100,7 +105,7 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
   可执行的路径。
 
 `board.toml` 的 `payload.size_mib` 因此从 144 升到 176（payload 文件 153 MiB）。
-镜像需要带 AppSync；本镜像用 `0x35aa01fe`。
+镜像需要带 AppSync；本镜像用 `0x25aa01fe`。
 
 ## 已知边界
 
@@ -115,4 +120,9 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
 - 当前是 test 形态：本机 localhost、明文 HTTP（仅 127.0.0.1）、单任务队列；无远程
   或网络监听。不要把 8099 暴露出去。
 - 第一次启动已验证到 launchd：日志显示 xpcproxy 拒绝旧 `/private/var` 路径，随后改
-  为 `/usr/libexec`；修正后的镜像和 storepages app 尚待在设备上端到端验证。
+  为 `/usr/libexec`。
+- AppSync-only（`0x25aa01fe`）镜像已在设备启动：`/api/status` 和
+  `/api/storefront` 返回 200，`ideviceinstaller` 成功安装 `com.wuji.wujistore`。
+  launchd 的 `/usr/libexec/wujistored`、socket、storepages UI 的打开、登录/GET 尚待
+  最后一轮设备检查；`idevicedebug`/截图需要 DeveloperDiskImage，而 wuji 的只读
+  `/System` 使 DDI 挂载失败，所以改用 `/api/open` + app 自身 stderr 日志验证。

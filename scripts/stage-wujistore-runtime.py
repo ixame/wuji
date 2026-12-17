@@ -60,12 +60,13 @@ def main():
         if not src.is_file():
             raise SystemExit(f'missing signed tool: {src}')
         shutil.copy2(src, work / 'appstore' / name)
-    src = tools / 'wujistored'
-    if not src.is_file():
-        raise SystemExit(f'missing signed tool: {src}')
     # xpcproxy's system policy denies process-exec under /private/var. The
     # AppSync runtime's /usr/libexec overlay is an allowed execution path.
-    shutil.copy2(src, work / 'appsync-libexec' / 'wujistored')
+    for name in ('wujistored', 'wuji-appopen'):
+        src = tools / name
+        if not src.is_file():
+            raise SystemExit(f'missing signed tool: {src}')
+        shutil.copy2(src, work / 'appsync-libexec' / name)
 
     job = dict(
         Label=JOB_LABEL,

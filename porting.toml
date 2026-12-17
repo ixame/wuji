@@ -875,7 +875,7 @@ configuration = [
   "wujistored is an owner-signed LaunchDaemon (org.unixnu.wujistore) at /usr/libexec/wujistored, served from the AppSync /usr/libexec overlay; xpcproxy denies process-exec under /private/var.",
   "wujistored replaces installerd's subset socket at /var/run/com.ioshyper.installerd.sock (ACCOUNT, LOGIN base64, GET BUNDLEID SIZE, INSTALL path; progress/done/error lines) and calls device-side ipatool -> unfairplay -> unixnu-appinst.",
   "WujiStore.app is built from ios-hyper storepages.m as a standalone scene-based UIKit app; only getprogname and storefront country selection were adapted. It presents its own five-tab UITabBarController and uses the socket above.",
-  "The boot image uses wuji-f 0x35aa01fe (current default 0x5aa01fe + WUJI_F_APPLE_ID + WUJI_F_APPSYNC). payload.size_mib is 176 for the 62.5 MB addon; owner trust gains the three tool CDHashes and the re-signed launchd cache.",
+  "The final boot image uses wuji-f 0x25aa01fe (current default 0x5aa01fe + WUJI_F_APPSYNC); F1/F2/F3 are not needed by the device-side ipatool keychain. payload.size_mib is 176 for the 62.5 MB addon; owner trust gains the tool CDHashes and the re-signed launchd cache. /api/open runs /usr/libexec/wuji-appopen (LSApplicationWorkspace openApplicationWithBundleID:).",
 ]
 procedure = [
   "Build the three signed iOS tools into build-state/ios-bin, run scripts/stage-wujistore-runtime.py ../addons/addon17m ../build-state/ios-bin ../addons/wujistore, then package27.sh with WUJI_GPU_ADDON=addons/wujistore.",
@@ -883,7 +883,8 @@ procedure = [
 ]
 findings = [
   "The first smoke boot (wuji-f 0x35aa01ae, old main) failed at launchd with System Policy xpcproxy deny process-exec* /private/var/ngpu/appstore/wujistored; moving the daemon into the AppSync /usr/libexec overlay is required. The rest of that boot had no store-specific diagnostic.",
-  "Host fake-tool tests of the HTTP flow and the installerd socket protocol passed: 2FA retry, password never in argv/log, GET stages, and INSTALL. The iOS run has not yet been device-verified.",
+  "A boot of 0x35aa01fe reset after 69 s while ideviceinstaller was running; a later boot of 0x25aa01fe stayed up, returned HTTP 200 on /api/status and /api/storefront, and installed com.wuji.wujistore through ideviceinstaller. F1 was dropped as unnecessary; DDI mount fails because /System is read-only.",
+  "Host fake-tool tests of the HTTP flow and the installerd socket protocol passed: 2FA retry, password never in argv/log, GET stages, and INSTALL. The launchd socket/UI path is being checked with /api/open.",
   "ios-hyper was updated from f43bf47 to 2f6edc0: 11 commits, but store/installer/apple-id code was unchanged. UniXNU local main is ahead 2 and behind 2 docs commits; left untouched.",
 ]
 completion = [
@@ -892,7 +893,7 @@ completion = [
 limits = [
   "Wuji Store is ios-hyper's Apple public catalog/search UI, not Apple's private storefront. It needs the same-account enrollment snapshot on the device; the snapshot/model are private and never committed.",
   "The app is installed once from the Mac (ideviceinstaller) because the addon has no app-auto-install step; the daemon and tools come from the boot addon.",
-  "No end-to-end device login/download/decryption/install has been observed yet.",
+  "No end-to-end device login/download/decryption/install has been observed yet; app launch/UI and the Apple ID login remain to be checked on the device.",
 ]
 next_action = [
   "Boot the rebuilt image, install WujiStore.ipa, verify the socket and app UI from the device, then run a free-app GET and inspect launchd / wujistored logs.",
