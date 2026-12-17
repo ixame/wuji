@@ -757,7 +757,7 @@ evidence = [
 id = "apple-id"
 status = "implemented"
 components = ["SoftwareAES"]
-paths = ["package/WujiAppleId.h", "package/BootDiagExport.c", "patches/xnu-12377/0059-wuji-backboardd-physical-backlight.patch", "board.toml", "docs/notes/apple-id-login-feasibility.md"]
+paths = ["package/WujiAppleId.h", "package/BootDiagExport.c", "package/BootWatchdogPolicy.c", "patches/xnu-12377/0059-wuji-backboardd-physical-backlight.patch", "board.toml", "docs/notes/apple-id-login-feasibility.md"]
 inputs = [
   "The 24A446 kernelcache's original com.apple.driver.FairPlayIOKit, selected from the pinned 38e6d9fa kernelcache; no Apple binary is added to git.",
   "UniXNU macOS 27.3's macos-vmm-present-proc-filter.patch semantics (per-process vmm-hide by proc_best_name) and the 24A446 launchd labels com.apple.adid / com.apple.fairplayd.A2.",
@@ -765,36 +765,40 @@ inputs = [
 configuration = [
   "wuji-f 0x10000000 is WUJI_F_APPLE_ID, reclaimed from the unused microphone reservation. board.toml keeps the default wuji-f=0x5aa01ae, so the ordinary boot does not set it.",
   "0059 parses the official vmm-hide= list; in addition, WUJI_F_APPLE_ID with no explicit vmm-hide= argument selects the built-in list backboardd,adid,fairplayd,fairplaydeviceidentityd,akd. The old wuji-vmm-hide=1 switch still hides only backboardd for boots without either switch.",
-  "com.apple.driver.FairPlayIOKit is in the 24A446 prelink roots. lite=1 still disables adid and fairplayd.A2: F1 re-enables no daemon, adds no credential, and does not decrypt App Store apps.",
+  "com.apple.driver.FairPlayIOKit is in the 24A446 prelink roots. lite=1 still disables most bring-up jobs, but with WUJI_F_APPLE_ID set BootWatchdogPolicy.c leaves com.apple.adid and com.apple.fairplayd.A2 enabled (the F2/F3 allow-list change); identityservicesd and the other lite jobs stay disabled.",
   "kern.unixnu_fairplay_diag prints the built-in vmm-hide list when WUJI_F_APPLE_ID selects it, plus vmm_hide_hits and the SoftwareAES selector counters.",
 ]
 procedure = [
   "scripts/package.sh --check --no-deps --os 27; the 156-patch series applies.",
   "Build the normal image with scripts/build/package27.sh. The F1-on image used --kernel-arg wuji-f=0x15aa01ae in the payload step and is at images/apple-id-f1-on/boot.img; the same build without the extra bit is images/apple-id-f1/boot.img.",
-  "RAM-boot the F1-on image on TB324ZC only, then read kern.unixnu_fairplay_diag: vmm_hide_hits must be > 0, SpringBoard must still reach its first frame, and no daemon may be re-enabled by this image. F2/F3 then add adid and fairplayd.A2 separately.",
+  "The F1-only image images/apple-id-f1-on/boot.img used --kernel-arg wuji-f=0x15aa01ae. The F2/F3 device-login image is images/apple-id-login/boot.img with wuji-f=0x35aa01ae (F1 + AppSync + the default bits); it was built after the F2/F3 allow-list change.",
 ]
 findings = [
   "F1 source is built: precheck reports 156 patches; the prelink closure has 44 entries and includes com.apple.driver.FairPlayIOKit; the existing wuji-prelink-regression.json still bounds all missing/stubbed counts; kernel.macho sha256 3e4e5e5ef1ef6e0b5f1774624abd8bdf51c570c48d28e267467e80b8178b570e.",
   "Boot images built with addon17m: normal wuji-f images/apple-id-f1/boot.img sha256 084db524c0a90fc9a0c8544130d71012c22ba0527e6a232ddcbf0f67f46e9560; F1-on images/apple-id-f1-on/boot.img sha256 aa28de24569ee029ebbd68371bb3a09532391c1caad4343817780a19ebf52bba. Both use the same prelinked kernel.",
+  "F2/F3 built: with WUJI_F_APPLE_ID set, BootWatchdogPolicy.c no longer writes com.apple.adid and com.apple.fairplayd.A2 into disabled.plist. Images/apple-id-login/boot.img (also copied to images/appstore-ready/boot.img) sha256 688485cf02c050966e90c5b66b58b1d8be1d453127a2c233de5d5930134e1291, kernel sha256 8e15c9e23d010203609b3778c5d2d95dc54e74575d03d221b6a2002f5d08090a.",
   "No device boot was run: adb and fastboot listed no device. vmm_hide_hits, SpringBoard first frame and fairplay_0x899_uses for F1-on remain unmeasured; this is not a login result.",
+  "The system Apple ID sign-in path has not been exercised. The no-passcode keychain class failure fixed by ios-hyper inject_kc.c (akd/accountsd) is not addressed by the F2/F3 allow-list; this may block completion after the password/2FA step.",
   "The complete public review, including ios-hyper's keychain/Mescal hooks and why they are not in F1, is docs/notes/apple-id-login-feasibility.md.",
 ]
 completion = [
   "F1: boot the F1-on image without regression and read vmm_hide_hits > 0.",
-  "F2/F3: enable adid then fairplayd.A2 one at a time and observe SpringBoard and akd Anisette; only a user-entered account password can advance to F4.",
+  "F2/F3: boot the image with adid/fairplayd.A2 enabled, check SpringBoard first frame and akd Anisette; the user signs in in Settings with their own account. Whether sign-in completes depends on the remaining keychain-class blocker.",
 ]
 limits = [
-  "Only the vmm-hide and FairPlayIOKit prelink foundation is implemented. The Apple ID daemons are still disabled and no account sign-in, token, iCloud or App Store app decryption is claimed.",
+  "The vmm-hide/prelink foundation and F2/F3 daemon allow-list are implemented and built, but the system Apple ID sign-in has not run. The no-passcode keychain class issue (ios-hyper's inject_kc fix) is still open.",
+  "identityservicesd, amsengagementd, adid's network/time chain and App Store's storefront/Mescal layer (ios-hyper sapd/inject_store) are not enabled in this step. A Settings login, if reached, is not the same as a working native App Store storefront.",
   "The prelinked kernel has not been booted on TB324ZC in this step. The existing kernel record still reports loadable=false and runtime_qualified=false as for the baseline prelink candidate.",
   "0x10000000 was reserved for microphone work and is now the Apple ID bit; the microphone has no reader in this tree.",
 ]
 next_action = [
-  "Boot images/apple-id-f1-on/boot.img RAM-only; if SpringBoard is stable, read kern.unixnu_fairplay_diag and verify the vmm hide hits before adding adid to the lite allow-list.",
+  "Boot images/apple-id-login/boot.img (wuji-f=0x35aa01ae) on TB324ZC: first check SpringBoard reaches its first frame with adid/fairplayd.A2 enabled; then have the user sign in in Settings and read akd/Anisette logs. If sign-in fails on keychain class -25293, port the akd/accountsd class rewrite.",
 ]
 evidence = [
   { kind = "source", reference = "patches/xnu-12377/0059-wuji-backboardd-physical-backlight.patch", result = "Per-process vmm-hide list, built-in Apple ID list under WUJI_F_APPLE_ID, and the existing backboardd switch." },
   { kind = "source", reference = "package/WujiAppleId.h", result = "WUJI_F_APPLE_ID bit definition and F1 scope." },
   { kind = "source", reference = "package/BootDiagExport.c", result = "kern.unixnu_fairplay_diag reports the effective built-in list." },
+  { kind = "source", reference = "package/BootWatchdogPolicy.c", result = "WUJI_F_APPLE_ID leaves adid and fairplayd.A2 enabled in the lite allow-list." },
   { kind = "source", reference = "board.toml", result = "com.apple.driver.FairPlayIOKit in the 24A446 prelink roots; default wuji-f unchanged." },
 ]
 
@@ -819,7 +823,7 @@ procedure = [
 findings = [
   "unfairplay ff1743a built on the Mac; its doctor command recognized the SINF and page licenses of the existing Chrome/Edge/QQ App Store IPAs but reported native_state_accessible=false until the sudo export reads /private/var/db/fpsd.",
   "The Mac exported secrets/enrollment.snapshot (27.2 26B123, SIDB 629 bytes). Its SIDB has one user selector, but Chrome/Edge/QQ i4Tools IPAs have different selectors: setup fails with missing SIDB route tag user on all three. A matching-account IPA is still needed; an inter-account snapshot must not be mixed with these IPAs.",
-  "AppSync-ready F1 test image built from main with addon17m: images/appstore-ready/boot.img, wuji-f=0x35aa01ae (F1 0x10000000 + AppSync 0x20000000 + the default bits), sha256 956bad28292e92d853422ba44eb730f12910a9d0db1b9fd89cbf2aad12d64e71. It has the 44-entry prelink closure with FairPlayIOKit and the AppSync runtime membership; kernel.macho sha256 6f6d91ae62efd3896dc19f3f67b538e7b0f110df17c5cd2ad108ea2ab49ead08. It has not been booted yet.",
+  "Final F1+F2/F3+AppSync test image: images/appstore-ready/boot.img and images/apple-id-login/boot.img, wuji-f=0x35aa01ae, sha256 688485cf02c050966e90c5b66b58b1d8be1d453127a2c233de5d5930134e1291. It has the 44-entry prelink closure with FairPlayIOKit, addon17m AppSync runtime, and BootWatchdogPolicy leaves adid/fairplayd.A2 enabled; kernel.macho sha256 8e15c9e23d010203609b3778c5d2d95dc54e74575d03d221b6a2002f5d08090a. The F1-only image before F2/F3 is images/appstore-ready-f1/boot.img, sha256 956bad28292e92d853422ba44eb730f12910a9d0db1b9fd89cbf2aad12d64e71. Neither image has been booted yet.",
   "The host pipeline follows ios-hyper installerd's GET order exactly (download -> setup/decrypt -> install) without the ios-hyper kernel/userland injection. It is the host-side adaptation, not App Store UI.",
   "No matching ipatool login or device installation has succeeded yet; setup, decrypt and install remain untested end to end.",
 ]

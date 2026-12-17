@@ -113,10 +113,13 @@ WUJI_APPSTORE_LOCAL_IPA="$PWD/SomeApp.ipa" scripts/wuji-appstore-install.sh com.
 
 ## 已验证 / 未验证
 
-- 最终测试镜像：`images/appstore-ready/boot.img`，sha256
-  `956bad28292e92d853422ba44eb730f12910a9d0db1b9fd89cbf2aad12d64e71`；
+- 最终测试镜像：`images/appstore-ready/boot.img` 与 `images/apple-id-login/boot.img`，
+  sha256 `688485cf02c050966e90c5b66b58b1d8be1d453127a2c233de5d5930134e1291`；
   它由当前 `main` 的 156 补丁、44 项 prelink closure（含 `FairPlayIOKit`）、
   addon17m（含 AppSync 运行层）构建，`wuji-f=0x35aa01ae`。
+  这一版同时包含 F2/F3：`adid` 与 `fairplayd.A2` 不再被 `lite=1` 禁用。
+  上一版不含 F2/F3 的 AppSync 镜像保留在 `images/appstore-ready-f1/boot.img`
+  （sha256 `956bad28292e92d853422ba44eb730f12910a9d0db1b9fd89cbf2aad12d64e71`）。
 - `scripts/wuji-appstore-install.sh` 在缺少 `ipatool` 登录时会自动执行
   `ipatool auth login`（交互式输入密码和 2FA），然后继续下载。
 - 已在本机构建 `unfairplay` ff1743a、安装 `ipatool 2.8.1`。

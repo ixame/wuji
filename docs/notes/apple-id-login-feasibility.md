@@ -4,7 +4,7 @@
 `unfairplay`、真实设备身份或个人 Apple 凭据。代码基线是 wuji `main` @ `4393f64`、
 ios-hyper `f43bf47`，并只读核对过 24A446 的已挂载系统卷。
 
-同日更新：F1 的代码和构建已完成（文末），但还没有设备启动结果。登录本身仍不可用。
+同日更新：F1 与 F2/F3 的代码和构建已完成（文末），但还没有设备启动结果；登录本身未验证。
 主机侧 App Store 下载、unfairplay 解密和 AppSync 安装的单独链路见
 [appstore-host-install.md](appstore-host-install.md)；它不依赖本文的 Apple ID 登录进展。
 
@@ -151,3 +151,22 @@ FairPlayIOKit，同时用一次不登录的启动读取 0x899 计数。它不依
 - 本步没有连接设备（`adb` / `fastboot` 都没有列出设备），所以 **F1 没有设备证据**。
   下一步是只做 RAM 启动：先看 `kern.unixnu_fairplay_diag` 的 `vmm_hide_hits`、SpringBoard
   第一帧和回归；不要在这一步同时放行任何账号 daemon。
+
+## F2/F3 实施进展（2026-12-18）
+
+- `package/BootWatchdogPolicy.c` 在解析到 `WUJI_F_APPLE_ID` 时，不再把
+  `com.apple.adid` 和 `com.apple.fairplayd.A2` 写进 `disabled.plist`；其他 lite job
+  保持放行前状态。这个改动已编入内核并生成新镜像
+  `images/apple-id-login/boot.img`（同时复制为 `images/appstore-ready/boot.img`），
+  `wuji-f=0x35aa01ae`（F1 + AppSync + 默认位），sha256
+  `688485cf02c050966e90c5b66b58b1d8be1d453127a2c233de5d5930134e1291`，
+  kernel sha256 `8e15c9e23d010203609b3778c5d2d95dc54e74575d03d221b6a2002f5d08090a`。
+- 前一版不含 F2/F3 的 AppSync 镜像保留在 `images/appstore-ready-f1/boot.img`，
+  sha256 `956bad28292e92d853422ba44eb730f12910a9d0db1b9fd89cbf2aad12d64e71`。
+- 这一版还没有上机启动。期望验收是：SpringBoard 正常出第一帧，然后用户在设置里
+  自己输入 Apple ID / 密码 / 2FA。
+- 仍未解决的门槛：没有真实 passcode 时，`akd` 保存 passcode-only
+  `com.apple.gs.icloud.storage.buy` 会得到 `-25293`。ios-hyper 用
+  `inject_kc.c` 在 `akd` / `accountsd` 内改 keychain class；wuji 尚未注入这个修复。
+  如果设备端登录在密码/2FA 后停在这里，下一步是把该 hook 注入这两个 daemon，
+  而不是继续打开更多 lite daemon。

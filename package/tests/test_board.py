@@ -59,6 +59,9 @@ class Board(unittest.TestCase):
         for text in ('vmm-hide', 'WUJI_F_APPLE_ID', 'backboardd,adid,fairplayd,fairplaydeviceidentityd,akd'):
             self.assertIn(text, patch)
         self.assertIn('#define WUJI_F_APPLE_ID 0x10000000u', (ROOT/'package/WujiAppleId.h').read_text())
+        policy = (ROOT/'package/BootWatchdogPolicy.c').read_text()
+        for text in ('append_lite_job', 'com.apple.adid', 'com.apple.fairplayd.A2'):
+            self.assertIn(text, policy)
 
     def test_patch_series(self):
         seen = set()

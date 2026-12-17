@@ -8,6 +8,7 @@
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <pexpert/pexpert.h>
+#include "WujiAppleId.h"
 
 extern void boot_log_startup_result(const char *, int) __attribute__((weak_import));
 static int policy_step(const char *stage, int result) {
@@ -114,6 +115,23 @@ static int append_job_state(const char **cursor,int disabled) {
 
 static int append_job(const char **cursor) {return append_job_state(cursor,1);}
 
+/* WUJI_F_APPLE_ID leaves the two Apple ID daemons in lite_jobs enabled.
+ * adid and fairplayd.A2 were disabled for bring-up; F2/F3 re-enable exactly
+ * these two, while identityservicesd and the other lite jobs stay disabled. */
+static int apple_id_lite_job(const char *c,const char *e) {
+ static const char adid[]="com.apple.adid";
+ static const char fairplay[]="com.apple.fairplayd.A2";
+ size_t n=(size_t)(e-c);
+ return (n==sizeof(adid)-1 && !memcmp(c,adid,n)) ||
+        (n==sizeof(fairplay)-1 && !memcmp(c,fairplay,n));
+}
+
+static int append_lite_job(const char **cursor,int apple_id) {
+ const char *c=*cursor,*e=c;while(*e && *e!=',')++e;
+ if(apple_id && apple_id_lite_job(c,e)){*cursor=*e?e+1:e;return 0;}
+ return append_job_state(cursor,1);
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
@@ -121,6 +139,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(!PE_parse_boot_argn("disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
  if(!PE_parse_boot_argn("enable-jobs",enable_jobs,sizeof(enable_jobs)))enable_jobs[0]=0;enable_jobs[sizeof(enable_jobs)-1]=0;
  int lite=0;PE_parse_boot_argn("lite",&lite,sizeof(lite));if(lite!=1 && lite!=2)lite=0;
+ uint32_t wuji_flags=0;int apple_id=PE_parse_boot_argn("wuji-f",&wuji_flags,sizeof(wuji_flags)) &&
+     (wuji_flags & WUJI_F_APPLE_ID)!=0;
  if(enabled!=1)enabled=0;
  for(const char *c=enable_jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
  for(const char *c=jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
@@ -137,7 +157,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite)return 0;
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
- if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
+ if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_lite_job(&c,apple_id)))return error;}
  if(lite==2) {
   const char *icon_agent="com.apple.iconservices.iconservicesagent";
   if((error=append_job(&icon_agent)))return error;
