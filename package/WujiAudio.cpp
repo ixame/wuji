@@ -1288,7 +1288,12 @@ void serviceUp() {
     WUJI_LOG("audio: service serving (%d, %s) after %d ms, %d requests before, want %#x\n", native_audio_service[0],
              speakersAsked() ? kSpeakers : kDry, (int32_t)msSince(g->threadAt), native_audio_service[3],
              __atomic_load_n(&g->want, __ATOMIC_ACQUIRE));
-    if (!(g->flags & WUJI_F_AUDIO_TONE)) {
+    // wuji: the press locked the screen of a tablet in use at 260 s of every boot (wujistore-arm64-1, -tcp-1/-2, -execfix-1: lock
+    // sound, then the screen off 3.7 to 38 s after the last touch). A test now: wuji-lock-sound-test=1 turns it on.
+    static const char kLockTestArg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-lock-sound-test";
+    uint32_t lockTest = 0;
+    PE_parse_boot_argn(kLockTestArg, &lockTest, sizeof lockTest);
+    if (lockTest && !(g->flags & WUJI_F_AUDIO_TONE)) {
         thread_t thread = nullptr;
         if (kernel_thread_start(lockSoundThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     }

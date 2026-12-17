@@ -135,7 +135,10 @@ namespace {
 constexpr uint32_t kModeMax = SHENG_DISP_MODE_SOFT;   // modes 0..2 on wuji
 constexpr uint32_t kMaxLevel = 0xfff;
 // Pause after a "next:" line before the access it names: longer than the console's flush to disk (about once a second).
-constexpr unsigned kNextMs = 1200;
+// wuji: 1200 ms before the first DCS command of a boot was a bring-up pause (a hang right after it names the access); it made the
+// first screen-off of every boot take 1.3 s and a power press during it wait for that (wujistore-arm64-1: press 262.49 s, panel on
+// 263.23 s). The log line stays; 50 ms lets it reach the log.
+constexpr unsigned kNextMs = 50;
 // The worker re-plans at least this often while idle (every wait is bounded); the present path waits for a wake this long at most
 // (sheng: 1500 ms); a system sleep waits for the standby this long at most (sheng: 500 ms).
 constexpr unsigned kIdleMs = 2000, kWaitAwakeMs = 1500, kQuiesceMs = 500;
