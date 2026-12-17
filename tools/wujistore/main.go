@@ -482,7 +482,9 @@ func (s *store) installerGet(c net.Conn, bid string) {
 		return
 	}
 	write("progress 75 Installing")
-	if out, err = s.command(10*time.Minute, "", s.cfg.appinst, dec); err != nil {
+	// unixnu-appinst also accepts the bundle id as the first argument; it
+	// then passes CFBundleIdentifier to LSApplicationWorkspace in options.
+	if out, err = s.command(10*time.Minute, "", s.cfg.appinst, bid, dec); err != nil {
 		write("error install: %s", oneLine(out))
 		return
 	}
