@@ -50,6 +50,11 @@
 // Starting a new contact requires at least two coupled nodes above the noise floor so an isolated single-node or uncoupled channel spike
 // from thermal drift cannot trigger a phantom tap.
 #define NVT_MIN_ONSET_AREA 2
+// wuji: a new contact is reported from its second frame only if that frame is still at the down threshold; one that has already sunk
+// toward the up threshold waits for a third frame. Typing in WujiStore (2026-12-18, 60 s, 69 taps) had 4 one-report taps of 4..6 ms
+// in the keyboard rows (a hand arriving or a palm edge) and each typed a key; real taps lasted 40..110 ms.
+#define NVT_ONSET_FRAMES 2
+#define NVT_WEAK_ONSET_FRAMES 3
 // The reference follows the panel only while nothing touches it. In a frame without a finger (new, reported or held through a
 // dropout) and without a palm, every node moves 1/NVT_REFERENCE_RATE of its delta, at least one unit, towards its value. A node above
 // the peak threshold that is no contact (a warm node, a single-node spike) does not stop this, so it cannot freeze the reference and
@@ -75,6 +80,8 @@ struct nvt_slot {
     int dx, dy;      // the last raw step per frame: tracking looks for the blob where the finger is heading
     int missed;      // consecutive frames without a matching blob (held while <= NVT_HOLD_FRAMES)
     int miss_reason; // why the first of those frames had no match (NVT_MISS_*)
+    int confirmed;   // reported from now on (NVT_ONSET_FRAMES / NVT_WEAK_ONSET_FRAMES); an unconfirmed contact ends unreported
+    int ox, oy;      // the first frame's position: the first report's, so the gesture starts where the finger landed
 };
 
 // Why a tracked finger found no blob: none at all, the nearest beyond the tracking radius, below the up threshold, palm-sized, or already

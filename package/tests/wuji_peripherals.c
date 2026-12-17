@@ -8,6 +8,13 @@
 #include "../WujiAudioReach.h"
 #include "../BootLatencyStore.h"
 
+// A 3 x 3 finger centred at column x, row y: the given peak, 180 around it (capped below the peak).
+static void blob(int16_t *grid, int x, int y, int peak) {
+    for (int r=y-1; r<=y+1; ++r)
+        for (int c=x-1; c<=x+1; ++c)
+            grid[r*NVT_COLUMNS+c]=(int16_t)((r==y && c==x) ? peak : (peak>180 ? 180 : peak*3/4));
+}
+
 static void touch(void) {
     struct nvt_touch_core core;
     struct nvt_contact out[NVT_SLOTS];
@@ -29,6 +36,42 @@ static void touch(void) {
     assert(nvt_touch_process(&core,grid,out,NVT_SLOTS)==2 && out[0].tracking_id==first);
     memset(grid,0,sizeof(grid));
     assert(!nvt_touch_process(&core,grid,out,NVT_SLOTS));
+    // A brief rise whose second frame has sunk below the down threshold (a hand arriving, a palm edge) is never reported; the
+    // typing capture of 2026-12-18 had such one-report taps in the keyboard rows.
+    struct nvt_touch_core ghost;
+    nvt_touch_reset(&ghost);
+    memset(grid,0,sizeof(grid));
+    blob(grid,30,20,220);
+    assert(!nvt_touch_process(&ghost,grid,out,NVT_SLOTS));
+    blob(grid,30,20,125);
+    assert(!nvt_touch_process(&ghost,grid,out,NVT_SLOTS));
+    memset(grid,0,sizeof(grid));
+    for (int i=0;i<4;++i) assert(!nvt_touch_process(&ghost,grid,out,NVT_SLOTS));
+    // The same weak second frame followed by a third: a real (light) finger, reported from the third frame at its first position.
+    nvt_touch_reset(&ghost);
+    blob(grid,30,20,220);
+    assert(!nvt_touch_process(&ghost,grid,out,NVT_SLOTS));
+    const int x0=ghost.slots[0].x, y0=ghost.slots[0].y;
+    blob(grid,30,20,125);
+    assert(!nvt_touch_process(&ghost,grid,out,NVT_SLOTS));
+    blob(grid,30,20,130);
+    assert(nvt_touch_process(&ghost,grid,out,NVT_SLOTS)==1 && out[0].x==x0 && out[0].y==y0);
+    assert(nvt_touch_process(&ghost,grid,out,NVT_SLOTS)==1);
+    // An unconfirmed contact that misses a frame ends unreported (no hold through the dropout).
+    nvt_touch_reset(&ghost);
+    memset(grid,0,sizeof(grid));
+    blob(grid,10,10,220);
+    blob(grid,30,20,380);
+    assert(!nvt_touch_process(&ghost,grid,out,NVT_SLOTS));
+    memset(grid,0,sizeof(grid));
+    blob(grid,10,10,380);
+    blob(grid,30,20,120);
+    assert(nvt_touch_process(&ghost,grid,out,NVT_SLOTS)==1);
+    memset(grid,0,sizeof(grid));
+    blob(grid,10,10,380);
+    assert(nvt_touch_process(&ghost,grid,out,NVT_SLOTS)==1);
+    blob(grid,30,20,380);
+    assert(nvt_touch_process(&ghost,grid,out,NVT_SLOTS)==1);   // a new contact there: debounced again
 }
 
 static void bluetooth(void) {
@@ -61,9 +104,9 @@ static void sensors(void) {
     assert(!wsn_orientation_update(&s,0,9807,0));
     for (int i=0;i<4;i++) assert(!wsn_orientation_update(&s,6900,6900,0));
     uint8_t buf[256]={0};
-    uint32_t n=wsn_build_suid_lookup(buf,sizeof(buf),42,"accel");
+    uint32_t n=wsn_build_suid_lookup(buf,sizeof(buf),42,"accel",1);
     assert(n>7 && n<=sizeof(buf) && buf[1]==42 && buf[3]==WSN_QMI_REQ);
-    assert(!wsn_build_suid_lookup(buf,n-1,42,"accel"));
+    assert(!wsn_build_suid_lookup(buf,n-1,42,"accel",1));
     WsnSuid id={1,2};
     assert(wsn_build_stream(buf,sizeof(buf),1,&id,0x41200000)>7);
     assert(wsn_build_on_change(buf,sizeof(buf),1,&id)>7);

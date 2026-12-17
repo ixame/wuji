@@ -288,7 +288,7 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
             // Keep a partial dropout, including a fading signal at the finger.
             // An otherwise quiet matrix with only distant noise is a release.
             ++slot->missed;
-            if ((active_elsewhere || reason == NVT_MISS_WEAK) && slot->age >= 2 && slot->missed <= NVT_HOLD_FRAMES) continue;
+            if ((active_elsewhere || reason == NVT_MISS_WEAK) && slot->confirmed && slot->missed <= NVT_HOLD_FRAMES) continue;
             ++core->ends[slot->miss_reason];
             if (slot->tracking_id>0 && slot->tracking_id<=NVT_SLOTS) core->end_reason[slot->tracking_id]=(unsigned char)slot->miss_reason;
             slot->active=0;continue;
@@ -300,11 +300,13 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
         const int px=slot->rx,py=slot->ry;
         slot->x=found[best].x;slot->y=found[best].y;++slot->age;
         follow(slot,found[best].x,found[best].y,found[best].peak<NVT_DOWN_THRESHOLD);
-        // HID decides edge origin from tip-down. Debounce for two samples, but
+        // HID decides edge origin from tip-down. Debounce for two samples (three when the second is weak, NvtTouchCore.h), but
         // publish the first sample's position on that first visible report.
-        if (slot->age == 2) {
-            slot->rx = px;
-            slot->ry = py;
+        if (!slot->confirmed && (slot->age >= NVT_WEAK_ONSET_FRAMES ||
+                                 (slot->age >= NVT_ONSET_FRAMES && found[best].peak >= NVT_DOWN_THRESHOLD))) {
+            slot->confirmed = 1;
+            slot->rx = slot->ox;
+            slot->ry = slot->oy;
         }
         found[best].x=slot->rx;found[best].y=slot->ry;
         if (ax<4*NVT_FUZZ && ay<4*NVT_FUZZ) {
@@ -323,6 +325,7 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
             core->slots[s].active=1;core->slots[s].tracking_id=free_tracking_id(core);core->slots[s].age=1;core->slots[s].missed=0;
             core->slots[s].x=found[c].x;core->slots[s].y=found[c].y;
             core->slots[s].rx=found[c].x;core->slots[s].ry=found[c].y;
+            core->slots[s].ox=found[c].x;core->slots[s].oy=found[c].y;core->slots[s].confirmed=0;
             core->slots[s].fx=(long)found[c].x*16;core->slots[s].fy=(long)found[c].y*16;core->slots[s].vx=core->slots[s].vy=0;
             core->slots[s].dx=core->slots[s].dy=0;
             found[c].slot=s;found[c].tracking_id=core->slots[s].tracking_id;used_contact[c]=1;break;
@@ -346,12 +349,12 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
     }
     int count=0;
     for (int c=0;c<nfound && count<max;++c) {
-        if (found[c].slot<0 || core->slots[found[c].slot].age<2) continue;   // report from the second frame on
+        if (found[c].slot<0 || !core->slots[found[c].slot].confirmed) continue;   // report once confirmed
         out[count++]=found[c];
     }
     for (int s=0;s<NVT_SLOTS && count<max;++s) {   // held fingers, where they were last reported
         const struct nvt_slot *slot=&core->slots[s];
-        if (!slot->active || !slot->missed || slot->age<2) continue;
+        if (!slot->active || !slot->missed || !slot->confirmed) continue;
         out[count].slot=s;out[count].tracking_id=slot->tracking_id;out[count].x=slot->rx;out[count].y=slot->ry;
         out[count].peak=out[count].area=out[count].weight=0;++count;
     }
