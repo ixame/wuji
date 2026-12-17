@@ -104,7 +104,6 @@ GUARD_TEXT(kGuardDone, "done");
 GUARD_TEXT(kGuardFastText, " fast");
 GUARD_TEXT(kGuardNone, "");
 GUARD_TEXT(kGuardSyncLate, "still running, going on");
-GUARD_TEXT(kGuardAutoreset, "wuji-autoreset");
 #undef GUARD_TEXT
 uint64_t uptimeNs() {
     uint64_t ns = 0;
@@ -136,14 +135,12 @@ void guardThread(void *, wait_result_t) {
     for (uint32_t waited = 0; waited < kGuardSyncMs && !__atomic_load_n(&gGuardSyncDone, __ATOMIC_ACQUIRE); waited += 100) IOSleep(100);
     const bool done = __atomic_load_n(&gGuardSyncDone, __ATOMIC_ACQUIRE) != 0;
     WUJI_LOG("wuji battery guard: sync %s after %llu ms\n", done ? kGuardDone : kGuardSyncLate, (uptimeNs() - from) / 1000000ull);
-    int autoreset = 0;
-    PE_parse_boot_argn(kGuardAutoreset, &autoreset, sizeof autoreset);
     __atomic_store_n(&gGuardState, (uint32_t)GuardDone, __ATOMIC_RELEASE);
-    if (autoreset > 0 && &wuji_autoreset_note_reboot) {
+    if (&wuji_autoreset_note_reboot) {
         WUJI_LOG("wuji battery guard: low battery: resetting through wuji-autoreset (log flush, PSCI reset in 5 s)\n");
         wuji_autoreset_note_reboot();
     } else {
-        WUJI_LOG("wuji battery guard: low battery, but wuji-autoreset is off in this boot: no reset\n");
+        WUJI_LOG("wuji battery guard: low battery, but this kernel has no reset service: no reset\n");
     }
     thread_terminate(current_thread());
 }

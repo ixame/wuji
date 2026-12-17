@@ -19,10 +19,9 @@
 //     stream match register for each of the DSP's streams; sheng's lesson that translating contexts for audio streams reset the board.
 //
 // What differs from WujiSoccp.cpp, and why:
-//   - Doorbells from the ADSP are not taken from the IPCC: WujiSoccp.cpp's ipccIrq owns SPI 246 and RECV_ID, and reads and clears every
-//     pending id, dropping the ones that are not the SOCCP's. This thread polls the shared memory instead (SMP2P item, GLINK indices): 1 ms
-//     while it waits for something, 20 ms while a tone plays, 250 ms when idle. wuji_audio_ipcc_doorbell is the hook WujiSoccp.cpp can call
-//     with the ids it does not own (a two-line change, see the notes); then the idle thread sleeps until the DSP rings.
+//   - Doorbells from the ADSP come through WujiSoccp.cpp's ipccIrq, which owns SPI 246 and RECV_ID and passes the ids that are not the
+//     SOCCP's to wuji_audio_ipcc_doorbell. The thread also looks at the shared memory by itself: every 1 ms while it waits for
+//     something, 20 ms while a tone plays, 250 ms when idle.
 //   - All state is allocated at run time (the kernel's __DATA has no room for GLINK's channel tables twice), strings stay in __DATA_CONST.
 //   - SMEM allocation waits until the SOCCP thread is past its own allocations (both use the same TCSR mutex with the same owner value 1,
 //     so two apps threads cannot exclude each other through it: a hold by the other apps thread reads back as our own, so neither ever
@@ -57,6 +56,8 @@
 #include <sys/errno.h>
 #include <pexpert/pexpert.h>
 extern "C" {
+#include "WujiQrtr.h"
+#include "WujiFastrpc.h"
 #include "QcomGlink.h"
 #include "QcomScm.h"
 #include "QcomSmem.h"
@@ -112,6 +113,7 @@ namespace {
 #define WA_STR(id, text) static const char id[] WA_CONST = text
 WA_STR(kSlaveKernel, "slave-kernel");
 WA_STR(kMasterKernel, "master-kernel");
+WA_STR(kSleepState, "sleepstate");
 WA_STR(kChannelName, "adsp_apps");
 WA_STR(kThreadName, "wuji-audio");
 WA_STR(kCrashPrefix, "crash: ");
@@ -260,7 +262,7 @@ void note(const char *prefix, const char *text) {
     native_adsp_text[at] = 0;
 }
 // After every "next:" line: the disk log flushes about once a second, so a hang in the access that follows is named on disk.
-constexpr uint32_t kNextPauseMs = 1200;
+constexpr uint32_t kNextPauseMs = 5;
 void nextPause() {IOSleep(kNextPauseMs);}
 uint64_t nowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 uint64_t msSince(uint64_t t0) {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns); return ns / 1000000;}
@@ -393,6 +395,8 @@ void serviceGlink() {
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) qcom_glink_set_rx(&g->glink, rx, size);
     }
     qcom_glink_poll(&g->glink);
+    wuji_qrtr_service();
+    wuji_fastrpc_service();
     forceOpens();
     const uint32_t up = g->channel && g->channel->up ? 1u : 0u;
     native_adsp_stats[9] = (int32_t)g->glink.rx_messages;
@@ -400,6 +404,11 @@ void serviceGlink() {
     native_adsp_stats[11] = (int32_t)(up | (uint32_t)g->glink.version_agreed << 14 | (uint32_t)g->glink.broken << 15);
     native_adsp_stats[12] = (int32_t)g->glink.unknown_opens;
     if (g->glink.unknown_opens && strncmp(native_adsp_text, opaque(kCrashPrefix), 7)) note(kOpenPrefix, g->glink.unknown_names);
+    static uint32_t opensLogged;
+    if (g->glink.unknown_opens != opensLogged) {
+        opensLogged = g->glink.unknown_opens;
+        WUJI_LOG("audio: the ADSP opens channels nobody serves: %s\n", g->glink.unknown_names);
+    }
     if (g->glink.version_agreed && !g->agreedNoted) {
         g->agreedNoted = true;
         native_adsp_stats[14] = (int32_t)msSince(g->glinkAt);
@@ -511,6 +520,9 @@ bool startSmp2p() {
     if (!out || size < QCOM_SMP2P_ITEM_BYTES) {fail(StSmp2p, rc ? rc : -5); return false;}
     qcom_smp2p_init_out(&g->p2p, reinterpret_cast<volatile uint32_t *>(out), 0, kRemotePid);
     g->masterEntry = qcom_smp2p_add_entry(&g->p2p, kMasterKernel);
+    // wuji DT qcom,smp2p_sleepstate (entry "sleepstate"): bit 12 tells the sensors domain that the application processor is awake.
+    const int awake = qcom_smp2p_add_entry(&g->p2p, kSleepState);
+    if (awake >= 0) (void)qcom_smp2p_update(&g->p2p, awake, 1u << 12, 1u << 12);
     // RECV_ENABLE of the DSP's two doorbells: RECV_ID shows only enabled ids, so WujiSoccp.cpp's ipccIrq can forward them (hook).
     wr(g->ipcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(kClient, QCOM_IPCC_SIGNAL_SMP2P));
     wr(g->ipcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(kClient, QCOM_IPCC_SIGNAL_GLINK_QMP));
@@ -544,6 +556,19 @@ bool startDsp() {
     return true;
 }
 
+int smmuStreams(const uint16_t (&sid)[2][2]);
+// The sensors domain's files (WujiFastrpc.c): wuji DT compute-cb@3 (pd-type 3) iommus 0x1005/0x80, 0x1045/0x20; its window follows the
+// audio buffer in the same low DRAM. The channel is registered before the DSP opens it; without the archive nothing is touched.
+constexpr uint64_t kSensorsPa = kBufferPa + 0x100000;
+const uint16_t kSensorsSids[2][2] WA_CONST = {{0x1005, 0x80}, {0x1045, 0x20}};
+Window gSensors;
+void startSensorsRpc() {
+    if (!wuji_fastrpc_wanted()) return;
+    const int smmu = smmuStreams(kSensorsSids);
+    if (smmu < 0 || !mapWindow(gSensors, kSensorsPa, WUJI_FR_WINDOW)) {WUJI_LOG("wuji fastrpc: not started: smmu %d\n", smmu); return;}
+    const int rc = wuji_fastrpc_start(&g->glink, gSensors.va, kSensorsPa);
+    WUJI_LOG("wuji fastrpc: window %#llx, smmu %#x, start %d\n", kSensorsPa, smmu, rc);
+}
 bool startGlink() {
     uint32_t dsize = 0, was[4] = {0, 0, 0, 0};
     volatile uint8_t *old = item(kItemGlinkDesc, &dsize);
@@ -568,6 +593,8 @@ bool startGlink() {
     const QcomGlinkClient client = {channelState, receive};   // copied into the channel (WujiSoccp.cpp applyClients' glue)
     g->channel = g->storage ? qcom_glink_channel(&g->glink, kChannelName, kIntentSize, kIntentCount, g->storage, &client, nullptr, 0) : nullptr;
     if (!g->channel) {fail(StGlink, -12); return false;}
+    wuji_qrtr_register(&g->glink);   // the IPC router on the same link (sensors), before the DSP opens it
+    startSensorsRpc();
     g->glinkAt = mach_absolute_time();
     g->glinkStarted = true;
     stage(StGlink);
@@ -591,8 +618,9 @@ bool spfReady() {
 }
 
 // ---- the speaker path (sheng AudioProbe.cpp setupSmmu / setupBuffer / setupPins / openGraphs / graphs / submit / playTone) ----
-// TouchProbe.cpp smmuStreams mode 3 for the DSP's two streams. 0: matched (or already were) | bit per stream written << 4; negative errors.
-int smmuStreams() {
+// TouchProbe.cpp smmuStreams mode 3 for two streams of the DSP (audio, or the sensors domain's). 0: matched (or already were) | bit per stream written << 4; negative errors.
+const uint16_t kAudioSids[2][2] WA_CONST = {{0x1001, 0x80}, {0x1041, 0x20}};
+int smmuStreams(const uint16_t (&sid)[2][2]) {
     WUJI_LOG("audio: next: apps SMMU %#llx (sCR0, SMR/S2CR reads)\n", kSmmu);
     nextPause();
     if (!g->smmu.va && !mapWindow(g->smmu, kSmmu, 0x1000)) return -12;
@@ -607,7 +635,6 @@ int smmuStreams() {
         if ((smr & 0x80000000u) && ((0xb6u ^ smr) & ~(smr >> 16) & 0x7fff) == 0) {s2cr = rd(g->smmu, 0xc00 + 4 * i); found = true;}
     }
     if (!found) return -2;
-    static const uint16_t sid[2][2] WA_CONST = {{0x1001, 0x80}, {0x1041, 0x20}};
     int result = 0;
     // The free-SMR pick and its writes under the apps-SMMU lock (sheng AudioProbe.cpp setupSmmu): touch and Wi-Fi pick too.
     AppsSmmuLock smmuGuard;
@@ -797,7 +824,7 @@ void pathDown() {
 bool pathUp() {
     if (g->pathReady) return true;
     if (!g->smmuDone) {
-        const int smmu = smmuStreams();
+        const int smmu = smmuStreams(kAudioSids);
         native_audio_stats[9] = smmu;
         if (smmu < 0) {afail(AuSmmu, smmu); return false;}
         g->smmuDone = true;

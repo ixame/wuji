@@ -156,6 +156,17 @@ scm_smc(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t x4, ui
 	lck_mtx_unlock(lock);
 }
 
+/* The same path for WujiVideo.cpp: result gets x0 and x1. */
+void wuji_scm_call(uint32_t svc, uint32_t command, uint32_t arginfo, const uint64_t arguments[4], uint64_t result[2]);
+void
+wuji_scm_call(uint32_t svc, uint32_t command, uint32_t arginfo, const uint64_t arguments[4], uint64_t result[2])
+{
+	struct scm_res r = {0, 0, 0, 0};
+	scm_smc(SCM_FN(svc, command), arginfo, arguments[0], arguments[1], arguments[2], arguments[3], &r);
+	result[0] = r.a0;
+	result[1] = r.a1;
+}
+
 /* ---- RPMh (pandora_adsp.c:443-455 bcm_vote, WujiSoccpStart.c arc_vote) through the apps RSC DRV 2 owner ----------------------
  * Sm8850Platform/Sm8850Rpmh.c: cmd-db (sheng QcomRpmh.c), one active request with its bounded completion poll (this file's former
  * rpmh_write1), one lock for every voter (TouchProbe.cpp, WujiWcnPower.c, WujiWifi.c, WujiSoccpStart.c). */

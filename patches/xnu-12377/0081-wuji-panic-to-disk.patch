@@ -1,0 +1,150 @@
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index adc6e48..65992fd 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -38,6 +38,7 @@
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
++#include <kern/backtrace.h>
+ 
+ struct wuji_ufs_extent {
+ 	uint64_t file_block;
+@@ -202,12 +203,18 @@ wuji_cmd_owned(void)
+ 	strlcpy(wuji_cmd_owner_name, proc_best_name(current_proc()), sizeof(wuji_cmd_owner_name));
+ }
+ 
++/* 0081: set for good by the first panic; only its thread issues slot 0 commands from then on. */
++static volatile boolean_t wuji_ufs_panicked;
++
+ static void
+ wuji_cmd_lock(void)
+ {
+ 	if (__improbable(wuji_ufs_emergency) && current_thread() == wuji_ufs_emergency_thread) {
+ 		return;
+ 	}
++	while (__improbable(wuji_ufs_panicked)) {
++		__asm__ volatile ("yield");
++	}
+ 	os_atomic_inc(&wuji_cmd_waiters, relaxed);
+ 	lck_mtx_lock(&wuji_ufs_cmd_lock);
+ 	os_atomic_dec(&wuji_cmd_waiters, relaxed);
+@@ -2976,7 +2983,17 @@ wuji_log_flush_final(void)
+ static void
+ wuji_log_thread(__unused void *arg, __unused wait_result_t wr)
+ {
++	/* 0081: wuji-panic-test=N panics N seconds after the timer started, to prove the panic writer on the device. */
++	uint32_t panic_test = 0;
++	(void)PE_parse_boot_argn("wuji-panic-test", &panic_test, sizeof(panic_test));
+ 	for (;;) {
++		if (panic_test) {
++			uint64_t up = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time(), &up);
++			if (up / NSEC_PER_SEC >= panic_test) {
++				panic("wuji-panic-test: requested at %u s", panic_test);
++			}
++		}
+ 		assert_wait_timeout((event_t)&wuji_log_flushed, THREAD_UNINT, 1000, NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 		wuji_log_flush(FALSE);
+@@ -3301,6 +3318,62 @@ wuji_log_flush_emergency(void)
+ 	}
+ }
+ 
++/*
++ * 0081: panic_trap_to_debugger's call, before the other CPUs are stopped. Until this patch a panic left nothing on the disk: the
++ * mirror's thread never runs again and the Gunyah watchdog resets the device 20 to 30 s later, which reads as a silent reset.
++ * Interrupts off, no lock taken: a slot 0 command in flight gets up to 200 ms to finish, then this thread owns the slot for good.
++ */
++extern void wuji_log_ring_panic(const char *str, int size);
++extern int scnprintf(char *, size_t, const char *, ...) __printflike(3, 4);
++extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
++void wuji_panic_persist(const char *format, va_list *args, unsigned long caller);
++volatile unsigned int wuji_mmio_step;   /* the device access under way (WujiVideo): named when a bus error ends it */
++void
++wuji_panic_persist(const char *format, va_list *args, unsigned long caller)
++{
++	static uint32_t once;
++	static char text[8192];
++	if (!wuji_log_on || os_atomic_xchg(&once, 1, acq_rel) != 0) {
++		return;
++	}
++	const boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	const size_t cap = sizeof(text);
++	size_t at = 0;
++	at += (size_t)scnprintf(text + at, cap - at, "\nWUJI-PANIC begin: cpu %d tid %llu (%s) caller %#lx slide %#lx step %#x\nWUJI-PANIC: ",
++	    cpu_number(), thread_tid(current_thread()), proc_best_name(current_proc()), caller, (unsigned long)vm_kernel_slide, wuji_mmio_step);
++	if (format != NULL && args != NULL) {
++		va_list copy;
++		va_copy(copy, *args);
++		const int len = vsnprintf(text + at, cap - at, format, copy);
++		va_end(copy);
++		at += len > 0 ? MIN((size_t)len, cap - at - 1) : 0;
++	}
++	at += (size_t)scnprintf(text + at, cap - at, "\nWUJI-PANIC stack (slid):");
++	uintptr_t frames[40];
++	backtrace_info_t info = BTI_NONE;
++	const unsigned n = backtrace(frames, 40, NULL, &info);
++	for (unsigned i = 0; i < n; i++) {
++		at += (size_t)scnprintf(text + at, cap - at, " %#lx", (unsigned long)frames[i]);
++	}
++	at += (size_t)scnprintf(text + at, cap - at, "\n");
++	static char cpus[2048];
++	wuji_cpu_stall_text(cpus, sizeof(cpus));
++	at += (size_t)scnprintf(text + at, cap - at, "%s\nWUJI-PANIC end\n", cpus);
++	wuji_log_ring_panic(text, (int)at);
++
++	wuji_ufs_emergency_thread = current_thread();
++	wuji_ufs_panicked = TRUE;
++	wuji_ufs_emergency = TRUE;
++	uint64_t limit = 0;
++	nanoseconds_to_absolutetime(200 * NSEC_PER_MSEC, &limit);
++	const uint64_t start = mach_absolute_time();
++	while (wuji_cmd_op != 0 && mach_absolute_time() - start < limit) {
++		__asm__ volatile ("yield");
++	}
++	wuji_log_flush_body(FALSE);
++	(void)ml_set_interrupts_enabled(intr);
++}
++
+ /*
+  * 0055: another device's DMA page into the firmware's context for the UFS stream, one to one, as wuji-ufs-dma=3 maps the UFS
+  * data region: the touch controller's GPI DMA (streams 0x536, 0x523, matched to the UFS stream's context by the caller) reaches
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 5445e70..390eb0e 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -201,6 +201,15 @@ wuji_log_ring_put(const char *str, int size)
+ 	}
+ }
+ 
++/* 0081: the panic writer's text (bsd/dev/wuji_ufs.c), straight into the ring: no console lock, no serial. */
++void wuji_log_ring_panic(const char *str, int size);
++void
++wuji_log_ring_panic(const char *str, int size)
++{
++	wuji_log_ring_bol = true;
++	wuji_log_ring_put(str, size);
++}
++
+ /* Publish ring (WUJI_LOG_RING_BYTES) after copying the console history into it. */
+ void wuji_log_ring_attach(char *ring);
+ void
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 7550548..df8729f 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1310,6 +1310,13 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ 			wuji_audio_quiesce();
+ 		}
+ 	}
++	{
++		/* 0081: the message, the stack and the console tail to the pinned console file (bsd/dev/wuji_ufs.c), no lock taken. */
++		extern void wuji_panic_persist(const char *format, va_list *args, unsigned long caller) __attribute__((weak_import));
++		if (&wuji_panic_persist) {
++			wuji_panic_persist(panic_format_str, panic_args, panic_caller);
++		}
++	}
+ 	PE_panic_hook(panic_format_str);
+ 
+ #if defined (__x86_64__)

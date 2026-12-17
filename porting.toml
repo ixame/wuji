@@ -332,7 +332,7 @@ evidence = [
 
 [[area]]
 id = "input"
-status = "planned"
+status = "implemented"
 components = []
 paths = ["firmware/touch/**", "package/*Touch*", "package/*Hid*", "patches/**/*touch*"]
 inputs = [
@@ -340,12 +340,12 @@ inputs = [
   "Touch configuration goodix_config.cfgb (56 KiB) extracted from the device.",
   "vol_up on TLMM GPIO 101, active low; power and vol_down on PMK8850 PON.",
 ]
-configuration = ["Kernel argument offline-key-events=1."]
-procedure = ["Port the SPI touch driver into IOHIDFamily using data-a-live pandora_touch.c and the UniXNU-sheng hid-device-24A446.json layout, then the PON and GPIO keys after UniXNU-pudding pudding_keys.c."]
-findings = ["The touch GPIOs and coordinate range were checked against the live DTB; no input driver is selected yet."]
+configuration = ["Kernel arguments wuji-touch=2 touch-hid=1 buttons=1 offline-hid-input=1. Test only: wuji-touch-swipe=<uptime s> replays recorded gestures, wuji-rot-test=<uptime s> simulated turns (package/BootWatchdogPolicy.c PE_builtin_boot_args)."]
+procedure = ["Boot to the lock screen, swipe and type; the kernel log counts frames, contacts and publishes (wuji touch:)."]
+findings = ["Touch works in iPadOS 27.0.1 on the tablet (used by hand to unlock it). The power and volume keys (package/ButtonProbe.cpp) have no recorded check in this area."]
 completion = ["Touch contacts and the volume and power keys reach the HID event system with correct coordinates."]
-limits = ["The touch configuration is not committed or listed with a hash in proprietary-files.txt."]
-next_action = ["Add goodix_config.cfgb with its SHA-256 to proprietary-files.txt and start the SPI touch driver."]
+limits = ["The touch configuration is not committed or listed with a hash in proprietary-files.txt.", "The stylus (product 0x0210) and the keyboard connector are not driven."]
+next_action = ["Add goodix_config.cfgb with its SHA-256 to proprietary-files.txt."]
 evidence = []
 
 [[area]]
@@ -380,6 +380,7 @@ findings = [
   "Reset history re-read (gpu-hyper): a fixed 578 MHz ran 360 s to autoreset (apfs-85, bw index 1) and DCVS confined to 578..1200 MHz ran 360 s (apfs-86), while DCVS runs died 97 s (apfs-88, last line a GX_BW_PERF_VOTE ack), 563 s (apfs-87) and 1567 s (apfs-92, <= 500 MHz) in; fixed 500 MHz ran 1800 s (apfs-93). The runs differ in duration, transition counts and bandwidth. They do not isolate the trigger.",
   "gpu-hyper: UniXNU ios-hyper (drivers/board/adreno_gen8.c, APSL-2.0, same SM8850/Adreno 840v2, runs 222..1050 MHz with a governor) differs from wuji in the GMU perf table: 15 GX levels + off (KGSL legacy gx_votes[16]; 191, 282, 461 MHz dropped) and 2 GMU levels + off (475/0x38, 700/0x80; a6xx_hfi.h cx_votes[4]; UniXNU-myron sends the same 2), ACV perfmode only from 10687500 KBps, no ACD/CLX. wuji sent 18 GX + off and the DT's 4 GMU levels + off (one more than cx_votes[4] holds) with ACV perfmode on every level. apfs-135: that full profile (WUJI_GPU_VARIANT 7) reset at a fixed 500 MHz after ~165 s while the legacy control ran 600 s, so the default build is legacy again (WUJI_GPU_VARIANT 0, compile time; parts 1 ACV threshold, 2 two GMU levels, 4 the 15-level GX table); apfs-136-gpu-A/B/C bisect parts 1/2/4 one at a time. wuji-f 0x8000000 forces the legacy profile whatever was built. pandora_gpu_perf keeps the legacy index (9 = 500 MHz) and maps to the active table.",
   "gpu-hyper governor (wuji-f 0x10 without pandora_gpu_perf): ios-hyper gov_thread's rules (look 16 ms, wake 902 MHz after idle, rest 222 MHz after 300 ms idle, 422 MHz floor while drawing, 50 % load target, 85 % jump, down after 200 ms, 4 ms frame rule, 5 s stuck guard), busy from the GMU XO counter, frame time from the fence interrupt, default ceiling 500 MHz (wg-max overrides it up to 1050 MHz) under wuji_cpu's GPU caps, bandwidth = DT bus-freq; [PUGPU] gov lines every 30 s and per 500/578 crossing (first 200). With pandora_gpu_perf set, 0x10 runs the step test instead (578/646/726 MHz GX-only steps at 120/180/240 s, back at 300 s, 500<->578 toggles 330-390 s, 500<->646 with DDR 420-480 s, then the fixed level).",
+  "Landscape (v24-rot-1..9, 2026-12-17): when backboardd reports a landscape interface (-[CAWindowServerDisplay setOrientation:]), QuartzCore draws into a rotated render target on a device without framebuffer compression (CA::OGL::MetalContext::get_surface, MTLTextureDescriptor rotation 3, the 1600x2560 surface as 2560x1600). The Metal frontend has no rotated targets and refused it ('Failed to allocate [2560 x 1600] BGRA framebuffer', 413 to 488 a run), so the old portrait picture was swapped again and again; the display driver and the copy were right (every copied point equal). NativeAdrenoMetalPlugin.mm now passes landscape on as portrait in backboardd, so QuartzCore turns the geometry as it does on devices with compression: 0 refusals, the panel memory changes for 0.4 s on every turn. Not specific to this board: every iPadOS port on the bridge frontend needs it.",
 ]
 completion = ["The GMU starts, the CP runs the SQE firmware and a submitted command buffer signals its fence.", "Fences complete by interrupt with no missed wake-ups over a full boot."]
 limits = [
@@ -436,7 +437,7 @@ limits = [
   "MSI delivery on SPI 141 through Gunyah is unproven (the probe falls back to polling; PCIe0 MSIs go to the GIC ITS).",
   "The mainline runtime scans only through the supplicant: nw_wifi_scan queues NW_CONTROL_SCAN_REQUEST, which needs a control owner (apfs-114: control owner 0, no scan).",
   "wifid scans only for interactive clients (Settings > Wi-Fi, Control Center, Setup) or auto-join candidates; an unattended boot with no known network never scans.",
-  "The system cannot save the network password (network.md): every reboot needs a manual join.",
+  "Saved networks rejoin by themselves after a reboot since 2026-12-17 (WifiNet.cpp answers get 106, the RSSI bounds); seen in one run (v10-pm1-1), internet access not checked there.",
   "aonsensed respawns every 10 s and reads CARD_CAPABILITIES each time (separate issue).",
   "Wi-Fi and Bluetooth take the WCN rails and RF clock from one owner (package/WujiWcnPower.c, sheng WcnPower.h shape) on one apps RSC DRV 2 owner (package/Sm8850Platform/Sm8850Rpmh.c over sheng QcomRpmh.c); not yet run together on the device.",
   "Data persists (data-persist=2) and the addon install only writes files, never deletes: once an image with the userspace layer boots, /private/var/ngpu/xpc (launchd cache + detached signature) and wifi-bin stay on Data. Every later image carrying patch 0062 must therefore carry the same layer, or at least the cache CDHash in its owner trust (the merge is deterministic, so a rebuild from the same OS gives the same cache hash); booting an older 0062 image with addon3/addon4 trust (for example the apfs-114 image) would mount a cache whose signature is not trusted. Images without 0062 do not mount xpc and are unaffected.",
@@ -606,34 +607,47 @@ evidence = [
 
 [[area]]
 id = "sensors"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["package/WujiSensors*"]
+paths = ["package/WujiSensors*", "package/WujiQrtr*", "package/QcomQrtr*", "package/WujiFastrpc*", "package/HidDevices/NativeHidInput.cpp", "scripts/stage-sensors-registry.py", "scripts/build-wuji-hid-input.py", "board.toml"]
 inputs = [
-  "Motion and light sensors sit on the sensor subsystem inside the ADSP (adspslpi_region@a1400000, ADSP and SLPI merged); no accelerometer, gyroscope or light sensor is on an APPS bus in wuji.dts.",
-  "The ADSP IPC router declares the sensor service (qcom,no-wake-svc 0x190: QMI service 400, SNS_CLIENT); the FastRPC sensors static domain is compute-cb@3 (pd-type 3, SMMU SID 0x1005); the service-registry files name the domains: adspr.jsn root_pd, adsps.jsn sensor_pd, adspua.jsn audio_pd, adspuo.jsn ois_pd.",
+  "Motion and light sensors (lsm6dsv accelerometer and gyroscope, stk3a5x light, qmc6308 magnetometer) sit on the sensor subsystem inside the ADSP (adspslpi_region@a1400000, ADSP and SLPI merged); none is on an APPS bus in wuji.dts.",
+  "The ADSP IPC router declares the sensor service (qcom,no-wake-svc 0x190: QMI service 400, SNS_CLIENT). The DSP finds a sensor only after it read the sensor registry over FastRPC (GLINK channel fastrpcglink-apps-dsp, which the DSP opens).",
+  "The registry is the tablet's own (persist and vendor/etc/sensors), packed by scripts/stage-sensors-registry.py into an addon; never in git.",
 ]
 configuration = [
-  "wuji-f 0x40 starts package/WujiSensors.c, which waits for whoever owns the IPC router to hand it service 400 (wuji_sensors_attach / wuji_sensors_receive), then streams the accelerometer at 10 Hz through the SEE protobuf codec in WujiSensorsCore.c.",
+  "wuji-f 0x40 starts the chain and the seven HID devices; the images *-daily from v23 on have it (gyroscope, magnetometer, fused motion and cover from v25). Test aids, off unless set: wuji-hall-test=<uptime s> closes the cover for 8 s, wuji-dm-test=<reports> sends a known attitude, wuji-rot-test=<uptime s> turns the tablet. Needs the audio step (it starts the ADSP) and an addon with the sensor registry.",
+  "board.toml gives IODeviceTree:/product the product-id of J617AP: CoreMotion indexes its sensor tables by the model that property names and finds no sensors without it. J820AP's makes SpringBoard abort (CASecureIndicatorLayerInvalidName, the M5's camera indicator layer).",
 ]
 procedure = [
-  "Start the ADSP (audio), bring up IPCRTR and the service locator (sheng QcomQrtr.c, ShengQrtr.c with the domain table checked against Android's servreg), then run the sensors static domain and enable wuji-f 0x40.",
+  "ADSP boot, GLINK, IPCRTR and service locator, FastRPC attach and file service, service 400, SUID lookup, samples; then WujiMotionHid (HidDevices/NativeHidInput.cpp): AppleUserHIDEventDriver turns its reports into events.",
 ]
 findings = [
-  "Observed on the device (apfs-109, apfs-111): wuji sensors: on, waiting for the ADSP's sensor service 400 (needs ADSP boot, IPCRTR, sensor_pd); nothing follows, because the ADSP is not started.",
-  "WujiSensorsCore.c duplicates the QMI header and TLV code of sheng QcomQrtr.c; the SEE protobuf codec has no official counterpart.",
-  "The sensors static domain (FastRPC sensorspd and its remote reads of the sensor registry) has no owner in wuji or in the references; Android's sscrpcd creates it.",
+  "Gyroscope (0xff00, 9), compass (0xff00, 0xa) and fused motion (0xff0c, 5) stream only while a client asks: CoreMotion's ReportInterval reaches the device as a feature report (0x20, 0x30e). That field must be in a sensor collection; in a vendor Message collection the event driver takes it for vendor data.",
+  "The DSP has its own rates (about 58 Hz for 50, 117 for 100) and CoreMotion drops a sample that comes before its interval is over, which left every second one (29 of 50 Hz). WujiSensors.c brings the samples to the asked interval and gives them their sample time: 50.0 and 99.6 to 100 Hz in CoreMotion (v25-s-5).",
+  "CMDeviceMotion on this model only reads a sensor processor's fusion: a 60 byte vendor event, type 3, with status bit 0x100, without which CMMotionManager drops it. The DSP's game_rv (attitude), gravity (user acceleration) and raw gyroscope feed it. A known attitude came out with the gravity worked out by hand (v25-s-9).",
+  "Smart Cover: backboardd needs the hall-effect-sensor capability (IODeviceTree:/buttons function-button_halleffect) and an answer from the service 0x0b, 1 for the key 0xff09, 1 when it starts. The event driver knows no 0xff09, so a stand-in key is translated in the service's dispatchEvent and copyMatchingEvent. A simulated cover turned the panel off after 1 s and on again 0.4 s after opening, in every run. The DSP says 0 for open.",
+  "Not shown yet: the real cover's magnet, the axis signs of gyroscope and compass against the screen, the gyroscope's bias (gyro_cal has not sent an event, so the rotation rate keeps about 0.005 rad/s at rest), the sensors' power cost.",
+  "First samples at about 119 s after boot, because the audio step starts the ADSP at about 118 s.",
+  "CoreMotion 24A446 drops an orientation whose event has no child vendor event 0xff15, 2 with a 64-bit time later than the last one ('Skipping stale orientation'). A vendor Message collection in the descriptor makes that child.",
+  "AppleUserHIDDrivers.dext has no personality for 0xff00, 3 or 0xff00, 4; a second top-level collection with a usage it matches (0x20, 0x73; 0xff00, 0x23) attaches it, and the primary usage stays Apple's.",
+  "The event driver cannot make ambient light events from a descriptor: the device's vendor event is changed into one in the event service's dispatchEvent, with the vtable copy UniXNU-sheng uses for touch edges.",
+  "v23g-sns-1: backboardd's device orientation faceUp, CoreBrightness's trusted lux 188 and a target brightness from it; no panic to the timed reset at 180 s.",
+  "UniXNU-sheng QcomQrtr.c resumes a flow-controlled sender (RESUME_TX) wrongly for this DSP; the fix is in our copy and worth reporting with the missing product-id of the 27.0.1 profile.",
 ]
-completion = ["Accelerometer samples arrive at 10 Hz and the device orientation reaches backboardd through a HID service."]
+completion = ["The screen turns with the tablet and its brightness follows the room's light."]
 limits = [
-  "Needs the ADSP start, IPCRTR, the service locator and the sensors static domain, none of which run yet.",
+  "Not yet checked: the screen turning on the tablet, i.e. the signs of the portrait and landscape axes; only lying face up was seen.",
+  "No colour from the light sensor, so no True Tone. No compass heading (calibrated magnetic field) in CMDeviceMotion. CoreMotion's query for the last orientation goes to a private plug-in and fails; the current one is sent again every 5 s instead.",
+  "Accelerometer at 10 Hz without a client, up to 200 Hz with one. CoreMotion was tested with a command-line program, not with an App Store app. Power cost not measured.",
 ]
 next_action = [
-  "After the ADSP reaches SPF ready, add QcomQrtr.c/ShengQrtr.c with larger IPCRTR receive intents for SEE jumbo reports and make WujiSensors a QRTR client of service 400.",
+  "Turn the tablet in a *-daily image and cover the light sensor; close a magnetic cover; check the gyroscope's signs in a game or a level app.",
 ]
 evidence = [
-  { kind = "source", reference = "package/WujiSensors.c", result = "Service 400 client and orientation." },
-  { kind = "source", reference = "package/WujiSensorsCore.c", result = "QMI framing and the SEE protobuf codec." },
+  { kind = "source", reference = "package/WujiSensors.c", result = "Service 400 client, orientation, light." },
+  { kind = "source", reference = "package/WujiFastrpcFiles.c", result = "The DSP's file service over the packed registry." },
+  { kind = "source", reference = "package/HidDevices/NativeHidInput.cpp", result = "Orientation, accelerometer, ambient light, gyroscope, compass, cover and fused motion HID devices." },
 ]
 
 [[area]]

@@ -171,6 +171,19 @@ static void recordRejectedSwap(unsigned reason,const void *request,const void *s
         const OSMetaClass *meta=object->getMetaClass();const char *cls=meta?meta->getClassName():nullptr;
         if(cls)strlcpy(name,cls,sizeof(name));}
     memcpy(native_legacy_rej_class,name,sizeof(name));
+    // wuji: a refused swap leaves the old picture up without a word (landscape, v23-daily). One line whenever its shape changes, at most 40.
+    static uint32_t shape,lines;
+    const uint32_t now=reason<<28^native_legacy_rej_state[0]<<20^native_legacy_rej_state[1]<<16^native_legacy_rej_options[0]<<12^
+                       native_legacy_rej_options[1]<<8^native_legacy_rej_options[2]<<4^w<<3^h;
+    if(now==shape || lines>=40)return;
+    shape=now;++lines;
+    static const char kLine[] __attribute__((section("__DATA_CONST,__const")))=
+        "wuji display: swap refused, reason %u (%u in all): masks %x/%x/%x options %x/%x/%x dims %ux%u src %u,%u %ux%u dst %u,%u %ux%u surfaces %u%u%u%u\n";
+    IOLog(kLine,reason,native_legacy_swap_rejected_count,native_legacy_rej_state[0],native_legacy_rej_state[1],native_legacy_rej_state[2],
+          native_legacy_rej_options[0],native_legacy_rej_options[1],native_legacy_rej_options[2],w,h,
+          native_legacy_rej_rects[0][0],native_legacy_rej_rects[0][1],native_legacy_rej_rects[0][2],native_legacy_rej_rects[0][3],
+          native_legacy_rej_rects[1][0],native_legacy_rej_rects[1][1],native_legacy_rej_rects[1][2],native_legacy_rej_rects[1][3],
+          surfaces[0]!=0,surfaces[1]!=0,surfaces[2]!=0,surfaces[3]!=0);
 }
 // Content statistics of presented frames (copy = kind 0, blank fill = kind 1): the first 32 are kept, with the time
 // in seconds since the first frame. A per-frame record shows the animation cadence and when the OS blanks the panel.
@@ -551,6 +564,7 @@ extern "C" void wuji_wifi_publish_mac(void);      // WujiWifiProbe.cpp (wuji-f 0
 extern "C" void wuji_audio_start(void);           // WujiAudio.cpp (wuji-f 0x4)
 extern "C" void wuji_audio_publish(void);         // WujiAudio.cpp (wuji-f 0x4): ShengAudio early, no hardware
 extern "C" void wuji_sensors_start(void);         // WujiSensors.c (wuji-f 0x40)
+extern "C" void wuji_video_start(void);           // WujiVideo.cpp (wuji-video=1: VideoToolbox's codec service; 2: also a core start)
 extern "C" void wuji_bt_start(void);              // WujiBt.cpp (wuji-f 0x80)
 extern "C" void wuji_bt_early(void);              // WujiBt.cpp (wuji-f 0x80): address, service, UART.SK transport; no hardware
 extern "C" void wuji_thermal_level_publish(void); // WujiThermalLevel.cpp (wuji-f 0x800000): thermalmonitord's mTPL service; no hardware
@@ -581,9 +595,13 @@ static void wujiFeatureThread(void *, wait_result_t) {
         IOSleep(15000 - 2500 - 5500);
     } else IOSleep(15000);
     wujiFeatureStep(kAudioService, wuji_audio_publish);
+    // Before the media daemons look for a hardware codec. Only mappings, the SMMU bank and the service: the core itself powers on and
+    // loads its firmware at the first session.
+    static const char kVideo[] __attribute__((section("__DATA_CONST,__const"))) = "video codec";
+    wujiFeatureStep(kVideo, wuji_video_start);
     // T+28 s: retain the 1.5 s disk log lead and 4 s isolation after starting the worker.
     // wifiThread still waits for touch SMR setup and the Data firmware before power-up.
-    IOSleep(28000 - 15000 - 5500);
+    IOSleep(28000 - 15000 - 2 * 5500);
     wujiFeatureStep(kWifi, wuji_wifi_probe);
     IOSleep(40000 - 28000 - 5500);
     wujiFeatureStep(kUi, wuji_ui_probe_start);

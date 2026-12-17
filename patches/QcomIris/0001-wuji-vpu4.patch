@@ -1,0 +1,278 @@
+diff -ruN a/include/QcomIrisVpu.h b/include/QcomIrisVpu.h
+--- a/include/QcomIrisVpu.h	2026-12-17 23:54:54
++++ b/include/QcomIrisVpu.h	2026-12-17 23:54:54
+@@ -10,7 +10,7 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+-#define QCOM_IRIS_BASE 0x0aa00000ULL
++#define QCOM_IRIS_BASE 0x02000000ULL   /* wuji: SM8850, VPU 4 */
+ #define QCOM_IRIS_SIZE 0x000f0000ULL
+ #define QCOM_IRIS_SPI 174u
+ #define QCOM_IRIS_PAS_ID 9u
+@@ -43,6 +43,17 @@
+ void qcom_iris_vpu3_power_off_hardware(const struct qcom_iris_vpu_io *, unsigned num_vpp_pipe);
+ /* iris_vpu_power_off_controller's register part; the caller then turns the controller clocks and MVS0C off. */
+ void qcom_iris_vpu_power_off_controller(const struct qcom_iris_vpu_io *);
++/* iris_vpu4x.c (wuji, SM8850). The board's power ops call these between their clock and power domain steps, since VPU 4 turns the
++ * APV block off in the middle of the sequence. QcomIrisCore.c makes no power-off register access of its own.
++ * efuse: which of the blocks this part lacks (WRAPPER_EFUSE_MONITOR bits 27 APV, 28 VPP1, 29 VPP0).
++ * bridge_reset: iris_vpu4x_set_hwmode's pulses, before the domains go under hardware control.
++ * power_off_apv, power_off_core: the register halves of iris_vpu4x_power_off_apv and iris_vpu4x_power_off_hardware.
++ * power_off_ctrl: iris_vpu35_vpu4x_power_off_controller's. Each returns the step that timed out (0: none). */
++uint32_t qcom_iris_vpu4_efuse(const struct qcom_iris_vpu_io *);
++void qcom_iris_vpu4_bridge_reset(const struct qcom_iris_vpu_io *);
++int qcom_iris_vpu4_power_off_apv(const struct qcom_iris_vpu_io *);
++int qcom_iris_vpu4_power_off_core(const struct qcom_iris_vpu_io *);
++int qcom_iris_vpu4_power_off_ctrl(const struct qcom_iris_vpu_io *);
+ #ifdef __cplusplus
+ }
+ #endif
+diff -ruN a/kernel/IrisMedia.cpp b/kernel/IrisMedia.cpp
+--- a/kernel/IrisMedia.cpp	2026-12-17 23:54:54
++++ b/kernel/IrisMedia.cpp	2026-12-18 00:02:42
+@@ -87,9 +87,11 @@
+     uint32_t event;
+ };
+ 
+-Media gTable[MaxSessions];
++/* wuji: 150 KB that the collection's __DATA has no room for, allocated by iris_media_prepare() before the service is published. */
++Media *gTableStore;
++Note *gRing;
++#define gTable (*reinterpret_cast<Media (*)[MaxSessions]>(gTableStore))
+ uint32_t gNextId = 1;
+-Note gRing[RingSize];
+ uint32_t gHead, gTail;          /* under the device's lock */
+ bool gThreadStarted;
+ void (*gSink)(void *, const uint8_t *, uint32_t);
+@@ -420,6 +422,12 @@
+     return 0;
+ }
+ }   // namespace
++
++bool iris_media_prepare(void) { 
++    if (!gTableStore) gTableStore = IONewZero(Media, MaxSessions);
++    if (!gRing) gRing = IONewZero(Note, RingSize);
++    return gTableStore && gRing;
++}
+ 
+ unsigned iris_media_devices(void) { return IrisMediaDevices; }
+ bool iris_media_is_up(unsigned device) { return device == IrisMediaDecoder && QcomIrisDeviceReady(); }
+diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
+--- a/kernel/VtHost.cpp	2026-12-17 23:54:54
++++ b/kernel/VtHost.cpp	2026-12-18 01:00:16
+@@ -1530,8 +1530,17 @@
+             IOLockUnlock(s->lock);
+         }
+     }
++    // A dfin that came while the device session closed (VTDecompressionSessionFinishDelayedFrames and then
++    // WaitForAsynchronousFrames send two in a row) would never be answered: VideoToolbox waits 1.1 s for it.
++    const bool finish = s->finishWanted && !s->stopping;
++    Header h;
++    h.type = cc("dfin");
++    memcpy(h.uuid, s->uuid, 16);
++    h.request = s->finishRequest;
++    if (finish) s->finishWanted = false;
+     s->workerRunning = false;
+     IOLockUnlock(s->lock);
++    if (finish) replyStatus(s->client, h, 0);
+     IOLockWakeup(s->lock, &s->workerRunning, false);
+     thread_terminate(current_thread());
+ }
+diff -ruN a/src/IrisBuffers.c b/src/IrisBuffers.c
+--- a/src/IrisBuffers.c	2026-12-17 23:54:54
++++ b/src/IrisBuffers.c	2026-12-18 00:53:50
+@@ -210,12 +210,8 @@
+     if (!q || type < QcomIrisBufInput || type >= QcomIrisBufTypeMax) return 0;
+     view(&v, q);
+     if (type == QcomIrisBufInput || type == QcomIrisBufOutput) return (uint32_t)iris_get_buffer_size(&v.inst, (enum iris_buffer_type)type);
+-    uint32_t size = iris_vpu_buf_size(&v.inst, (enum iris_buffer_type)type);
+-    /* The HEVC decoder's persist buffer of the firmware the device ships (vpu30_4v) also holds 768 bytes of three-dimension
+-     * user data for each of its 32 pictures, which the pinned formula leaves out: with the smaller buffer that firmware answers
+-     * the start command with HFI_ERROR_INSUFFICIENT_RESOURCES (run118). Every other decoder size of the pinned formulas is at
+-     * least what that firmware's own driver gives it. */
+-    if (!q->encoder && q->codec == QcomIrisCodecHevc && type == QcomIrisBufPersist) size = ALIGN(size + NUM_HW_PIC_BUF * 768, DMA_ALIGNMENT);
++    /* wuji (VPU 4): the pinned file's VPU 4 entry point; its HEVC persist size already counts the three-dimension user data. */
++    uint32_t size = iris_vpu4x_buf_size(&v.inst, (enum iris_buffer_type)type);
+     return size;
+ }
+ 
+diff -ruN a/src/IrisCore.c b/src/IrisCore.c
+--- a/src/IrisCore.c	2026-12-17 23:54:54
++++ b/src/IrisCore.c	2026-12-17 23:54:54
+@@ -31,7 +31,6 @@
+     if (ret) return ret;
+     ret = c->ops->power_on_hardware(c->ops->context);
+     if (ret) {
+-        qcom_iris_vpu_power_off_controller(&c->vpu);
+         c->ops->power_off_controller(c->ops->context);
+         return ret;
+     }
+@@ -42,13 +41,11 @@
+     return 0;
+ }
+ 
+-/* iris_vpu_power_off with the vpu3 register halves */
++/* iris_vpu_power_off; wuji (VPU 4): the ops make the register accesses too (qcom_iris_vpu4_power_off_*) */
+ static void power_off(struct qcom_iris_core *c)
+ {
+     if (!c->powered) return;
+-    qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
+     c->ops->power_off_hardware(c->ops->context);
+-    qcom_iris_vpu_power_off_controller(&c->vpu);
+     c->ops->power_off_controller(c->ops->context);
+     c->powered = false;
+     if (!qcom_iris_vpu_watchdog(c->intr_status)) c->ops->disable_irq(c->ops->context);
+diff -ruN a/src/IrisMmu.c b/src/IrisMmu.c
+--- a/src/IrisMmu.c	2026-12-17 23:54:54
++++ b/src/IrisMmu.c	2026-12-17 23:54:54
+@@ -7,7 +7,9 @@
+ #include <errno.h>
+ #endif
+ 
+-static const ArmSmmu4KRange attributes = {0, 0, 0, ArmSmmu4KRead | ArmSmmu4KWrite, 1, 3};
++/* wuji: normal non-cacheable (MAIR index 0), outer shareable, as every other owned domain of this board: what the VPU writes is in
++ * memory for the GPU and the display, and the CPU side does its own cache maintenance (IrisMedia.cpp cacheSync). */
++static const ArmSmmu4KRange attributes = {0, 0, 0, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2};
+ 
+ static int status_errno(ArmSmmu4KStatus s)
+ {
+diff -ruN a/src/IrisVpu.c b/src/IrisVpu.c
+--- a/src/IrisVpu.c	2026-12-17 23:54:54
++++ b/src/IrisVpu.c	2026-12-18 01:28:16
+@@ -54,6 +54,17 @@
+ #define AON 0xe0000u
+ #define AON_WRAPPER_MVP_NOC_LPI_CONTROL (AON + 0x0)
+ #define AON_WRAPPER_MVP_NOC_LPI_STATUS (AON + 0x4)
++#define WRAPPER_EFUSE_MONITOR (WRAPPER + 0x08)
++#define WRAPPER_SPARE_0 (WRAPPER + 0x78)
++#define AON_WRAPPER_MVP_NOC_RESET_SYNCRST (AON_MVP_NOC_RESET + 0x008)
++#define AON_WRAPPER_MVP_VIDEO_CTL_NOC_LPI_CONTROL (AON + 0x2c)
++#define AON_WRAPPER_MVP_VIDEO_CTL_NOC_LPI_STATUS (AON + 0x30)
++#define CPU_CS_APV_BRIDGE_SYNC_RESET (CPU_CS + 0x174)
++#define NOC_LPI_DONE 1u
++#define NOC_LPI_DENY_ACTIVE 6u
++#define VPU4_IDLE_BITS 0x7103u
++#define VPU4_NOC_RESET 0x70103u
++#define VPU4_APV_NOC_RESET 0x80200u
+ #define SFR_ARCH_OFFSET 1u   /* iris_hfi_gen2_data.core_arch: VIDEO_ARCH_LX */
+ 
+ static uint32_t rd(const struct qcom_iris_vpu_io *io, uint32_t o) {return io->read(io->context, o);}
+@@ -69,10 +80,19 @@
+     }
+ }
+ 
++extern volatile unsigned int wuji_mmio_step;   /* named in the panic record */
+ void qcom_iris_vpu_preset(const struct qcom_iris_vpu_io *io)
+ {
++    wuji_mmio_step = 0x300;
+     wr(io, WRAPPER_PRESET, 0);
++    /* wuji: the bus priorities Android's driver sets for iris 4 on this tablet (its register trace, 2026-12-17) */
++    static const struct {uint32_t offset, value;} bus[] = {
++        {0x13030, 0x33332211}, {0x13034, 0x44444444}, {0x13038, 0x00001001}, {0x13040, 0}, {0x13048, 0x0000ffff},
++        {0x13430, 0x33332211}, {0x13434, 0x44444444}, {0x13438, 0x00001001}, {0x13440, 0}, {0x13448, 0x0000ffff},
++        {0x13830, 0x33332211}, {0x13834, 0x44444444}, {0x13838, 0x00001010}, {0xa013c, 0x00000099}};
++    for (unsigned i = 0; i < sizeof bus / sizeof bus[0]; ++i) {wuji_mmio_step = 0x301 + i; wr(io, bus[i].offset, bus[i].value);}
+     wr(io, WRAPPER_INTR_MASK, rd(io, WRAPPER_INTR_MASK) & ~(WRAPPER_INTR_MASK_A2HWD | WRAPPER_INTR_MASK_A2HCPU));
++    wuji_mmio_step = 0x3ff;
+ }
+ 
+ int qcom_iris_vpu_boot(const struct qcom_iris_vpu_io *io, uint32_t queue, uint32_t uc_region_size, uint32_t sfr, uint32_t *status)
+@@ -82,6 +102,7 @@
+     wr(io, QTBL_ADDR, queue);
+     wr(io, QTBL_INFO, 1);   /* QTBL_ENABLE */
+     if (sfr) wr(io, SFR_ADDR, sfr + SFR_ARCH_OFFSET);
++    wr(io, WRAPPER_SPARE_0, 1);   /* iris_vpu35_vpu4x_program_bootup_registers */
+     wr(io, CTRL_INIT, 1);
+     wr(io, CPU_CS_SCIACMDARG3, 1);
+     uint32_t s = 0;
+@@ -150,4 +171,89 @@
+     wr(io, WRAPPER_TZ_QNS4PDXFIFO_RESET, RESET_HIGH);
+     wr(io, WRAPPER_TZ_QNS4PDXFIFO_RESET, 0);
+     wr(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG, 0);
++}
++
++/* ---- VPU 4 (iris_vpu4x.c, iris_vpu_common.c's vpu35_vpu4x functions) ---- */
++uint32_t qcom_iris_vpu4_efuse(const struct qcom_iris_vpu_io *io) {return rd(io, WRAPPER_EFUSE_MONITOR);}
++
++static void bridge_pulse(const struct qcom_iris_vpu_io *io, uint32_t offset)
++{
++    wr(io, offset, CORE_BRIDGE_SW_RESET | CORE_BRIDGE_HW_RESET_DISABLE);
++    wr(io, offset, CORE_BRIDGE_HW_RESET_DISABLE);
++    wr(io, offset, 0);
++}
++void qcom_iris_vpu4_bridge_reset(const struct qcom_iris_vpu_io *io)
++{
++    bridge_pulse(io, CPU_CS_APV_BRIDGE_SYNC_RESET);
++    bridge_pulse(io, CPU_CS_AHB_BRIDGE_SYNC_RESET);
++}
++/* The NoC's low power handshake, asked again while it is denied or active. */
++static bool noc_lpi(const struct qcom_iris_vpu_io *io, uint32_t control, uint32_t status)
++{
++    for (unsigned n = 0; n < 1000; ++n) {
++        wr(io, control, REQ_POWER_DOWN_PREP);
++        io->delay_us(io->context, 15);
++        const uint32_t v = rd(io, status);
++        if (v & NOC_LPI_DONE) return true;
++        if (!(v & NOC_LPI_DENY_ACTIVE)) return false;
++        wr(io, control, 0);
++        io->delay_us(io->context, 15);
++    }
++    return false;
++}
++/* any bit of mask, as mainline's readl_poll_timeout conditions test it */
++static bool poll_any(const struct qcom_iris_vpu_io *io, uint32_t offset, uint32_t mask, unsigned step, unsigned timeout)
++{
++    for (unsigned waited = 0;; waited += step) {
++        if (rd(io, offset) & mask) return true;
++        if (waited >= timeout) return false;
++        io->delay_us(io->context, step);
++    }
++}
++/* The core's NoC quiet, then the request taken back, as the tablet's own driver does. Mainline leaves it set: the register is in
++ * the always-on part, so the next power-up found the NoC still asked to sleep, its reset was never acknowledged and the first
++ * picture hung (CCE watchdog), with a freshly loaded firmware too. */
++static void core_noc_idle(const struct qcom_iris_vpu_io *io)
++{
++    (void)noc_lpi(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, AON_WRAPPER_MVP_NOC_LPI_STATUS);
++    wr(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, 0);
++}
++static int noc_reset(const struct qcom_iris_vpu_io *io, uint32_t mask)
++{
++    wr(io, AON_WRAPPER_MVP_NOC_RESET_REQ, mask);
++    if (!poll_any(io, AON_WRAPPER_MVP_NOC_RESET_ACK, mask, 200, 2000)) return 2;
++    wr(io, AON_WRAPPER_MVP_NOC_RESET_SYNCRST, mask);   /* asserted first, as the tablet's own driver does */
++    wr(io, AON_WRAPPER_MVP_NOC_RESET_SYNCRST, 0);
++    wr(io, AON_WRAPPER_MVP_NOC_RESET_REQ, 0);
++    return poll(io, AON_WRAPPER_MVP_NOC_RESET_ACK, 0xffffffffu, 0, 200, 2000) ? 0 : 3;
++}
++int qcom_iris_vpu4_power_off_apv(const struct qcom_iris_vpu_io *io)
++{
++    if (rd(io, WRAPPER_CORE_CLOCK_CONFIG) & 2) wr(io, WRAPPER_CORE_CLOCK_CONFIG, CORE_CLK_RUN);
++    core_noc_idle(io);
++    const int step = noc_reset(io, VPU4_APV_NOC_RESET);
++    if (!step) bridge_pulse(io, CPU_CS_APV_BRIDGE_SYNC_RESET);
++    return step;
++}
++int qcom_iris_vpu4_power_off_core(const struct qcom_iris_vpu_io *io)
++{
++    if (!(rd(io, WRAPPER_CORE_POWER_STATUS) & 2)) return 0;
++    if (rd(io, WRAPPER_CORE_CLOCK_CONFIG) & 1) wr(io, WRAPPER_CORE_CLOCK_CONFIG, CORE_CLK_RUN);
++    (void)poll_any(io, VCODEC_SS_IDLE_STATUSN, VPU4_IDLE_BITS, 2000, 20000);
++    core_noc_idle(io);
++    const int step = noc_reset(io, VPU4_NOC_RESET);
++    if (!step) bridge_pulse(io, CPU_CS_AHB_BRIDGE_SYNC_RESET);
++    return step;
++}
++int qcom_iris_vpu4_power_off_ctrl(const struct qcom_iris_vpu_io *io)
++{
++    wr(io, CPU_CS_X2RPMH, MSK_SIGNAL_FROM_TENSILICA | MSK_CORE_POWER_ON);
++    wr(io, WRAPPER_IRIS_CPU_NOC_LPI_CONTROL, REQ_POWER_DOWN_PREP);
++    if (!poll(io, WRAPPER_IRIS_CPU_NOC_LPI_STATUS, 1, 1, 200, 2000)) return 1;
++    wr(io, WRAPPER_IRIS_CPU_NOC_LPI_CONTROL, 0);
++    (void)noc_lpi(io, AON_WRAPPER_MVP_VIDEO_CTL_NOC_LPI_CONTROL, AON_WRAPPER_MVP_VIDEO_CTL_NOC_LPI_STATUS);
++    if (!poll(io, AON_WRAPPER_MVP_VIDEO_CTL_NOC_LPI_STATUS, 1, 1, 200, 2000)) return 2;
++    wr(io, AON_WRAPPER_MVP_VIDEO_CTL_NOC_LPI_CONTROL, 0);
++    wr(io, WRAPPER_DEBUG_BRIDGE_LPI_CONTROL, 0);
++    return poll(io, WRAPPER_DEBUG_BRIDGE_LPI_STATUS, 0xffffffffu, 0, 200, 2000) ? 0 : 3;
+ }

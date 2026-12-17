@@ -11,7 +11,7 @@ wuji: UniXNU-sheng scripts/build-ath12k-wifi.py (639d6a0) with three changes, no
      cache below keys on the sha256 of every input, so patched files recompile. WUJI_ATH12K_FLAGS adds -D knobs (apply.py lists them).
   3. A locked git source that is missing (deps/<name>) is checked out at its locked commit before fetch-sources.sh: fetch-sources.py
      clones the branch tip (FreeBSD releng/15.1 has moved past the lock) and then refuses it."""
-import hashlib, json, os, shlex, shutil, subprocess, sys
+import hashlib, json, os, re, shlex, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -54,6 +54,9 @@ trees.update({name: ['-I', str(module / 'out' / name)] for name in ('mac80211', 
 trees['generated'] = trees['cfg80211']
 trees['crypto'] = ['-I', str(module / 'shim/crypto'), '-I', str(module / 'out/crypto')]
 
+# wuji: what runs once or rarely (scan, association, regulatory, firmware start, AWDL control) is built with -Oz, which makes room for
+# the video decoder; the packet path keeps -Os.
+hot = re.compile(r'(^|_)(tx|rx|dp|hal|ce|wpa|crypto|aes|agg|status|key|rate)([_.-]|$)|lx_rt|nw_net|nw_wifi|nw_mainline|sta_info|driver-ops|mhi_main')
 jobs = []
 for line in (module / 'tools/sources.txt').read_text().splitlines():
     line = line.strip()
@@ -86,7 +89,7 @@ def build(job):
     raw_obj = raw / obj.name
     dependencies = raw_obj.with_suffix('.d')
     identity = raw_obj.with_suffix('.inputs.json')
-    command = [clang, '-c', *extra, *flags, '-MD', '-MF', str(dependencies), str(src), '-o', str(raw_obj)]
+    command = [clang, '-c', *extra, *flags, *([] if hot.search(obj.name) else ['-Oz']), '-MD', '-MF', str(dependencies), str(src), '-o', str(raw_obj)]
     if raw_obj.exists() and identity.exists():
         record = json.loads(identity.read_text())
         if record.get('schema') == 1 and record.get('command') == command and record.get('object_sha256') == hashlib.sha256(raw_obj.read_bytes()).hexdigest() and all(

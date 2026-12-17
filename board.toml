@@ -121,8 +121,9 @@ skip_setup_args = ["--no-auto-dim", "--build=24A446"]
 # Keep direct scanout and XDCI, disable the b11b AppSync overlays and user trust.
 # wdma=1 enables DSI command DMA after the NOP probe. These two options replace
 # log-sys and log-audio within the 1000-byte limit. Clear 0x80000 to use GPU copy.
+# GPU governor on (wuji-f 0x10, no pandora_gpu_perf), up to 1300 MHz with ACD (wg-max, wg-pm in PE_builtin_boot_args, package/BootWatchdogPolicy.c).
 # The reset variant drops offline-hid-auto-home and wdma (996 bytes with migration).
-kernel_args = ["-v", "serial=3", "debug=0x14e", "native-source-storage=1", "native-ufs-root=1", "log=1", "data-persist=2", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "vsync=120", "vsync-fixed=1", "owner-dataprotect=1", "pandora_cpu=2", "wuji-ufs-dma=3", "smp=1", "armcpu-spi-ipi=1", "armcpu-ipi-clearpend=1", "wuji-clear-sigp=1", "armcpu-idle-latency-us=50", "disable-watchdogd=1", "lite=1", "owner-staged-apps=1", "disable-jobs=com.apple.cameracaptured", "wuji-autoreset=900", "wuji-snapshot-exits=0", "buttons=1", "offline-hid-input=1", "offline-hid-home=1", "offline-hid-auto-home=200", "wuji-touch=2", "touch-hid=1", "pudding_gpu=15", "wuji-gpu-metal=1", "gpu-addon=1", "fb-gpu=1", "fb-bgra=1", "pandora_gpu_perf=9", "wuji-vmm-hide=1", "wuji-battery=2", "no-lc=1", "wuji-f=0x5aa01ae", "wdma=1", "early-retire=0"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "native-source-storage=1", "native-ufs-root=1", "log=1", "data-persist=2", "use_contiguous_hint=0", "kt_fixed_zones=120", "-no_slto_panic", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "vsync=120", "vsync-fixed=1", "owner-dataprotect=1", "pandora_cpu=2", "wuji-ufs-dma=3", "smp=1", "armcpu-spi-ipi=1", "armcpu-ipi-clearpend=1", "wuji-clear-sigp=1", "armcpu-idle-latency-us=50", "disable-watchdogd=1", "lite=1", "owner-staged-apps=1", "disable-jobs=com.apple.cameracaptured", "wuji-autoreset=900", "wuji-snapshot-exits=0", "buttons=1", "offline-hid-input=1", "offline-hid-home=1", "offline-hid-auto-home=200", "wuji-touch=2", "touch-hid=1", "pudding_gpu=15", "wuji-gpu-metal=1", "gpu-addon=1", "fb-gpu=1", "fb-bgra=1", "wuji-vmm-hide=1", "wuji-battery=2", "no-lc=1", "wuji-f=0x5aa01be", "wdma=1", "early-retire=0"]
 
 # The payload.runtime audio keys as UniXNU-sheng sets them (board.toml:71-73). wuji still builds its GPU addon and owner trust by
 # hand (WUJI_GPU_ADDON), so the table stays off (runtime.prepare skips it); scripts/stage-audio-runtime.py runs this same path
@@ -197,6 +198,14 @@ vmm-present = 1
 kernel-ctrr-to-be-enabled = 0
 # No /chosen/ephemeral-storage: it puts iPadOS in shared-iPad storage paths (SpringBoard, installcoordinationd and
 # others aborted with it). As UniXNU-sheng, usermanagerd gets the Data skeleton instead (0031).
+
+# MobileGestalt's device type (MGIsDeviceOneOfType, MGGetProductType) is this 20-byte id of the model, the same in every unit of it.
+# The 27.0.1 profile does not set it (the 17.7.11 one has J120's), and CoreMotion then takes the tablet for an unknown device without
+# any motion sensor ("No accelerometer; not detecting orientation!", v23b-sns-1). It is J617AP's, the 11-inch iPad Pro (M2): an LCD at
+# 120 Hz, no exclaves, orientation from the sensor processor. Not J820AP's (fcafc1ef...): SpringBoard then draws the camera indicator
+# with the M5's exclave layer and aborts ("Invalid indicator name Camera", v23c-sns-1).
+[os_overrides."ipados-27.0.1-24A446".adt.product.bytes]
+product-id = "d973ac72c319475a1b4d61c8ba836b40ec64f06f"
 
 # Secondary fallback profile: iPadOS 17.7.11 (arm64, no PAC required)
 [os_overrides."ipados-17.7.11-21H461".kernel]
