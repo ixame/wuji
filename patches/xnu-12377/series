@@ -79,4 +79,5 @@ arm64-sleep-hook.patch
 0083-unixnu-cs-lazy.patch
 0084-wuji-watchdog-deadline.patch
 0085-wuji-reboot-without-timer.patch
+0086-wuji-runtime-file-map.patch
 0087-wuji-shutdown-sync-poweroff.patch

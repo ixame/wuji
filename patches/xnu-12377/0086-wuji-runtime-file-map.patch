@@ -1,0 +1,360 @@
+From: wuji
+Subject: [PATCH] wuji: runtime file map (wuji-map=), binary-search VUD lookup
+
+--- a/bsd/dev/wuji_ufs.c	2026-12-18 03:21:45
++++ b/bsd/dev/wuji_ufs.c	2026-12-18 03:21:45
+@@ -47,6 +47,53 @@
+ };
+ 
+ #include "wuji_ufs_extents.h"
++#include <libkern/crypto/sha2.h>
++#include <kern/kalloc.h>
++
++struct wuji_vud_segment {
++	uint64_t vud_first;
++	uint64_t part_first;          /* userdata-relative */
++	uint64_t blocks;
++	uint64_t writable;
++};
++
++/*
++ * 0086: the unit's file map. The positions of the pinned files (root image, console file and the virtual userdata disk's
++ * segments) are not compiled in: scripts/wuji-map.py writes them, with the userdata partition they belong to, into the pinned
++ * file /data/unixnu/wuji-map.img (one extent), and the boot argument wuji-map=<userdata-relative 4 KiB block> names it. The
++ * probe reads and checks it before userdata is used: magic, version, a SHA-256 over the header and one over the tables; the
++ * userdata partition's first and last LBA and its unique GUID equal the live GPT entry; every file's extents cover it in order
++ * and lie inside userdata; the VUD segments are sorted, disjoint and inside the VUD; no writable segment and no console extent
++ * touches the root image. With wuji-map= set, a missing or bad map stops all access to userdata (no fallback to the built-in
++ * tables, which describe one tablet only). Without it, the built-in tables are used as before.
++ */
++#define WUJI_MAP_MAX_BYTES      (4ULL << 20)
++#define WUJI_MAP_CON_BLOCKS     8192ULL       /* WUJI_LOG_FILE_BLOCKS */
++struct wuji_map_header {
++	char     magic[8];            /* "WUJIMAP1" */
++	uint32_t version;             /* 1 */
++	uint32_t header_bytes;        /* 4096 */
++	uint64_t map_bytes;           /* header + tables, a multiple of 4096 */
++	uint64_t userdata_first;      /* LBA of the userdata partition (GPT) */
++	uint64_t userdata_last;
++	uint8_t  userdata_guid[16];   /* its unique partition GUID, GPT byte order */
++	uint64_t vud_blocks;
++	uint32_t n_vud, n_root, n_con, reserved;
++	uint64_t root_blocks, con_blocks;
++	uint8_t  body_sha256[32];     /* of bytes [4096, map_bytes) */
++};                                    /* bytes 4064..4095 of the header block: SHA-256 of bytes 0..4063 */
++_Static_assert(sizeof(struct wuji_map_header) == 128, "wuji map header layout");
++static uint8_t wuji_userdata_guid[16];
++static boolean_t wuji_map_arg;        /* wuji-map= given: only the map's tables are used */
++static int wuji_map_status = -1;      /* -1 no map, 0 in use, >0 refused (wuji_map_load step) */
++static uint64_t wuji_map_block;
++static const struct wuji_vud_segment *wuji_map_vud;
++static const struct wuji_ufs_extent *wuji_map_root, *wuji_map_con;
++static unsigned wuji_map_vud_n, wuji_map_root_n, wuji_map_con_n;
++static uint64_t wuji_map_vud_blocks, wuji_map_root_blocks;
++#define WUJI_ROOT_EXT     (wuji_map_arg ? wuji_map_root : wuji_ufs_extents)
++#define WUJI_ROOT_EXT_N   (wuji_map_arg ? wuji_map_root_n : WUJI_UFS_EXTENT_COUNT)
++#define WUJI_ROOT_BLOCKS  (wuji_map_arg ? wuji_map_root_blocks : WUJI_UFS_FILE_BLOCKS)
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t paddr, vm_size_t size);
+ extern uint64_t kvtophys(vm_offset_t va);
+@@ -792,11 +839,11 @@
+ ufs_file_block_to_lba(uint64_t file_block, uint64_t *lba)
+ {
+ 	if (lba == NULL || !wuji_userdata_first_valid ||
+-	    file_block >= WUJI_UFS_FILE_BLOCKS) {
++	    file_block >= WUJI_ROOT_BLOCKS) {
+ 		return FALSE;
+ 	}
+-	for (unsigned i = 0; i < WUJI_UFS_EXTENT_COUNT; i++) {
+-		const struct wuji_ufs_extent *e = &wuji_ufs_extents[i];
++	for (unsigned i = 0; i < WUJI_ROOT_EXT_N; i++) {
++		const struct wuji_ufs_extent *e = &WUJI_ROOT_EXT[i];
+ 		uint64_t file_end;
+ 		uint64_t physical;
+ 
+@@ -831,8 +878,8 @@
+ 		if (!ufs_file_block_to_lba(file_block, &lba)) {
+ 			return EIO;
+ 		}
+-		for (unsigned i = 0; i < WUJI_UFS_EXTENT_COUNT; i++) {
+-			const struct wuji_ufs_extent *e = &wuji_ufs_extents[i];
++		for (unsigned i = 0; i < WUJI_ROOT_EXT_N; i++) {
++			const struct wuji_ufs_extent *e = &WUJI_ROOT_EXT[i];
+ 
+ 			if (file_block >= e->file_block && file_block < e->file_block + e->blocks) {
+ 				run = (uint32_t)MIN((uint64_t)blocks, e->file_block + e->blocks - file_block);
+@@ -1789,9 +1836,134 @@
+ 
+ /* ---- probe and registration ------------------------------------------- */
+ 
++static boolean_t
++wuji_map_file_ok(const struct wuji_ufs_extent *e, unsigned n, uint64_t blocks, uint64_t part_blocks)
++{
++	uint64_t at = 0;
++	for (unsigned i = 0; i < n; i++) {
++		if (e[i].file_block != at || e[i].blocks == 0 || e[i].part_block >= part_blocks ||
++		    e[i].blocks > part_blocks - e[i].part_block || e[i].blocks > blocks - at) {
++			return FALSE;
++		}
++		at += e[i].blocks;
++	}
++	return n > 0 && at == blocks;
++}
++
++static boolean_t
++wuji_map_meets_root(uint64_t part, uint64_t blocks)
++{
++	for (unsigned i = 0; i < wuji_map_root_n; i++) {
++		const struct wuji_ufs_extent *r = &wuji_map_root[i];
++		if (part < r->part_block + r->blocks && r->part_block < part + blocks) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++/* 0086: read and check the file map (see struct wuji_map_header). Returns 0, or the step that refused it. */
+ static int
++wuji_map_load(void)
++{
++	const uint64_t part_blocks = wuji_userdata_blocks;
++	if (part_blocks == 0 || wuji_map_block >= part_blocks || part_blocks - wuji_map_block < 1) {
++		return 1;
++	}
++	uint8_t *buf = (uint8_t *)kalloc_data(WUJI_MAP_MAX_BYTES, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return 2;
++	}
++	int step = 3;
++	struct wuji_map_header h;
++	uint8_t digest[32];
++	SHA256_CTX c;
++	if (ufs_read_blocks(wuji_userdata_first + wuji_map_block, 1, buf) != 0) {
++		goto refuse;
++	}
++	memcpy(&h, buf, sizeof(h));
++	step = 4;
++	SHA256_Init(&c);
++	SHA256_Update(&c, buf, 4064);
++	SHA256_Final(digest, &c);
++	if (memcmp(h.magic, "WUJIMAP1", 8) != 0 || h.version != 1 || h.header_bytes != 4096 || memcmp(digest, buf + 4064, 32) != 0) {
++		goto refuse;
++	}
++	step = 5;
++	if (h.map_bytes < 4096 || h.map_bytes > WUJI_MAP_MAX_BYTES || h.map_bytes % 4096 ||
++	    (h.map_bytes / 4096) > part_blocks - wuji_map_block) {
++		goto refuse;
++	}
++	const uint64_t tables = (uint64_t)h.n_vud * sizeof(struct wuji_vud_segment) +
++	    ((uint64_t)h.n_root + h.n_con) * sizeof(struct wuji_ufs_extent);
++	if (h.n_vud == 0 || tables > h.map_bytes - 4096) {
++		goto refuse;
++	}
++	step = 6;
++	if (h.map_bytes > 4096 &&
++	    ufs_read_blocks(wuji_userdata_first + wuji_map_block + 1, (uint32_t)(h.map_bytes / 4096 - 1), buf + 4096) != 0) {
++		goto refuse;
++	}
++	step = 7;
++	SHA256_Init(&c);
++	SHA256_Update(&c, buf + 4096, (size_t)(h.map_bytes - 4096));
++	SHA256_Final(digest, &c);
++	if (memcmp(digest, h.body_sha256, 32) != 0) {
++		goto refuse;
++	}
++	step = 8;                              /* the partition the map was made for */
++	if (h.userdata_first != wuji_userdata_first || h.userdata_last != wuji_userdata_first + part_blocks - 1 ||
++	    memcmp(h.userdata_guid, wuji_userdata_guid, 16) != 0) {
++		goto refuse;
++	}
++	const struct wuji_vud_segment *vud = (const struct wuji_vud_segment *)(buf + 4096);
++	const struct wuji_ufs_extent *root = (const struct wuji_ufs_extent *)(vud + h.n_vud);
++	const struct wuji_ufs_extent *con = root + h.n_root;
++	step = 9;
++	if (!wuji_map_file_ok(root, h.n_root, h.root_blocks, part_blocks)) {
++		goto refuse;
++	}
++	step = 10;
++	if (h.n_con && (h.con_blocks != WUJI_MAP_CON_BLOCKS || !wuji_map_file_ok(con, h.n_con, h.con_blocks, part_blocks))) {
++		goto refuse;
++	}
++	wuji_map_root = root;
++	wuji_map_root_n = h.n_root;
++	step = 11;
++	for (unsigned i = 0; i < h.n_vud; i++) {
++		const struct wuji_vud_segment *s = &vud[i];
++		if (s->blocks == 0 || s->writable > 1 || s->vud_first >= h.vud_blocks || s->blocks > h.vud_blocks - s->vud_first ||
++		    s->part_first >= part_blocks || s->blocks > part_blocks - s->part_first ||
++		    (i && s->vud_first < vud[i - 1].vud_first + vud[i - 1].blocks) ||
++		    (s->writable && wuji_map_meets_root(s->part_first, s->blocks))) {
++			goto refuse_tables;
++		}
++	}
++	step = 12;
++	for (unsigned i = 0; i < h.n_con; i++) {
++		if (wuji_map_meets_root(con[i].part_block, con[i].blocks)) {
++			goto refuse_tables;
++		}
++	}
++	wuji_map_vud = vud;
++	wuji_map_vud_n = h.n_vud;
++	wuji_map_vud_blocks = h.vud_blocks;
++	wuji_map_root_blocks = h.root_blocks;
++	wuji_map_con = h.n_con ? con : NULL;
++	wuji_map_con_n = h.n_con;
++	return 0;                              /* buf stays: the tables point into it */
++refuse_tables:
++	wuji_map_root = NULL;
++	wuji_map_root_n = 0;
++refuse:
++	kfree_data(buf, WUJI_MAP_MAX_BYTES);
++	return step;
++}
++
++static int
+ wuji_ufs_probe(void)
+ {
++	wuji_map_arg = PE_parse_boot_argn("wuji-map", &wuji_map_block, sizeof(wuji_map_block));
+ 	uint8_t *gpt;
+ 	uint32_t ocs = 0;
+ 	uint8_t cdb[10];
+@@ -1965,12 +2137,13 @@
+ 
+ 			if (first < first_usable || last < first || last > last_usable ||
+ 			    last >= wuji_ufs_device_blocks ||
+-			    first != WUJI_USERDATA_EXPECTED_FIRST ||
+-			    last != WUJI_USERDATA_EXPECTED_LAST) {
++			    (!wuji_map_arg && (first != WUJI_USERDATA_EXPECTED_FIRST ||
++			    last != WUJI_USERDATA_EXPECTED_LAST))) {
+ 				return ENXIO;
+ 			}
+ 			wuji_userdata_first = first;
+ 			wuji_userdata_blocks = last - first + 1;
++			memcpy(wuji_userdata_guid, e + 16, 16);
+ 			found = TRUE;
+ 		}
+ 		if (!found) {
+@@ -1984,6 +2157,16 @@
+ 			return error;
+ 		}
+ 	}
++	if (wuji_map_arg) {
++		wuji_map_status = wuji_map_load();
++		printf("wuji-map: block %llu: %s (step %d), %u VUD segments (%llu blocks), root %u extents, console %u extents\n",
++		    wuji_map_block, wuji_map_status == 0 ? "in use" : "refused, userdata closed", wuji_map_status, wuji_map_vud_n,
++		    wuji_map_vud_blocks, wuji_map_root_n, wuji_map_con_n);
++		if (wuji_map_status != 0) {
++			wuji_fbcon_mark("ufs: file map refused\n");
++			return ENXIO;
++		}
++	}
+ 	wuji_userdata_first_valid = TRUE;
+ 
+ 	/* Sanity check: the pinned image starts with the SHNGROOT manifest. */
+@@ -2826,7 +3009,7 @@
+  */
+ /* 0037: /data/unixnu/wuji-con.img. UniXNU's BootLog (log=1) owns wuji-log.img, the last blocks of the virtual userdata disk;
+  * this console mirror writes its own file directly through the UFS transport, so it keeps going when BootLog cannot. */
+-static const struct wuji_ufs_extent wuji_log_extents[] = {
++static const struct wuji_ufs_extent wuji_log_extents_builtin[] = {
+ 	{ 0ULL, 6608384ULL, 512ULL },
+ 	{ 512ULL, 6672896ULL, 512ULL },
+ 	{ 1024ULL, 6673920ULL, 512ULL },
+@@ -2835,6 +3018,9 @@
+ 	{ 3072ULL, 6724608ULL, 5120ULL },
+ };
+ #define WUJI_LOG_FILE_BLOCKS 8192ULL
++_Static_assert(WUJI_LOG_FILE_BLOCKS == WUJI_MAP_CON_BLOCKS, "console file size in the map");
++#define WUJI_CON_EXT   (wuji_map_arg ? wuji_map_con : wuji_log_extents_builtin)
++#define WUJI_CON_EXT_N (wuji_map_arg ? wuji_map_con_n : (unsigned)(sizeof(wuji_log_extents_builtin) / sizeof(wuji_log_extents_builtin[0])))
+ #define WUJI_LOG_RING_BLOCKS (WUJI_LOG_FILE_BLOCKS - 1)
+ #define WUJI_LOG_MEM_BYTES (1024ULL * 1024ULL)        /* osfmk/console/serial_console.c WUJI_LOG_RING_BYTES */
+ #define WUJI_LOG_MEM_SAFE (WUJI_LOG_MEM_BYTES - 64 * 1024)
+@@ -2889,10 +3075,10 @@
+ 	}
+ 	while (blocks) {
+ 		const struct wuji_ufs_extent *e = NULL;
+-		for (unsigned i = 0; i < sizeof(wuji_log_extents) / sizeof(wuji_log_extents[0]); i++) {
+-			if (file_block >= wuji_log_extents[i].file_block &&
+-			    file_block < wuji_log_extents[i].file_block + wuji_log_extents[i].blocks) {
+-				e = &wuji_log_extents[i];
++		for (unsigned i = 0; i < WUJI_CON_EXT_N; i++) {
++			if (file_block >= WUJI_CON_EXT[i].file_block &&
++			    file_block < WUJI_CON_EXT[i].file_block + WUJI_CON_EXT[i].blocks) {
++				e = &WUJI_CON_EXT[i];
+ 				break;
+ 			}
+ 		}
+@@ -3029,7 +3215,7 @@
+ 	wuji_log_hdr.tag[sizeof(wuji_log_hdr.tag) - 1] = '\0';
+ 	wuji_log_on = TRUE;
+ 	printf("wuji-log: console to /data/unixnu/wuji-con.img (userdata+%llu, %llu blocks), tag %s\n",
+-	    wuji_log_extents[0].part_block, WUJI_LOG_FILE_BLOCKS, wuji_log_hdr.tag[0] ? wuji_log_hdr.tag : "-");
++	    WUJI_CON_EXT_N ? WUJI_CON_EXT[0].part_block : 0ULL, WUJI_LOG_FILE_BLOCKS, wuji_log_hdr.tag[0] ? wuji_log_hdr.tag : "-");
+ 	wuji_log_flush(FALSE);
+ 	thread_t thread = THREAD_NULL;
+ 	if (kernel_thread_start(wuji_log_thread, NULL, &thread) == KERN_SUCCESS) {
+@@ -3043,21 +3229,26 @@
+  * disk by the segment table of scripts/wuji-vud.py; LBA WUJI_VUD_BASE is its block 0. Below that base the LBA is a
+  * physical one, for reads only (ShengUfs's GPT checks). Only the log file's segments are writable.
+  */
+-struct wuji_vud_segment {
+-	uint64_t vud_first;
+-	uint64_t part_first;          /* userdata-relative */
+-	uint64_t blocks;
+-	int      writable;
+-};
+-#include "wuji_vud.h"
++#include "wuji_vud.h"
++#define WUJI_VUD_TAB    (wuji_map_arg ? wuji_map_vud : wuji_vud)
++#define WUJI_VUD_N      (wuji_map_arg ? wuji_map_vud_n : (unsigned)WUJI_VUD_SEGMENTS)
++#define WUJI_VUD_TOTAL  (wuji_map_arg ? wuji_map_vud_blocks : WUJI_VUD_BLOCKS)
+ #define WUJI_VUD_BASE 0x40000000ULL
+ 
+ static const struct wuji_vud_segment *
+ wuji_vud_find(uint64_t vblock)
+ {
+-	for (unsigned i = 0; i < WUJI_VUD_SEGMENTS; i++) {
+-		if (vblock >= wuji_vud[i].vud_first && vblock - wuji_vud[i].vud_first < wuji_vud[i].blocks) {
+-			return &wuji_vud[i];
++	/* Sorted by vud_first (scripts/wuji-vud.py, checked for the map at load): a large Data file has thousands of extents. */
++	const struct wuji_vud_segment *t = WUJI_VUD_TAB;
++	unsigned lo = 0, hi = t ? WUJI_VUD_N : 0;
++	while (lo < hi) {
++		unsigned mid = lo + (hi - lo) / 2;
++		if (vblock < t[mid].vud_first) {
++			hi = mid;
++		} else if (vblock - t[mid].vud_first >= t[mid].blocks) {
++			lo = mid + 1;
++		} else {
++			return &t[mid];
+ 		}
+ 	}
+ 	return NULL;
+@@ -3073,7 +3264,7 @@
+ 		if (!wuji_ufs.probed) {
+ 			wuji_ufs.probed = TRUE;
+ 			int error = wuji_ufs_probe();
+-			printf("wuji-vud: UFS probe %d, virtual userdata %llu blocks at LBA 0x%llx; dma %s\n", error, WUJI_VUD_BLOCKS, WUJI_VUD_BASE,
++			printf("wuji-vud: UFS probe %d, virtual userdata %llu blocks at LBA 0x%llx; dma %s\n", error, WUJI_VUD_TOTAL, WUJI_VUD_BASE,
+ 			    wuji_ufs_dma_status);
+ 		}
+ 		lck_mtx_unlock(&wuji_ufs_lock);
+@@ -3089,7 +3280,7 @@
+ 		return 0;
+ 	}
+ 	*first = WUJI_VUD_BASE;
+-	*blocks = WUJI_VUD_BLOCKS;
++	*blocks = WUJI_VUD_TOTAL;
+ 	return 1;
+ }
+ 
+@@ -3097,7 +3288,7 @@
+ static const struct wuji_vud_segment *
+ wuji_vud_run(uint64_t lba, uint32_t blocks, uint64_t *physical, uint32_t *run)
+ {
+-	if (lba < WUJI_VUD_BASE || lba - WUJI_VUD_BASE >= WUJI_VUD_BLOCKS) {
++	if (lba < WUJI_VUD_BASE || lba - WUJI_VUD_BASE >= WUJI_VUD_TOTAL) {
+ 		return NULL;
+ 	}
+ 	uint64_t v = lba - WUJI_VUD_BASE;
