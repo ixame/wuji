@@ -1,0 +1,125 @@
+Settings > Shut Down powers the tablet off, and every held reboot syncs the writable volumes first.
+
+Until now a held reboot (0016) was turned into a warm reset to Android 5 s later (0035/0085) and nothing synced the file systems,
+so Data written in the last seconds could be lost. The autoreset thread now starts a MNT_WAIT sync of the writable local mounts
+on its own thread when the reboot is asked for, waits for it (at most 10 s) and 6 s more for the Data store's write-back idle
+flush, then: for RB_HALT (Shut Down) PSCI SYSTEM_OFF where PSCI_FEATURES offers it, else, or if it returns, the warm reset as
+before. wuji-poweroff=0 keeps the reset for Shut Down. reboot_kernel and the unmount stay off (vnode_rele_ext panic, 6d639da).
+The watchdog is no longer pinged from the request on, so a hang anywhere here still ends in a reset at most 30 s later.
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -515,6 +515,65 @@
+ /* wuji audio (kits/wuji/WujiAudio.cpp, wuji-f 0x4): the speaker amplifiers' reset pins low before any reset or hold. No lock,
+  * mapping or I2C; absent (weak) when the audio objects are not linked. */
+ extern void wuji_audio_quiesce(void) __attribute__((weak_import));
++
++static void __attribute__((noreturn))
++wuji_autoreset_now(const char *why);
++
++/*
++ * wuji: before a held reboot ends (0016/0035/0085), the writable local volumes are synced with MNT_WAIT on a thread of their own,
++ * bounded by the autoreset thread (WUJI_SYNC_WAIT_S): until now nothing synced them, so Data written in the last seconds before
++ * Settings > Shut Down or a restart could be lost. The reboot path itself (reboot_kernel, unmount) stays off: it panics on wuji
++ * (vnode_rele_ext, 6d639da). After the sync the Data store gets WUJI_SYNC_SETTLE_S for its write-back idle flush (NativeRamBlock
++ * kFlushSeconds 5).
++ */
++#define WUJI_SYNC_WAIT_S 10
++#define WUJI_SYNC_SETTLE_S 6
++static volatile int wuji_sync_state;          /* 0 not started, 1 running, 2 done */
++static volatile uint32_t wuji_sync_mounts;
++static volatile int wuji_reboot_opt = -1;     /* the first held reboot's options (RB_HALT: Settings > Shut Down) */
++
++static int
++wuji_sync_mount(mount_t mp, __unused void *arg)
++{
++	if ((mp->mnt_flag & (MNT_RDONLY | MNT_LOCAL)) == MNT_LOCAL) {
++		(void)VFS_SYNC(mp, MNT_WAIT, vfs_context_kernel());
++		wuji_sync_mounts++;
++	}
++	return VFS_RETURNED;
++}
++
++static void
++wuji_sync_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	vfs_iterate(LK_NOWAIT, wuji_sync_mount, NULL);
++	wuji_sync_state = 2;
++}
++
++/*
++ * wuji: Settings > Shut Down (RB_HALT) powers the tablet off with PSCI SYSTEM_OFF, as Android's own power-off does on this SoC (the
++ * same SMC conduit as the SYSTEM_RESET2 below). wuji-poweroff=0 keeps the earlier warm reset to Android. A firmware without
++ * SYSTEM_OFF, or one that returns from it, gets that reset; a hang there is ended by the watchdog (no more pings since the request).
++ */
++static void __attribute__((noreturn))
++wuji_poweroff_now(void)
++{
++	if (&wuji_audio_quiesce) {
++		wuji_audio_quiesce();
++	}
++	const int64_t off = (int64_t)wuji_psci(0x8400000aULL, 0x84000008ULL, 0);
++	if (off < 0) {
++		wuji_autoreset_now("power off: no PSCI SYSTEM_OFF, reset instead");
++	}
++	printf("wuji-poweroff: Shut Down at %llu s; PSCI SYSTEM_OFF (features %lld)\n",
++	    (unsigned long long)(wuji_uptime_ns() / NSEC_PER_SEC), (long long)off);
++	printf("wuji-autoreset: end of log\n");
++	extern void wuji_log_flush_final(void);
++	wuji_log_flush_final();
++	delay(200 * 1000);
++	const int64_t rc = (int64_t)wuji_psci(0x84000008ULL, 0, 0);
++	printf("wuji-poweroff: SYSTEM_OFF returned %lld\n", (long long)rc);
++	wuji_autoreset_now("power off returned");
++}
+ 
+ static void __attribute__((noreturn))
+ wuji_autoreset_now(const char *why)
+@@ -561,6 +620,7 @@
+ 	uint64_t last_seq = 0, still_since = 0;
+ 	int stall_reports = 0;
+ 	boolean_t stopping = FALSE;
++	uint64_t sync_ns = 0;
+ 	for (;;) {
+ 		assert_wait_timeout((event_t)&wuji_autoreset_secs, THREAD_UNINT, 1000, NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+@@ -595,8 +655,31 @@
+ 				boot_reset_watchdog_stop();
+ 			}
+ 			stopping = TRUE;
++			thread_t sync = THREAD_NULL;
++			wuji_sync_state = 1;
++			if (kernel_thread_start(wuji_sync_thread, NULL, &sync) == KERN_SUCCESS) {
++				thread_deallocate(sync);
++				printf("wuji-reboot: syncing the writable volumes (at most %d s)\n", WUJI_SYNC_WAIT_S);
++			} else {
++				wuji_sync_state = 2;
++			}
+ 		}
+-		if (wuji_reboot_asked_ns && now - wuji_reboot_asked_ns >= 5 * NSEC_PER_SEC) {
++		if (wuji_reboot_asked_ns && wuji_sync_state == 2 && sync_ns == 0) {
++			sync_ns = now;
++			printf("wuji-reboot: synced %u volumes in %llu ms\n", wuji_sync_mounts,
++			    (unsigned long long)((now - wuji_reboot_asked_ns) / NSEC_PER_MSEC));
++		}
++		if (wuji_reboot_asked_ns && now - wuji_reboot_asked_ns >= 5 * NSEC_PER_SEC &&
++		    ((sync_ns && now - sync_ns >= WUJI_SYNC_SETTLE_S * NSEC_PER_SEC) ||
++		    now - wuji_reboot_asked_ns >= (WUJI_SYNC_WAIT_S + WUJI_SYNC_SETTLE_S) * NSEC_PER_SEC)) {
++			if (!sync_ns) {
++				printf("wuji-reboot: sync still running after %d s\n", WUJI_SYNC_WAIT_S + WUJI_SYNC_SETTLE_S);
++			}
++			int poweroff = 1;
++			(void)PE_parse_boot_argn("wuji-poweroff", &poweroff, sizeof(poweroff));
++			if (poweroff && wuji_reboot_opt >= 0 && (wuji_reboot_opt & RB_HALT)) {
++				wuji_poweroff_now();
++			}
+ 			wuji_autoreset_now("user space asked for a reboot");
+ 		}
+ 		if (wuji_autoreset_secs > 0 && now >= (uint64_t)wuji_autoreset_secs * NSEC_PER_SEC) {
+@@ -683,6 +766,7 @@
+ 				wuji_reboot_replay();
+ 				printf("wuji-reboot: %s[%d] opt 0x%x: %s\n", p->p_name, proc_getpid(p), uap->opt, why[0] ? why : "(no message)");
+ 				wuji_reboot_held = 1;
++				wuji_reboot_opt = uap->opt;
+ 				printf("wuji-reboot: holding (wuji-hold-reboot=0 to reboot)\n");
+ 				wuji_autoreset_note_reboot();
+ 			}
