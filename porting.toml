@@ -45,7 +45,7 @@ findings = [
   "board.toml no longer sets [adt.chosen.u32] ephemeral-storage (shared-iPad storage paths; see storage, 0031).",
   "board.toml kernel_args set wuji-ufs-dma=3 (map the 128 KiB UFS buffer into the firmware SMMU context, see storage); earlier wuji-ufs-dma=1 (128 KiB UFS data only where the firmware SMMU context maps it one to one, see storage).",
   "board.toml kernel_args add smp=1, armcpu-spi-ipi=1, armcpu-ipi-clearpend=1 and wuji-clear-sigp=1, without armcpu-self-ipi (see cpu); the payload changes without a kernel rebuild.",
-  "Feature gates: the kernel command line is full and wuji's XNU does not read PE_builtin_boot_args, so board features are bits of one argument, wuji-f (defines in package/*.h and the device patches; a bit freed by a removed out-of-tree set is reused only after a grep shows no reader), instead of the official per-feature arguments. Mapping to the official names: 0x1 USB serial console (QcomXnuUsbDebug-style CDC ACM), 0x100 XDCI with Apple's USB stack (usb=), 0x2 Wi-Fi milestones (wifi=), 0x10000/0x20000 Wi-Fi survey-only/own SMMU context and SBL, 0x4 audio (audio=), 0x400 tone, 0x40000 audio look mode, 0x8 display survey and 0x80000 DPU scanout (dpu=, dpu-scanout=), 0x20 panel standby (disp-standby=2), 0x40 sensors, 0x80 Bluetooth (bluetooth=1), 0x8000 read-only UI census, 0x2000000 WUJI_F_CPU_STATIC_FLOOR (0056, perf B1: turns the activity-following CPU floors off and restores the static floors 11 / 8 with no touch boost; unset by default; the former sleep sub-bit WUJI_F_SLEEP_NO_SLEEP_IN, which left the tree with the sleep test, and no other code reads it), 0x1000000 WUJI_F_AUDIO_SPEAKERS (b10: the audio service with the speakers and no boot tone; clear = dry; the sleep test's former dry-run bit), 0x40000000 WUJI_F_WIFI_POLL_1MS (b10 P7 off switch, unset) and 0x80000000 WUJI_F_GPU_BW_LOW (b10 P8 off switch, unset); both were GPU experiment bits of another worktree and nothing in this tree read them. b11 (bit map checked by grep over package/*.h, every wuji-f reader and the device patches): 0x400000 WUJI_F_CPU_RETENTION (0074, P6 core retention on cpus 1-5; unset = WFI as before), 0x800000 WUJI_F_THERMAL_LEVEL (package/WujiThermalLevel.h, the thermal pressure level for thermalmonitord), 0x20000000 WUJI_F_APPSYNC (b11b, patches 0075/0076: UniXNU-sheng's AppSync runtime mounts and user-app trust; replaces sheng's appsync=1) and 0x10000000 reserved for the microphone; 0x8000000 stays free (the low-battery guard needs no bit) and 0x10 is kept back. gpu-hyper (package/WujiGpu.c, grep over package/*.h, every wuji-f reader and the device patches showed neither bit read): 0x10 WUJI_F_GPU_GOV (the GPU's own former DCVS bit: governor without pandora_gpu_perf, step test with it) and 0x8000000 WUJI_F_GPU_LEGACY_TABLE (rollback to the 18+off GX / 4+off GMU table and the old behaviour). The word now has no free bit: 0x200, 0x1000, 0x10000 and 0x8000 are still read (XDCI dry run, USB audit, Wi-Fi survey, UI census), so the next feature needs a second word. Like b10's, these were bits of the out-of-tree realign-gpu DCVS set (wuji-wifi WujiGpuPerf.h: 0x400000 GPU_NO_SERIAL, 0x800000 GPU_NO_FAST, 0x8000000 GPU_NO_IRQ, 0x10000000 GPU_DCVS), which must move to other bits if it is ever revived. With them the word is nearly full: the next feature needs a reclaimed investigation bit (0x200, 0x1000, 0x10000, 0x8000) or a second word. Patch numbers: 0074 P6 core retention, 0075 and 0076 reserved for sheng's AppSync runtime and user trust, 0077 the thermal look's cache. A fallback value is the current word OR the bit (0x52200af | 0x40000000 = 0x452200af, | 0x80000000 = 0x852200af). backlight and disp-standby default on in code. The f4c38b8 test set is wuji-f=0x000a1 (USB console, standby, Bluetooth).",
+  "Feature gates: the kernel command line is full and wuji's XNU does not read PE_builtin_boot_args, so board features are bits of one argument, wuji-f (defines in package/*.h and the device patches; a bit freed by a removed out-of-tree set is reused only after a grep shows no reader), instead of the official per-feature arguments. Mapping to the official names: 0x1 USB serial console (QcomXnuUsbDebug-style CDC ACM), 0x100 XDCI with Apple's USB stack (usb=), 0x2 Wi-Fi milestones (wifi=), 0x10000/0x20000 Wi-Fi survey-only/own SMMU context and SBL, 0x4 audio (audio=), 0x400 tone, 0x40000 audio look mode, 0x8 display survey and 0x80000 DPU scanout (dpu=, dpu-scanout=), 0x20 panel standby (disp-standby=2), 0x40 sensors, 0x80 Bluetooth (bluetooth=1), 0x8000 read-only UI census, 0x2000000 WUJI_F_CPU_STATIC_FLOOR (0056, perf B1: turns the activity-following CPU floors off and restores the static floors 11 / 8 with no touch boost; unset by default; the former sleep sub-bit WUJI_F_SLEEP_NO_SLEEP_IN, which left the tree with the sleep test, and no other code reads it), 0x1000000 WUJI_F_AUDIO_SPEAKERS (b10: the audio service with the speakers and no boot tone; clear = dry; the sleep test's former dry-run bit), 0x40000000 WUJI_F_WIFI_POLL_1MS (b10 P7 off switch, unset) and 0x80000000 WUJI_F_GPU_BW_LOW (b10 P8 off switch, unset); both were GPU experiment bits of another worktree and nothing in this tree read them. b11 (bit map checked by grep over package/*.h, every wuji-f reader and the device patches): 0x400000 WUJI_F_CPU_RETENTION (0074, P6 core retention on cpus 1-5; unset = WFI as before), 0x800000 WUJI_F_THERMAL_LEVEL (package/WujiThermalLevel.h, the thermal pressure level for thermalmonitord), 0x20000000 WUJI_F_APPSYNC (b11b, patches 0075/0076: UniXNU-sheng's AppSync runtime mounts and user-app trust; replaces sheng's appsync=1) and 0x10000000 WUJI_F_APPLE_ID (F1: 0059 uses its built-in vmm-hide list when no vmm-hide= boot argument is present; it does not re-enable the disabled Apple ID daemons); 0x8000000 stays free (the low-battery guard needs no bit) and 0x10 is kept back. gpu-hyper (package/WujiGpu.c, grep over package/*.h, every wuji-f reader and the device patches showed neither bit read): 0x10 WUJI_F_GPU_GOV (the GPU's own former DCVS bit: governor without pandora_gpu_perf, step test with it) and 0x8000000 WUJI_F_GPU_LEGACY_TABLE (rollback to the 18+off GX / 4+off GMU table and the old behaviour). The word now has no free bit: 0x200, 0x1000, 0x10000 and 0x8000 are still read (XDCI dry run, USB audit, Wi-Fi survey, UI census), so the next feature needs a second word. Like b10's, these were bits of the out-of-tree realign-gpu DCVS set (wuji-wifi WujiGpuPerf.h: 0x400000 GPU_NO_SERIAL, 0x800000 GPU_NO_FAST, 0x8000000 GPU_NO_IRQ, 0x10000000 GPU_DCVS), which must move to other bits if it is ever revived. With them the word is nearly full: the next feature needs a reclaimed investigation bit (0x200, 0x1000, 0x10000, 0x8000) or a second word. Patch numbers: 0074 P6 core retention, 0075 and 0076 reserved for sheng's AppSync runtime and user trust, 0077 the thermal look's cache. A fallback value is the current word OR the bit (0x52200af | 0x40000000 = 0x452200af, | 0x80000000 = 0x852200af). backlight and disp-standby default on in code. The f4c38b8 test set is wuji-f=0x000a1 (USB console, standby, Bluetooth).",
 ]
 completion = [
   "unixnu fetch resolves every source pin and scripts/package.sh --check passes for ipados-27.0.1-24A446.",
@@ -523,6 +523,7 @@ procedure = [
   "Mac: idevicepair pair (tap Trust), idevicepair validate, then ideviceinstaller -i App.ipa (unsigned or fakesigned, decrypted arm64); the app appears on the Home Screen and launches.",
 ]
 findings = [
+  "make -C tools/hyper-ui builds only the unmodified arm64 store and IPA picker UI objects from the separate ios-hyper f43bf47 checkout. Neither object is loaded into a system process or included in the OS image. No account or installation backend is provided by this target.",
   "The SHA-256 of the four 24A446 executables in wuji's OS image equals UniXNU scripts/appsync/build.py PINS (b11 design check), so build.py runs unchanged.",
   "wuji's 0059 (wuji-vmm-hide=1: backboardd reads vmm-present 0) and BacklightMode.m (initBLControl: 3 -> 1) choose the same physical backlight control; with both, BacklightMode.m sees mode 1 and changes nothing. 0059 stays (it works without AppSync).",
 ]
@@ -750,4 +751,90 @@ limits = ["Logs are read from the screen; none are captured to a file."]
 next_action = ["Photograph or transcribe the console of each device test and commit it with the image commit."]
 evidence = [
   { kind = "source", reference = "board.toml", result = "Payload diagnostic settings." },
+]
+
+[[area]]
+id = "apple-id"
+status = "implemented"
+components = ["SoftwareAES"]
+paths = ["package/WujiAppleId.h", "package/BootDiagExport.c", "patches/xnu-12377/0059-wuji-backboardd-physical-backlight.patch", "board.toml", "docs/notes/apple-id-login-feasibility.md"]
+inputs = [
+  "The 24A446 kernelcache's original com.apple.driver.FairPlayIOKit, selected from the pinned 38e6d9fa kernelcache; no Apple binary is added to git.",
+  "UniXNU macOS 27.3's macos-vmm-present-proc-filter.patch semantics (per-process vmm-hide by proc_best_name) and the 24A446 launchd labels com.apple.adid / com.apple.fairplayd.A2.",
+]
+configuration = [
+  "wuji-f 0x10000000 is WUJI_F_APPLE_ID, reclaimed from the unused microphone reservation. board.toml keeps the default wuji-f=0x5aa01ae, so the ordinary boot does not set it.",
+  "0059 parses the official vmm-hide= list; in addition, WUJI_F_APPLE_ID with no explicit vmm-hide= argument selects the built-in list backboardd,adid,fairplayd,fairplaydeviceidentityd,akd. The old wuji-vmm-hide=1 switch still hides only backboardd for boots without either switch.",
+  "com.apple.driver.FairPlayIOKit is in the 24A446 prelink roots. lite=1 still disables adid and fairplayd.A2: F1 re-enables no daemon, adds no credential, and does not decrypt App Store apps.",
+  "kern.unixnu_fairplay_diag prints the built-in vmm-hide list when WUJI_F_APPLE_ID selects it, plus vmm_hide_hits and the SoftwareAES selector counters.",
+]
+procedure = [
+  "scripts/package.sh --check --no-deps --os 27; the 156-patch series applies.",
+  "Build the normal image with scripts/build/package27.sh. The F1-on image used --kernel-arg wuji-f=0x15aa01ae in the payload step and is at images/apple-id-f1-on/boot.img; the same build without the extra bit is images/apple-id-f1/boot.img.",
+  "RAM-boot the F1-on image on TB324ZC only, then read kern.unixnu_fairplay_diag: vmm_hide_hits must be > 0, SpringBoard must still reach its first frame, and no daemon may be re-enabled by this image. F2/F3 then add adid and fairplayd.A2 separately.",
+]
+findings = [
+  "F1 source is built: precheck reports 156 patches; the prelink closure has 44 entries and includes com.apple.driver.FairPlayIOKit; the existing wuji-prelink-regression.json still bounds all missing/stubbed counts; kernel.macho sha256 3e4e5e5ef1ef6e0b5f1774624abd8bdf51c570c48d28e267467e80b8178b570e.",
+  "Boot images built with addon17m: normal wuji-f images/apple-id-f1/boot.img sha256 084db524c0a90fc9a0c8544130d71012c22ba0527e6a232ddcbf0f67f46e9560; F1-on images/apple-id-f1-on/boot.img sha256 aa28de24569ee029ebbd68371bb3a09532391c1caad4343817780a19ebf52bba. Both use the same prelinked kernel.",
+  "No device boot was run: adb and fastboot listed no device. vmm_hide_hits, SpringBoard first frame and fairplay_0x899_uses for F1-on remain unmeasured; this is not a login result.",
+  "The complete public review, including ios-hyper's keychain/Mescal hooks and why they are not in F1, is docs/notes/apple-id-login-feasibility.md.",
+]
+completion = [
+  "F1: boot the F1-on image without regression and read vmm_hide_hits > 0.",
+  "F2/F3: enable adid then fairplayd.A2 one at a time and observe SpringBoard and akd Anisette; only a user-entered account password can advance to F4.",
+]
+limits = [
+  "Only the vmm-hide and FairPlayIOKit prelink foundation is implemented. The Apple ID daemons are still disabled and no account sign-in, token, iCloud or App Store app decryption is claimed.",
+  "The prelinked kernel has not been booted on TB324ZC in this step. The existing kernel record still reports loadable=false and runtime_qualified=false as for the baseline prelink candidate.",
+  "0x10000000 was reserved for microphone work and is now the Apple ID bit; the microphone has no reader in this tree.",
+]
+next_action = [
+  "Boot images/apple-id-f1-on/boot.img RAM-only; if SpringBoard is stable, read kern.unixnu_fairplay_diag and verify the vmm hide hits before adding adid to the lite allow-list.",
+]
+evidence = [
+  { kind = "source", reference = "patches/xnu-12377/0059-wuji-backboardd-physical-backlight.patch", result = "Per-process vmm-hide list, built-in Apple ID list under WUJI_F_APPLE_ID, and the existing backboardd switch." },
+  { kind = "source", reference = "package/WujiAppleId.h", result = "WUJI_F_APPLE_ID bit definition and F1 scope." },
+  { kind = "source", reference = "package/BootDiagExport.c", result = "kern.unixnu_fairplay_diag reports the effective built-in list." },
+  { kind = "source", reference = "board.toml", result = "com.apple.driver.FairPlayIOKit in the 24A446 prelink roots; default wuji-f unchanged." },
+]
+
+[[area]]
+id = "app-store"
+status = "implemented"
+components = []
+paths = ["scripts/wuji-appstore-install.sh", "scripts/build-unfairplay-host.sh", "scripts/wuji-install-ipa.sh", "docs/notes/appstore-host-install.md"]
+inputs = [
+  "The user's own Mac App Store enrollment snapshot (private, secrets/enrollment.snapshot) and the ipatool login for the same Apple ID.",
+  "DrWhax/unfairplay @ ff1743a2983a81f4b4f6dcd0742786b92f4bc524, built as a macOS arm64 host binary; ipatool 2.8.1 from Homebrew; ideviceinstaller; AppSync and USB XDCI on wuji.",
+]
+configuration = [
+  "Host-side flow for wuji: ipatool download --bundle-identifier ID --platform ipad --purchase -> unfairplay setup (first app of an enrollment) / decrypt --model secrets/unfairplay-model -> scripts/wuji-install-ipa.sh -> ideviceinstaller -> wuji AppSync.",
+  "wuji-install-ipa.sh now passes WUJI_UDID to ideviceinstaller when set. The old auto ad-hoc re-sign path is unchanged.",
+  "The target image needs wuji-f 0x20000000 (AppSync) and 0x100 (XDCI); example 0x25aa01ae while keeping the current default bits.",
+]
+procedure = [
+  "scripts/build-unfairplay-host.sh; sudo build-state/bin/unfairplay export-enrollment --output secrets/enrollment.snapshot; ipatool auth login; scripts/wuji-appstore-install.sh <bundle-id>.",
+  "The enrollment export and ipatool login must be performed by the user: sudo needs a real terminal password and ipatool prompts for Apple ID password and 2FA itself.",
+]
+findings = [
+  "unfairplay ff1743a built on the Mac; its doctor command recognized the SINF and page licenses of the existing Chrome/Edge/QQ App Store IPAs but reported native_state_accessible=false until the sudo export reads /private/var/db/fpsd.",
+  "The Mac exported secrets/enrollment.snapshot (27.2 26B123, SIDB 629 bytes). Its SIDB has one user selector, but Chrome/Edge/QQ i4Tools IPAs have different selectors: setup fails with missing SIDB route tag user on all three. A matching-account IPA is still needed; an inter-account snapshot must not be mixed with these IPAs.",
+  "The host pipeline follows ios-hyper installerd's GET order exactly (download -> setup/decrypt -> install) without the ios-hyper kernel/userland injection. It is the host-side adaptation, not App Store UI.",
+  "No matching ipatool login or device installation has succeeded yet; setup, decrypt and install remain untested end to end.",
+]
+completion = [
+  "Install a free or owned App Store app by bundle id on a paired wuji AppSync image; the app opens and stays installed after a reboot.",
+]
+limits = [
+  "Requires the user's own App Store enrollment snapshot and ipatool login; the snapshot/model are private and outside git.",
+  "The host script does not enable or test Apple ID/Anisette (see the apple-id area), does not add an on-device App Store UI, and does not reimplement ios-hyper's installerd.",
+  "Only free or already owned apps are expected to download; paid purchase, account risk and app-specific runtime checks are not handled.",
+]
+next_action = [
+  "User runs the sudo enrollment export in a terminal, then ipatool auth login; run scripts/wuji-appstore-install.sh with a free app and report the first setup/decrypt/install result.",
+]
+evidence = [
+  { kind = "source", reference = "scripts/wuji-appstore-install.sh", result = "Host download, model setup, decrypt and AppSync install orchestration." },
+  { kind = "source", reference = "scripts/build-unfairplay-host.sh", result = "Reproducible pinned unfairplay host build." },
+  { kind = "source", reference = "docs/notes/appstore-host-install.md", result = "Prerequisites, export command, run steps and failure points." },
 ]

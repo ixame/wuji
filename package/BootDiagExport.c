@@ -14,6 +14,7 @@
 #include <sys/sysctl.h>
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
+#include "WujiAppleId.h"
 
 extern int boot_diag_request;
 extern volatile int boot_diag_status;
@@ -45,11 +46,19 @@ extern volatile uint32_t native_aes_nonce_key_uses __attribute__((weak_import));
 extern volatile uint32_t native_aes_unsupported_key __attribute__((weak_import));
 extern volatile uint32_t native_aes_last_unsupported_selector __attribute__((weak_import));
 extern volatile uint32_t native_vmm_hide_hits __attribute__((weak_import));
+static const char wuji_apple_id_vmm_hide[]
+    __attribute__((section("__DATA_CONST,__const"))) = "backboardd,adid,fairplayd,fairplaydeviceidentityd,akd";
 static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   char hide[256];
   char text[SHENG_FAIRPLAY_DIAG_TEXT];
-  if (!PE_parse_boot_argn("vmm-hide", hide, sizeof hide)) hide[0] = 0;
+  if (!PE_parse_boot_argn("vmm-hide", hide, sizeof hide)) {
+    uint32_t wuji_flags = 0;
+    hide[0] = 0;
+    if (PE_parse_boot_argn("wuji-f", &wuji_flags, sizeof wuji_flags) &&
+        (wuji_flags & WUJI_F_APPLE_ID) != 0)
+      strlcpy(hide, wuji_apple_id_vmm_hide, sizeof hide);
+  }
   hide[sizeof hide - 1] = 0;
   const uint32_t reg = &native_aes_registered ? __atomic_load_n(&native_aes_registered, __ATOMIC_RELAXED) : 0;
   const uint32_t hits = &native_vmm_hide_hits ? __atomic_load_n(&native_vmm_hide_hits, __ATOMIC_RELAXED) : 0;

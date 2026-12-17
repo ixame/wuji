@@ -256,6 +256,10 @@ roots = [
   "com.apple.driver.AppleARMWatchdogTimer",
   "com.apple.driver.AppleAudioClockLibs",
   "com.apple.driver.AppleEffaceableStorage",
+  # F1 Apple ID research: the original 24A446 FairPlayIOKit kext, so adid and
+  # fairplayd.A2 can reach the official SoftwareAES 0x899 path after F2/F3.
+  # This does not decrypt App Store code and is not the default daemon policy.
+  "com.apple.driver.FairPlayIOKit",
   "com.apple.driver.AppleIISController",
   "com.apple.driver.AppleM2ScalerCSCDriver",
   "com.apple.driver.AppleMobileFileIntegrity",

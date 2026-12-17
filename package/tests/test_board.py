@@ -49,8 +49,16 @@ class Board(unittest.TestCase):
         roots = p['roots']
         self.assertEqual(len(roots), len(set(roots)))
         self.assertNotIn('com.apple.filesystems.tmpfs', roots)
+        self.assertIn('com.apple.driver.FairPlayIOKit', roots)
         for name in ('AppleUSBXDCI','IOGPUFamily','IOHIDFamily','IOAudio2Family'):
             self.assertIn(name, [r.split('.')[-1] for r in roots])
+
+    def test_apple_id_f1_is_off_by_default(self):
+        self.assertFalse(int(FLAGS['wuji-f'], 0) & 0x10000000)
+        patch = (ROOT/'patches/xnu-12377/0059-wuji-backboardd-physical-backlight.patch').read_text()
+        for text in ('vmm-hide', 'WUJI_F_APPLE_ID', 'backboardd,adid,fairplayd,fairplaydeviceidentityd,akd'):
+            self.assertIn(text, patch)
+        self.assertIn('#define WUJI_F_APPLE_ID 0x10000000u', (ROOT/'package/WujiAppleId.h').read_text())
 
     def test_patch_series(self):
         seen = set()

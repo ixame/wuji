@@ -4,6 +4,7 @@
 # installd still requires an application-identifier entitlement; IPAs without one are re-signed ad hoc
 # with their existing entitlements plus application-identifier = WUJI000000.<bundle id>.
 # Usage: scripts/wuji-install-ipa.sh <app.ipa>
+# Optional: WUJI_UDID=<udid> targets that device with ideviceinstaller -u.
 set -euo pipefail
 IPA=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 command -v ideviceinstaller >/dev/null || { echo "brew install ideviceinstaller"; exit 1; }
@@ -23,4 +24,6 @@ if ! /usr/libexec/PlistBuddy -c 'Print :application-identifier' ent.plist >/dev/
   codesign -f -s - --entitlements ent.plist "$APP"
   rm -f "$W/out.ipa"; zip -qr "$W/out.ipa" Payload; IPA="$W/out.ipa"
 fi
-ideviceinstaller install "$IPA"
+IDEVICE_OPTS=()
+[ -n "${WUJI_UDID:-}" ] && IDEVICE_OPTS=(-u "$WUJI_UDID")
+ideviceinstaller "${IDEVICE_OPTS[@]}" install "$IPA"

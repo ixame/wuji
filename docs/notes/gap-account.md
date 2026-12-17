@@ -1,5 +1,10 @@
 # Gap deep dive: Apple account, iCloud, App Store, activation (wuji, iPadOS 27.0.1 24A446)
 
+> 2026-12-17 follow-up: [apple-id-login-feasibility.md](apple-id-login-feasibility.md) rechecks the account path
+> against ios-hyper f43bf47 and the current wuji `main`. Where this older survey conflicts with it (Wi-Fi is now
+> usable from Settings; the command line is at 991/1000 bytes), the follow-up is the current state. This older
+> survey remains the broader account/iCloud/App Store gap inventory; neither document implements login.
+
 Scope rules applied: read-only survey; no real Apple device identity (serial, IMEI, ECID, UDID, MLB) is forged, reused or proposed; no password is handled (the user types their own in Settings); Apple binaries never enter git. Sources were read at UniXNU 46e7331 (2026-12-12, fetched; no newer commits) and UniXNU-sheng 639d6a0 (2026-12-12), plus aston b8832d7, pudding 6571dfc, data-a-live d2c7089, myron-device.
 
 ## 1. What the official project does, component by component

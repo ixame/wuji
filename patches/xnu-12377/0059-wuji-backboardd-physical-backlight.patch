@@ -1,37 +1,132 @@
-wuji: kern.hv_vmm_present answers 0 to backboardd alone with boot-arg wuji-vmm-hide=1, so that CoreBrightness takes the physical
-backlight control instead of VMBLControl (which drops every brightness request on iPadOS 27). UniXNU-sheng gets the same through
-AppSync's BacklightMode.m (initBLControl: mode 1 instead of 3); wuji's payload has no AppSync. apfs-90: backboardd read every property
-of the brightness service and never set one.
+wuji: kern.hv_vmm_present backboardd switch, extended to the official per-process vmm-hide filter for the Apple ID
+daemons. The original switch (boot-arg wuji-vmm-hide=1, backboardd alone) fixed CoreBrightness taking VMBLControl,
+which drops every brightness request on iPadOS 27 (apfs-90). The filter follows UniXNU macOS 27.3's
+macos-vmm-present-proc-filter.patch: userspace reads kern.hv_vmm_present through sysctl_vmm_present(), while AMFI
+reads /defaults/vmm-present directly; hiding the VMM only from named daemons lets adid, fairplayd,
+fairplaydeviceidentityd and akd take their physical-device paths without changing AMFI or other processes.
+
+The command line has only 9 free bytes and wuji-f is full. wuji-f 0x10000000 (package/WujiAppleId.h, reclaimed from the
+unused microphone reservation) selects a built-in list only when the command line has no vmm-hide= argument:
+backboardd,adid,fairplayd,fairplaydeviceidentityd,akd. It does not re-enable the daemons; lite=1 still disables
+adid and fairplayd.A2. F1 therefore adds no daemon to the boot. The old wuji-vmm-hide=1 behaviour stays for boots
+without either switch. The official vmm-hide= list is parsed first and overrides the built-in list when supplied.
 
 diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
---- a/bsd/kern/hvg_sysctl.c
-+++ b/bsd/kern/hvg_sysctl.c
-@@ -30,6 +30,9 @@
+--- a/bsd/kern/hvg_sysctl.c	2026-12-17 21:41:58
++++ b/bsd/kern/hvg_sysctl.c	2026-12-17 21:43:03
+@@ -26,9 +26,11 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <sys/proc.h>
+ #include <sys/sysctl.h>
  #include <libkern/libkern.h>
  #include <kern/hvg_hypercall.h>
- #include <stdbool.h>
-+#include <sys/param.h>
-+#include <sys/proc.h>
 +#include <pexpert/pexpert.h>
+ #include <stdbool.h>
  
  /* Translate hypercall error code to syscall error code */
+@@ -132,6 +134,35 @@
+ 	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
+ }
+ 
++extern const char *proc_best_name(proc_t p);
++volatile uint32_t native_vmm_hide_hits = 0;
++
++#define WUJI_F_APPLE_ID 0x10000000u	/* keep in sync with package/WujiAppleId.h */
++static const char wuji_apple_id_vmm_hide[]
++    __attribute__((section("__DATA_CONST,__const"))) = "backboardd,adid,fairplayd,fairplaydeviceidentityd,akd";
++
++static bool
++native_vmm_present_hidden_in_list(const char *list, const char *pname)
++{
++	if (list == NULL || pname == NULL || pname[0] == '\0' ||
++	    list[0] == '\0' || strcmp(list, "0") == 0 || strcmp(list, "none") == 0) {
++		return false;
++	}
++	size_t plen = strlen(pname);
++	for (const char *item = list; *item != '\0';) {
++		const char *comma = strchr(item, ',');
++		size_t len = comma != NULL ? (size_t)(comma - item) : strlen(item);
++		if (len == plen && strncmp(item, pname, len) == 0) {
++			return true;
++		}
++		if (comma == NULL) {
++			break;
++		}
++		item = comma + 1;
++	}
++	return false;
++}
++
  static int
-@@ -147,6 +150,20 @@
+ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+     __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+@@ -147,6 +178,69 @@
  #endif
  
  	vmm_present = !!vmm_present;
-+	/*
-+	 * wuji: the board sets /defaults vmm-present for AMFI, so MobileGestalt answers IsVirtualDevice, and iPadOS 27 CoreBrightness
-+	 * in backboardd then takes VMBLControl, which drops every brightness request (UniXNU docs/drivers/sheng-backlight.md; sheng
-+	 * changes backboardd's initBLControl: through AppSync's BacklightMode.m, which wuji's payload does not have). With boot-arg
-+	 * wuji-vmm-hide=1 backboardd alone reads 0 here; every other process keeps the answer.
-+	 */
-+	if (vmm_present) {
-+		uint32_t hide = 0;
-+		char name[MAXCOMLEN + 1];
-+		proc_selfname(name, sizeof(name));
-+		if (PE_parse_boot_argn("wuji-vmm-hide", &hide, sizeof(hide)) && hide == 1 && !strcmp(name, "backboardd")) {
++	if (vmm_present != 0 && req != NULL && req->p != NULL) {
++		static char vmm_hide[256];
++		static int vmm_hide_state; /* 0 unread, 1 reading, 2 absent, 3 present */
++		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
++		const char *active_list = NULL;
++		const char *pname = proc_best_name(req->p);
++		char fallback[256];
++		if (state < 2) {
++			int expected = 0;
++			if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
++			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				bool has_arg = PE_parse_boot_arg_str("vmm-hide", vmm_hide, sizeof(vmm_hide));
++				if (!has_arg) {
++					uint32_t wuji_flags = 0;
++					if (PE_parse_boot_argn("wuji-f", &wuji_flags, sizeof(wuji_flags)) &&
++					    (wuji_flags & WUJI_F_APPLE_ID) != 0) {
++						memcpy(vmm_hide, wuji_apple_id_vmm_hide, sizeof(wuji_apple_id_vmm_hide));
++						has_arg = true;
++					}
++				}
++				vmm_hide[sizeof(vmm_hide) - 1] = '\0';
++				state = has_arg ? 3 : 2;
++				__atomic_store_n(&vmm_hide_state, state, __ATOMIC_RELEASE);
++			} else if (expected < 2) {
++				bool has_arg = PE_parse_boot_arg_str("vmm-hide", fallback, sizeof(fallback));
++				if (!has_arg) {
++					uint32_t wuji_flags = 0;
++					if (PE_parse_boot_argn("wuji-f", &wuji_flags, sizeof(wuji_flags)) &&
++					    (wuji_flags & WUJI_F_APPLE_ID) != 0) {
++						memcpy(fallback, wuji_apple_id_vmm_hide, sizeof(wuji_apple_id_vmm_hide));
++						has_arg = true;
++					}
++				}
++				if (has_arg) {
++					fallback[sizeof(fallback) - 1] = '\0';
++					active_list = fallback;
++				}
++			} else {
++				state = expected;
++			}
++		}
++		if (state == 3) {
++			active_list = vmm_hide;
++		}
++		if (active_list != NULL &&
++		    native_vmm_present_hidden_in_list(active_list, pname)) {
 +			vmm_present = 0;
++			__atomic_fetch_add(&native_vmm_hide_hits, 1, __ATOMIC_RELAXED);
++		}
++		/*
++		 * Existing wuji switch, kept for boots without the vmm-hide argument or
++		 * WUJI_F_APPLE_ID: backboardd alone reads 0 so CoreBrightness takes the
++		 * physical backlight control rather than VMBLControl.
++		 */
++		if (vmm_present != 0 && pname != NULL) {
++			uint32_t hide = 0;
++			if (PE_parse_boot_argn("wuji-vmm-hide", &hide, sizeof(hide)) && hide == 1 &&
++			    !strcmp(pname, "backboardd")) {
++				vmm_present = 0;
++				__atomic_fetch_add(&native_vmm_hide_hits, 1, __ATOMIC_RELAXED);
++			}
 +		}
 +	}
  	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
