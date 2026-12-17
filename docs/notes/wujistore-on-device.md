@@ -53,7 +53,8 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
    该 IPA 的 `application-identifier` 是 `WUJI000000.com.wuji.wujistore`。
    `wujistored` 另有 `GET /api/open?bundle=com.wuji.wujistore`（或 POST），调用
    `/usr/libexec/wuji-appopen`（`LSApplicationWorkspace openApplicationWithBundleID:`）
-   把 app 带到前台；这也可用于 Mac 侧通过 `iproxy 18098:8099` 做无 USB DDI 的验证。
+   把 app 带到前台（仅设备已解锁时；锁屏时 SpringBoard 回 `RequestDenied / Locked`）。
+   这也可用于 Mac 侧通过 `iproxy 18098:8099` 做无 USB DDI 的验证。
 4. 主屏打开 **Wuji Store**。也可以回到 Safari 打开 `http://127.0.0.1:8099/`
    作为备用。
 5. 输入与 Mac App Store 属于**同一个 Apple ID/enrollment** 的账号、密码、2FA。
@@ -121,8 +122,17 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
   或网络监听。不要把 8099 暴露出去。
 - 第一次启动已验证到 launchd：日志显示 xpcproxy 拒绝旧 `/private/var` 路径，随后改
   为 `/usr/libexec`。
-- AppSync-only（`0x25aa01fe`）镜像已在设备启动：`/api/status` 和
-  `/api/storefront` 返回 200，`ideviceinstaller` 成功安装 `com.wuji.wujistore`。
-  launchd 的 `/usr/libexec/wujistored`、socket、storepages UI 的打开、登录/GET 尚待
-  最后一轮设备检查；`idevicedebug`/截图需要 DeveloperDiskImage，而 wuji 的只读
-  `/System` 使 DDI 挂载失败，所以改用 `/api/open` + app 自身 stderr 日志验证。
+- 2026-12-18 03:14 设备结果（`images/wujistore-final/boot.img`, sha256
+  `db60b31046f5238b8526ba7c80f68b5fe33108b19347b5aa3cb1df91653a6e11`）：
+  `/api/status`、`/api/storefront` 返回 200；`ideviceinstaller upgrade` 成功安装并保留
+  `com.wuji.wujistore`；打开后 `idevicesyslog pidlist` 显示 `WujiStore` 为 370，统一
+  日志有 WujiStore 进程、`127.0.0.1:8099` 和 Apple RSS/lookup 的连接，用户触点也进入
+  WujiStore；进程保持运行。storepages UI 本身（Today/Games/Apps/Search）已跑起来。
+- 这版 storepages 的 app 在 `HomeScreen`/解锁后从图标打开即可（上方 `/api/open` 是
+  可选辅助）；安装 IPA 和打开过程已验证，但 **Apple ID 登录/2FA、`download → setup →
+  decrypt → install` 还没有用真实账号验证**，这是当前唯一未完成的端到端步骤。
+- `idevicedebug`/`idevicescreenshot` 需要 DeveloperDiskImage，而 wuji 的只读 `/System`
+  使 DDI 挂载失败（`Failed to create mount path /System/Developer: Read-only file
+  system`）；因此验证用了设备内 `iproxy`、安装/进程序列、`idevicesyslog` 和 app 自身
+  的 `storepages`/CoreUI 日志。App 没有资产目录（`Assets.car` 缺失）时 CoreUI 记 fault，
+  但 UI 继续运行。

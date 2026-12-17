@@ -54,7 +54,7 @@ src = src.replace(old, new)
 # Also put the storepages log on stderr: idevicedebug run shows it on the host
 # while the LaunchDaemon/serial capture cannot see the app's /dev/console writes.
 old = '(void)write(fd, c, strlen(c));'
-new = '(void)write(fd, c, strlen(c));\n\t\tfprintf(stderr, "%s", c);'
+new = '(void)write(fd, c, strlen(c));\n\t\tNSLog(@"[WujiStore] %@", s);\n\t\tfprintf(stderr, "%s", c);'
 assert src.count(old) == 1, 'storepages say write changed upstream'
 src = src.replace(old, new)
 Path(sys.argv[2]).write_text(src)

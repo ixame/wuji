@@ -13,6 +13,7 @@
 		return;
 	}
 	self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+	NSLog(@"[WujiStore] scene connected");
 	UIViewController *root = [UIViewController new];
 	root.view.backgroundColor = UIColor.systemBackgroundColor;
 	self.window.rootViewController = root;
