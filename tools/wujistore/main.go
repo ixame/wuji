@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -18,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -37,7 +39,7 @@ const maxOutput = 12000
 var bundleID = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 type config struct {
-	root, payload, enrollment, ipatool, unfairplay, appinst, model, home string
+	root, payload, enrollment, ipatool, unfairplay, appinst, model, home, socket string
 }
 
 func envOr(name, fallback string) string {
@@ -58,6 +60,7 @@ func loadConfig() config {
 		appinst:    envOr("WUJI_APPINST", "/usr/libexec/unixnu-appinst"),
 		model:      envOr("WUJI_STORE_MODEL", filepath.Join(root, "model")),
 		home:       envOr("WUJI_STORE_HOME", filepath.Join(root, "home")),
+		socket:     envOr("WUJI_INSTALLER_SOCKET", "/var/run/com.ioshyper.installerd.sock"),
 	}
 }
 
@@ -196,7 +199,18 @@ func (s *store) command(timeout time.Duration, stdin string, name string, args .
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = append(os.Environ(), "HOME="+s.cfg.home, "TMPDIR="+filepath.Join(s.cfg.root, "tmp"))
+	env := os.Environ()
+	for key, value := range map[string]string{"HOME": s.cfg.home, "TMPDIR": filepath.Join(s.cfg.root, "tmp")} {
+		prefix := key + "="
+		out := make([]string, 0, len(env)+1)
+		for _, entry := range env {
+			if !strings.HasPrefix(entry, prefix) {
+				out = append(out, entry)
+			}
+		}
+		env = append(out, prefix+value)
+	}
+	cmd.Env = env
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -237,6 +251,243 @@ func (s *store) status() status {
 
 func (s *store) apiStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.status())
+}
+
+func oneLine(value string) string {
+	value = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(value, "\r", " "), "\n", " "))
+	if len(value) > 500 {
+		value = value[:500]
+	}
+	return value
+}
+
+func looksNotSignedIn(output string) bool {
+	value := strings.ToLower(output)
+	for _, text := range []string{"not logged in", "login required", "auth login", "failed to read account",
+		"failed to get account", "item not found", "password token", "unauthorized"} {
+		if strings.Contains(value, text) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *store) ipatoolAccount() map[string]any {
+	out, err := s.command(30*time.Second, "", s.cfg.ipatool, "auth", "info", "--format", "json", "--non-interactive")
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(out, "\n") {
+		var value map[string]any
+		if json.Unmarshal([]byte(line), &value) != nil {
+			continue
+		}
+		if text, _ := value["email"].(string); text != "" {
+			return value
+		}
+	}
+	return nil
+}
+
+func (s *store) accountFromIPATool() (email, name string) {
+	value := s.ipatoolAccount()
+	if value == nil {
+		return "", ""
+	}
+	email, _ = value["email"].(string)
+	name, _ = value["name"].(string)
+	return email, name
+}
+
+func (s *store) apiStorefront(w http.ResponseWriter, r *http.Request) {
+	country := ""
+	if value := s.ipatoolAccount(); value != nil {
+		if storefront, _ := value["storeFront"].(string); storefront != "" {
+			if at := strings.IndexByte(storefront, '-'); at >= 0 {
+				storefront = storefront[:at]
+			}
+			country = storefrontCountries[storefront]
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"country": country})
+}
+
+/* installerConn speaks ios-hyper's installerd socket protocol:
+ *   ACCOUNT -> name NAME / done EMAIL or error needlogin
+ *   LOGIN base64("EMAIL\nPASSWORD\n[CODE]") -> done EMAIL | need2fa | error TEXT
+ *   GET BUNDLEID SIZE -> progress N TEXT ... / done BUNDLEID | error TEXT
+ *   INSTALL /path.ipa -> progress N TEXT ... / done BUNDLEID | error TEXT
+ * storepages.m is the client. */
+func (s *store) installerConn(c net.Conn) {
+	defer c.Close()
+	scanner := bufio.NewScanner(c)
+	scanner.Buffer(make([]byte, 512), 1<<20)
+	if !scanner.Scan() {
+		return
+	}
+	line := strings.TrimRight(scanner.Text(), "\r")
+	write := func(format string, args ...any) { _, _ = fmt.Fprintf(c, format+"\n", args...) }
+	switch {
+	case line == "ACCOUNT":
+		email, name := s.accountFromIPATool()
+		if email == "" {
+			write("error needlogin")
+			return
+		}
+		if name != "" {
+			write("name %s", oneLine(name))
+		}
+		write("done %s", oneLine(email))
+	case strings.HasPrefix(line, "LOGIN "):
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(line[6:]))
+		if err != nil {
+			write("error Bad sign-in request")
+			return
+		}
+		parts := strings.Split(string(raw), "\n")
+		email, password, code := "", "", ""
+		if len(parts) > 0 {
+			email = strings.TrimSpace(parts[0])
+		}
+		if len(parts) > 1 {
+			password = strings.TrimRight(parts[1], "\r")
+		}
+		if len(parts) > 2 {
+			code = strings.TrimSpace(parts[2])
+		}
+		if email == "" || password == "" {
+			write("error Both the Apple ID and its password are needed")
+			return
+		}
+		args := []string{"auth", "login", "--email", email, "--password-stdin", "--non-interactive", "--format", "json"}
+		if code != "" {
+			args = append(args, "--auth-code", code)
+		}
+		out, loginErr := s.command(180*time.Second, password+"\n", s.cfg.ipatool, args...)
+		lower := strings.ToLower(out)
+		asksCode := strings.Contains(lower, "2fa code is required") || strings.Contains(lower, "auth-code")
+		if loginErr == nil && !asksCode {
+			s.mu.Lock()
+			s.loggedIn = true
+			s.mu.Unlock()
+			write("done %s", oneLine(email))
+			return
+		}
+		out = strings.ReplaceAll(out, password, "***")
+		if asksCode && code == "" {
+			write("need2fa")
+			return
+		}
+		write("error %s", oneLine(out))
+	case strings.HasPrefix(line, "GET "):
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !bundleID.MatchString(fields[1]) {
+			write("error Bad bundle identifier")
+			return
+		}
+		s.installerGet(c, fields[1])
+	case strings.HasPrefix(line, "INSTALL "):
+		path := strings.TrimSpace(line[8:])
+		if path == "" {
+			write("error Bad INSTALL request")
+			return
+		}
+		write("progress 10 Installing")
+		if out, err := s.command(10*time.Minute, "", s.cfg.appinst, path); err != nil {
+			write("error %s", oneLine(err.Error()+" "+out))
+			return
+		}
+		write("done")
+	default:
+		write("error Unknown request")
+	}
+}
+
+func (s *store) installerGet(c net.Conn, bid string) {
+	write := func(format string, args ...any) { _, _ = fmt.Fprintf(c, format+"\n", args...) }
+	if email, _ := s.accountFromIPATool(); email == "" {
+		write("error needlogin")
+		return
+	}
+	work := filepath.Join(s.cfg.root, "work", bid)
+	_ = os.RemoveAll(work)
+	if err := os.MkdirAll(work, 0o700); err != nil {
+		write("error %s", oneLine(err.Error()))
+		return
+	}
+	enc := filepath.Join(work, "encrypted.ipa")
+	dec := filepath.Join(work, "decrypted.ipa")
+	write("progress 1 Downloading")
+	out, err := s.command(20*time.Minute, "", s.cfg.ipatool, "download", "--bundle-identifier", bid,
+		"--platform", "ipad", "--purchase", "--non-interactive", "--format", "json", "--output", enc)
+	if err != nil {
+		if looksNotSignedIn(out) {
+			write("error needlogin")
+		} else {
+			write("error %s", oneLine(out))
+		}
+		return
+	}
+	if info, err := os.Stat(enc); err != nil || info.Size() == 0 {
+		write("error ipatool produced no IPA")
+		return
+	}
+	write("progress 57 Setting up decryption")
+	entries, err := os.ReadDir(s.cfg.model)
+	if err != nil {
+		write("error %s", oneLine(err.Error()))
+		return
+	}
+	if len(entries) == 0 {
+		if out, err = s.command(10*time.Minute, "", s.cfg.unfairplay, "setup", "--enrollment",
+			s.cfg.enrollment, "--ipa", enc, "--model-dir", s.cfg.model); err != nil {
+			write("error unfairplay setup: %s", oneLine(out))
+			return
+		}
+	}
+	write("progress 60 Decrypting")
+	report := filepath.Join(work, "unfairplay-report.json")
+	if out, err = s.command(10*time.Minute, "", s.cfg.unfairplay, "decrypt", "--input", enc,
+		"--output", dec, "--report", report, "--model", s.cfg.model, "--force"); err != nil {
+		write("error unfairplay decrypt: %s", oneLine(out))
+		return
+	}
+	if info, err := os.Stat(dec); err != nil || info.Size() == 0 {
+		write("error unfairplay produced no decrypted IPA")
+		return
+	}
+	write("progress 75 Installing")
+	if out, err = s.command(10*time.Minute, "", s.cfg.appinst, dec); err != nil {
+		write("error install: %s", oneLine(out))
+		return
+	}
+	_ = os.Remove(enc)
+	_ = os.Remove(dec)
+	write("done %s", bid)
+}
+
+func (s *store) serveInstaller() {
+	socket := s.cfg.socket
+	_ = os.Remove(socket)
+	if err := os.MkdirAll(filepath.Dir(socket), 0o755); err != nil {
+		log.Printf("wujistored: installer socket dir: %v", err)
+		return
+	}
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		log.Printf("wujistored: installer socket: %v", err)
+		return
+	}
+	_ = os.Chmod(socket, 0o666)
+	log.Printf("wujistored installer socket %s", socket)
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			log.Printf("wujistored: installer accept: %v", err)
+			return
+		}
+		go s.installerConn(conn)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, code int, value any) {
@@ -509,6 +760,7 @@ async function poll(){
   }catch(e){ timer=setTimeout(poll,2000); }
 }
 $('code').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();loginForm.requestSubmit();}});
+poll();
 </script>`
 
 func (s *store) index(w http.ResponseWriter, r *http.Request) {
@@ -524,10 +776,11 @@ func (s *store) index(w http.ResponseWriter, r *http.Request) {
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	cfg := loadConfig()
+	s := &store{cfg: cfg}
 	if err := preparePrivateState(cfg); err != nil {
 		log.Printf("wujistored: %v", err)
+		s.step, s.message = "error", "startup: "+err.Error()
 	}
-	s := &store{cfg: cfg}
 	if _, err := s.command(20*time.Second, "", cfg.ipatool, "--non-interactive", "auth", "info"); err == nil {
 		s.loggedIn = true
 	}
@@ -536,8 +789,10 @@ func main() {
 	mux.HandleFunc("/api/login", s.apiLogin)
 	mux.HandleFunc("/api/install", s.apiInstall)
 	mux.HandleFunc("/api/status", s.apiStatus)
+	mux.HandleFunc("/api/storefront", s.apiStorefront)
 	addr := envOr("WUJI_STORE_ADDR", "127.0.0.1:8099")
 	log.Printf("wujistored listening on %s", addr)
+	go s.serveInstaller()
 	server := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)

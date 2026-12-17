@@ -34,7 +34,7 @@ audio = load('stage_audio_runtime', root / 'scripts/stage-audio-runtime.py')
 
 JOB_LABEL = 'org.unixnu.wujistore'
 JOB_PLIST = JOB_LABEL + '.plist'
-EXEC = '/private/var/ngpu/appstore/wujistored'
+EXEC = '/usr/libexec/wujistored'
 
 
 def main():
@@ -50,15 +50,22 @@ def main():
     work = (args.work or out.parent / 'wujistore-stage').resolve()
     shutil.rmtree(work, ignore_errors=True)
     (work / 'appstore').mkdir(parents=True)
+    (work / 'appsync-libexec').mkdir()
     (work / 'daemons').mkdir()
     (work / 'xpc').mkdir()
     (work / 'signed-addon').mkdir()
 
-    for name in ('ipatool', 'unfairplay', 'wujistored'):
+    for name in ('ipatool', 'unfairplay'):
         src = tools / name
         if not src.is_file():
             raise SystemExit(f'missing signed tool: {src}')
         shutil.copy2(src, work / 'appstore' / name)
+    src = tools / 'wujistored'
+    if not src.is_file():
+        raise SystemExit(f'missing signed tool: {src}')
+    # xpcproxy's system policy denies process-exec under /private/var. The
+    # AppSync runtime's /usr/libexec overlay is an allowed execution path.
+    shutil.copy2(src, work / 'appsync-libexec' / 'wujistored')
 
     job = dict(
         Label=JOB_LABEL,
@@ -84,7 +91,8 @@ def main():
 
     candidate = work / 'new-addon.bin'
     runtime.script('addon-add-dir.py', addon / 'gpuaddon.bin', candidate,
-                   'appstore', work / 'appstore', 'daemons', work / 'daemons', 'xpc', work / 'xpc')
+                   'appstore', work / 'appstore', 'appsync/libexec', work / 'appsync-libexec',
+                   'daemons', work / 'daemons', 'xpc', work / 'xpc')
     if os.path.getsize(candidate) > 64 * 1024 * 1024:
         raise SystemExit(f'addon exceeds the 64 MiB cap: {os.path.getsize(candidate)} bytes')
     system_executables = {}

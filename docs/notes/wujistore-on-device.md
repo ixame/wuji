@@ -1,0 +1,118 @@
+# Wuji Store：设备内 Apple ID 登录与 App Store 下载/安装
+
+2026-12-18。这条路径不依赖 Mac 上的 `ipatool` 或 `unfairplay`：平板启动后，
+在设备上打开 Wuji Store（或 Safari 打开 `http://127.0.0.1:8099/`），输入 Apple ID、
+密码和 2FA，然后像 App Store 一样浏览、获取，下载、解密和 AppSync 安装都在设备内完成。
+
+它移植的是 ios-hyper 的 `storepages.m` 界面和 `installerd.m` 的 socket/GET 链路：
+`ipatool` 登录/下载 → `unfairplay` → wuji 的 `unixnu-appinst`。`storepages.m` 从
+ios-hyper 的 `2f6edc0` 直接编译（它自己已能呈现原生五标签 UITabBarController，不再
+需要注入真实 App Store）。只改了构造函数里的进程名和 storefront 国家来源。
+
+## 组成
+
+| 部分 | 位置 |
+| --- | --- |
+| 常驻服务 + HTTP 备用页 | `tools/wujistore/main.go` → `/usr/libexec/wujistored`（AppSync overlay） |
+| App Store 界面 | `tools/wujistore-app/` → `WujiStore.app`（`storepages.m`，由 Mac 侧 `ideviceinstaller` 安装一次） |
+| iOS `ipatool` | `/private/var/ngpu/appstore/ipatool` |
+| iOS `unfairplay` | `/private/var/ngpu/appstore/unfairplay` |
+| LaunchDaemon | `org.unixnu.wujistore`，加入现有的签名 `xpc/launchd.plist` |
+| 私有状态 | `/var/mobile/Library/WujiStore/`（mode 700；enrollment 600，model 700） |
+| addon 打包 | `scripts/stage-wujistore-runtime.py` |
+
+`wujistored` 监听 `127.0.0.1:8099`，并创建
+`/var/run/com.ioshyper.installerd.sock`（mode 0666）供 app 使用。socket 协议是
+ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`、
+`INSTALL path` 子集；回 `progress N text`、`done ...`、`error ...`。HTTP 页面保留作
+无 app 时的备用入口，有三个动作：
+
+1. `ipatool --non-interactive auth login --email ... --password-stdin [--auth-code ...]`。
+   密码只走标准输入；服务不把请求体或密码写日志。需要 2FA 时，页面要求再次提交
+   密码和验证码（服务不跨请求保存密码）。
+2. `ipatool download --bundle-identifier ID --platform ipad --purchase --output ...`。
+   只有免费或同一账号已购买的应用可用；不处理付费购买。
+3. 首次下载用 `unfairplay setup --enrollment ... --ipa ... --model-dir ...` 生成模型；
+   再 `unfairplay decrypt ... --model ...`，最后 `/usr/libexec/unixnu-appinst <ipa>`。
+
+## 启动与使用
+
+1. RAM 启动 `images/wujistore-final/boot.img`（不刷分区）。
+   镜像的 `wuji-f=0x35aa01fe`：当前默认 `0x5aa01fe`（传感器 0x40 等）+ F1/F2/F3 `0x10000000` +
+   AppSync `0x20000000`。其中 AppSync 的 `/usr/libexec` overlay 提供
+   `unixnu-appinst`，F2/F3 的解禁本身不是 wujistore 的必需条件，但保留方便对照。
+2. 在设备上加入 Wi-Fi（当前 Wi-Fi 密码/关联需要人工操作）。
+3. Mac 侧安装一次商店 app：
+
+   ```sh
+   cd /Users/huhu/code/unixnu/wuji
+   scripts/wuji-install-ipa.sh ../build-state/wujistore-app/WujiStore.ipa
+   ```
+
+   该 IPA 的 `application-identifier` 是 `WUJI000000.com.wuji.wujistore`。
+4. 主屏打开 **Wuji Store**。也可以回到 Safari 打开 `http://127.0.0.1:8099/`
+   作为备用。
+5. 输入与 Mac App Store 属于**同一个 Apple ID/enrollment** 的账号、密码、2FA。
+   ipatool 自己的 keychain item 会保存登录状态（不是系统设置里的 Apple ID）。
+6. 在 Wuji Store 的 Today/Games/Apps/Search 里浏览并点 GET，等待
+   `download → setup → decrypt → install` 完成；也可以直接输入 bundle ID。
+   装好后应用从主屏启动。
+
+`wujistored` 会把 `secrets/enrollment.snapshot` 用编译时 `-ldflags` 嵌入
+`wujistored` 二进制，运行时解到 `/var/mobile/Library/WujiStore/enrollment.snapshot`
+（600）。快照不进入 addon 的普通文件区、不进 git。
+
+## 构建链
+
+- **unfairplay**：`DrWhax/unfairplay @ ff1743a2983a81f4b4f6dcd0742786b92f4bc524`，
+ 应用 ios-hyper 的 `external/unfairplay/unfairplay-ff1743a.patch`（允许 `GOOS=ios`），
+  `GOOS=ios GOARCH=arm64 CGO_ENABLED=1` 构建，`codesign` ad-hoc。
+- **ipatool**：`majd/ipatool @ 3b02b4c55576562f2a55284cda9db9a4411d3067`，应用
+  ios-hyper 的 `external/ipatool/ipatool-3b02b4c.patch`；Unicorn 2.1.4 加
+  `tools/patches/unicorn-ios.patch`。为 Xcode 27.2 的 clang 额外做了两处本地兼容：
+  `int128.h` 的旧 `typedef Int128 __int128_t` 在 `__clang__` 下不再定义；给 Unicorn C
+  编译加 `-include sys/mman.h -DCONFIG_POSIX_MEMALIGN=1` 并安装 `pkg-config`。
+  iOS 签名 entitlement 来自上游 `resources/ios-entitlements.plist`，并加
+  `dynamic-codesigning=true`（ios-hyper 的构建也加这个供 Unicorn 使用）。
+- **wujistored**：`tools/wujistore` 纯 Go；iOS 构建：
+  `GOOS=ios GOARCH=arm64 CGO_ENABLED=1`。用
+  `-ldflags '-s -w -X main.enrollmentBlob=<base64(snapshot)>'` 嵌入本机快照。
+  二进制在 `build-state/ios-bin/wujistored`（私有测试构建，不进 git）。
+- **WujiStore.app**：`tools/wujistore-app/build.sh` 从
+  `refs/ios-hyper/components/store/storepages.m` 复制并改两处（可执行名
+  `WujiStore`；`kStoreCountry` 改读 `http://127.0.0.1:8099/api/storefront`，回退到
+  `NSUserDefaults` 的 `WujiStoreCountry` 再回退到设备 locale），加一个带场景的
+  `main.m`，链接 UIKit/Foundation/QuartzCore/CoreGraphics，ad-hoc 签名并打包 IPA。
+  输出 `build-state/wujistore-app/WujiStore.ipa`（约 123 KB）。
+- **addon**：
+
+  ```sh
+  python3 scripts/stage-wujistore-runtime.py ../addons/addon17m ../build-state/ios-bin ../addons/wujistore
+  ```
+
+  脚本将 `ipatool`/`unfairplay` 放进 `appstore/`，将 `wujistored` 放进
+  `appsync/libexec/`（挂到 `/usr/libexec`），在 launchd cache 中加入
+  `org.unixnu.wujistore`（指向 `/usr/libexec/wujistored`），保留其余 daemon，追加新
+  CDHash 到 owner trust。addon 为 62.5 MB（上限 64 MiB）。
+
+  第一版把 `wujistored` 放在 `/private/var/ngpu/appstore/`，启动时被 xpcproxy 的
+  system policy 拒绝 `process-exec*`；AppSync overlay 的 `/usr/libexec` 是 launchd
+  可执行的路径。
+
+`board.toml` 的 `payload.size_mib` 因此从 144 升到 176（payload 文件 153 MiB）。
+镜像需要带 AppSync；本镜像用 `0x35aa01fe`。
+
+## 已知边界
+
+- Wuji Store 的界面是 ios-hyper 的 `storepages.m`：Apple 公共 RSS 榜单 + iTunes lookup
+  + 搜索，不是 Apple 的私有 App Store 目录。Arcade 标签实际是第三方 repo 的 Sources。
+- storefront 国家优先取 ipatool 登录账号的 `storeFront`，经 `storefront.go` 的
+  ipatool 静态表转成两位国家码；没登录时回退 `WujiStoreCountry` 默认值/设备 locale。
+- 登录的是 ipatool 的 App Store 账号，不是 Settings 里的系统 Apple ID 登录。
+- 不依赖前面 F2/F3 的 `adid`/`fairplayd.A2` 放行，也不修复无 passcode 的
+  `akd`/`accountsd` keychain class 问题。
+- 需要设备能联网、系统时间正确，且快照与 ipatool 登录账号的 selector 一致。
+- 当前是 test 形态：本机 localhost、明文 HTTP（仅 127.0.0.1）、单任务队列；无远程
+  或网络监听。不要把 8099 暴露出去。
+- 第一次启动已验证到 launchd：日志显示 xpcproxy 拒绝旧 `/private/var` 路径，随后改
+  为 `/usr/libexec`；修正后的镜像和 storepages app 尚待在设备上端到端验证。

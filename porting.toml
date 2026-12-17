@@ -861,3 +861,44 @@ evidence = [
   { kind = "source", reference = "scripts/build-unfairplay-host.sh", result = "Reproducible pinned unfairplay host build." },
   { kind = "source", reference = "docs/notes/appstore-host-install.md", result = "Prerequisites, export command, run steps and failure points." },
 ]
+
+[[area]]
+id = "wujistore"
+status = "implemented"
+components = []
+paths = ["tools/wujistore/main.go", "tools/wujistore/storefront.go", "tools/wujistore-app", "scripts/stage-wujistore-runtime.py", "docs/notes/wujistore-on-device.md"]
+inputs = [
+  "ios-hyper storepages.m and installerd.m protocol at 2f6edc0; ios-hyper's ipatool/unfairplay iOS patches; the same-account Mac enrollment snapshot embedded privately in wujistored.",
+  "iOS arm64 ipatool (Unicorn 2.1.4 + upstream iOS patch + Xcode 27 compatibility), unfairplay ff1743a with the ios-hyper platform patch, and a Go iOS wujistored binary.",
+]
+configuration = [
+  "wujistored is an owner-signed LaunchDaemon (org.unixnu.wujistore) at /usr/libexec/wujistored, served from the AppSync /usr/libexec overlay; xpcproxy denies process-exec under /private/var.",
+  "wujistored replaces installerd's subset socket at /var/run/com.ioshyper.installerd.sock (ACCOUNT, LOGIN base64, GET BUNDLEID SIZE, INSTALL path; progress/done/error lines) and calls device-side ipatool -> unfairplay -> unixnu-appinst.",
+  "WujiStore.app is built from ios-hyper storepages.m as a standalone scene-based UIKit app; only getprogname and storefront country selection were adapted. It presents its own five-tab UITabBarController and uses the socket above.",
+  "The boot image uses wuji-f 0x35aa01fe (current default 0x5aa01fe + WUJI_F_APPLE_ID + WUJI_F_APPSYNC). payload.size_mib is 176 for the 62.5 MB addon; owner trust gains the three tool CDHashes and the re-signed launchd cache.",
+]
+procedure = [
+  "Build the three signed iOS tools into build-state/ios-bin, run scripts/stage-wujistore-runtime.py ../addons/addon17m ../build-state/ios-bin ../addons/wujistore, then package27.sh with WUJI_GPU_ADDON=addons/wujistore.",
+  "Build tools/wujistore-app/build.sh, RAM-boot images/wujistore-final/boot.img, connect Wi-Fi, install WujiStore.ipa with scripts/wuji-install-ipa.sh, and open Wuji Store (or Safari at http://127.0.0.1:8099/).",
+]
+findings = [
+  "The first smoke boot (wuji-f 0x35aa01ae, old main) failed at launchd with System Policy xpcproxy deny process-exec* /private/var/ngpu/appstore/wujistored; moving the daemon into the AppSync /usr/libexec overlay is required. The rest of that boot had no store-specific diagnostic.",
+  "Host fake-tool tests of the HTTP flow and the installerd socket protocol passed: 2FA retry, password never in argv/log, GET stages, and INSTALL. The iOS run has not yet been device-verified.",
+  "ios-hyper was updated from f43bf47 to 2f6edc0: 11 commits, but store/installer/apple-id code was unchanged. UniXNU local main is ahead 2 and behind 2 docs commits; left untouched.",
+]
+completion = [
+  "Open Wuji Store on wuji, sign in with a same-account Apple ID, browse/search, tap GET, and have the app appear and launch from the home screen.",
+]
+limits = [
+  "Wuji Store is ios-hyper's Apple public catalog/search UI, not Apple's private storefront. It needs the same-account enrollment snapshot on the device; the snapshot/model are private and never committed.",
+  "The app is installed once from the Mac (ideviceinstaller) because the addon has no app-auto-install step; the daemon and tools come from the boot addon.",
+  "No end-to-end device login/download/decryption/install has been observed yet.",
+]
+next_action = [
+  "Boot the rebuilt image, install WujiStore.ipa, verify the socket and app UI from the device, then run a free-app GET and inspect launchd / wujistored logs.",
+]
+evidence = [
+  { kind = "source", reference = "tools/wujistore/main.go", result = "HTTP fallback UI and installerd-compatible Unix socket backend." },
+  { kind = "source", reference = "tools/wujistore-app/build.sh", result = "Standalone build of ios-hyper storepages.m with the two adapter edits." },
+  { kind = "source", reference = "docs/notes/wujistore-on-device.md", result = "Architecture, build chain, first-boot failure and usage steps." },
+]

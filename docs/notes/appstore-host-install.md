@@ -1,5 +1,8 @@
 # App Store IPA 主机侧安装链路
 
+> 设备内版本（Safari 登录、设备内 ipatool/unfairplay/AppSync 安装）见
+> [wujistore-on-device.md](wujistore-on-device.md)。
+
 2026-12-18。这是 ios-hyper `installerd.m` 的 App Store GET 流程在 wuji 上的主机侧适配：
 Mac 负责下载和解密，wuji 只负责接收 AppSync 安装。它不植入 App Store 页面，也不运行
 ios-hyper 的 `sapd` / `installerd` / `inject_store` 注入层。
