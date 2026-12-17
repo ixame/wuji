@@ -512,6 +512,27 @@ func (s *store) serveInstaller() {
 	}
 }
 
+// The standalone WujiStore app is sandboxed and may not connect to the
+// LaunchDaemon's Unix socket under /var/run. Its installer protocol is
+// identical over loopback TCP, which its network-outbound allowance permits.
+func (s *store) serveInstallerTCP() {
+	addr := envOr("WUJI_STORE_IPC_ADDR", "127.0.0.1:8098")
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Printf("wujistored: installer TCP socket: %v", err)
+		return
+	}
+	log.Printf("wujistored installer TCP %s", addr)
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			log.Printf("wujistored: installer TCP accept: %v", err)
+			return
+		}
+		go s.installerConn(conn)
+	}
+}
+
 func writeJSON(w http.ResponseWriter, code int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -816,6 +837,7 @@ func main() {
 	addr := envOr("WUJI_STORE_ADDR", "127.0.0.1:8099")
 	log.Printf("wujistored listening on %s", addr)
 	go s.serveInstaller()
+	go s.serveInstallerTCP()
 	server := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)

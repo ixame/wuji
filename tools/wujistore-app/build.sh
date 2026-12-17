@@ -51,6 +51,19 @@ new = r'''static NSString *wuji_store_country(void)
 #define kStoreCountry wuji_store_country()'''
 assert src.count(old) == 1, 'storepages country line changed upstream'
 src = src.replace(old, new)
+# A standalone app is sandboxed and cannot connect to the LaunchDaemon's
+# /var/run Unix socket. Use the same newline protocol over loopback TCP.
+old = '''		int s = socket(AF_UNIX, SOCK_STREAM, 0);
+		struct sockaddr_un a = { 0 };
+		a.sun_family = AF_UNIX;
+		strlcpy(a.sun_path, INSTALLER_SOCKET, sizeof(a.sun_path));'''
+new = '''		int s = socket(AF_INET, SOCK_STREAM, 0);
+		struct sockaddr_in a = { 0 };
+		a.sin_family = AF_INET;
+		a.sin_port = htons(8098);
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);'''
+assert src.count(old) == 2, 'storepages installer socket blocks changed upstream'
+src = src.replace(old, new)
 # Also put the storepages log on stderr: idevicedebug run shows it on the host
 # while the LaunchDaemon/serial capture cannot see the app's /dev/console writes.
 old = '(void)write(fd, c, strlen(c));'
@@ -63,6 +76,7 @@ PY
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 CC=$(xcrun --sdk iphoneos --find clang)
 "$CC" -fobjc-arc -Os -target arm64-apple-ios15.0 -isysroot "$SDK" -include stdio.h \
+    -include netinet/in.h -include arpa/inet.h \
     -Wno-deprecated-declarations -Wno-unused-function \
     -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
     -o "$OUT/WujiStore.app/WujiStore" "$OUT/src/storepages.m" "$HERE/main.m"
