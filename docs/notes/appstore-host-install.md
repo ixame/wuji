@@ -19,6 +19,8 @@ scripts/wuji-install-ipa.sh -> ideviceinstaller -> wuji AppSync
   iPhone/iPad 应用，Mac 上已经存在 FairPlay enrollment。
 - wuji 使用带 AppSync 的镜像：`wuji-f` 要包含 `0x20000000`（AppSync）和
   `0x100`（XDCI/USB）。例如默认 `0x5aa01ae` 加上 AppSync 是 `0x25aa01ae`。
+  本机已构建一个同时启用 F1 和 AppSync 的测试镜像
+  `images/appstore-ready/boot.img`，`wuji-f=0x35aa01ae`。
 - 设备已和 Mac 配对：`idevicepair validate` 成功，`idevice_id -l` 能看到设备。
 - `ipatool`、`ideviceinstaller` 和 `unzip` 在 PATH；宿主还应有 `unfairplay`。
 - `secrets/enrollment.snapshot` 只属于这台 Mac/这个 enrollment，必须保持
@@ -67,6 +69,8 @@ scripts/wuji-appstore-install.sh com.example.bundle-id
 
 脚本依次：
 
+0. 未登录 `ipatool` 时先运行 `ipatool auth login`（会交互式地问 Apple ID 密码和 2FA，
+   本脚本不接收也不保存这些值）。
 1. 用 `ipatool download --bundle-identifier ID --platform ipad --purchase` 把加密 IPA
    下到 `build-state/appstore.*` 临时目录；只有 free 或账号已拥有的应用才会成功。
 2. 如果 `secrets/unfairplay-model` 为空，执行
@@ -99,7 +103,7 @@ WUJI_APPSTORE_LOCAL_IPA="$PWD/SomeApp.ipa" scripts/wuji-appstore-install.sh com.
 ## 故障点
 
 - `no Mac FairPlay enrollment snapshot`：还没有执行上面带 `sudo` 的导出命令。
-- `ipatool is not signed in`：运行 `ipatool auth login`。
+- `ipatool` 登录会被脚本自动拉起；如果半途退出，手动 `ipatool auth login` 后重试。
 - `unfairplay setup failed`：snapshot 与下载账号不是同一 enrollment，或该 IPA 的
   `SC_Info` 布局不受当前 unfairplay 版本支持。不要把不同账号/HW 的 snapshot 拼在一起。
 - 解密成功但安装失败：先确认镜像确实有 AppSync、USB XDCI 和已配对；查看
@@ -109,6 +113,12 @@ WUJI_APPSTORE_LOCAL_IPA="$PWD/SomeApp.ipa" scripts/wuji-appstore-install.sh com.
 
 ## 已验证 / 未验证
 
+- 最终测试镜像：`images/appstore-ready/boot.img`，sha256
+  `956bad28292e92d853422ba44eb730f12910a9d0db1b9fd89cbf2aad12d64e71`；
+  它由当前 `main` 的 156 补丁、44 项 prelink closure（含 `FairPlayIOKit`）、
+  addon17m（含 AppSync 运行层）构建，`wuji-f=0x35aa01ae`。
+- `scripts/wuji-appstore-install.sh` 在缺少 `ipatool` 登录时会自动执行
+  `ipatool auth login`（交互式输入密码和 2FA），然后继续下载。
 - 已在本机构建 `unfairplay` ff1743a、安装 `ipatool 2.8.1`。
 - `unfairplay doctor --ipa <现有 App Store IPA>` 能识别 SINF 和页许可；在 snapshot
   导出前，它正确报告 `native_state_accessible=false`。

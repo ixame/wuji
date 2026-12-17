@@ -819,6 +819,7 @@ procedure = [
 findings = [
   "unfairplay ff1743a built on the Mac; its doctor command recognized the SINF and page licenses of the existing Chrome/Edge/QQ App Store IPAs but reported native_state_accessible=false until the sudo export reads /private/var/db/fpsd.",
   "The Mac exported secrets/enrollment.snapshot (27.2 26B123, SIDB 629 bytes). Its SIDB has one user selector, but Chrome/Edge/QQ i4Tools IPAs have different selectors: setup fails with missing SIDB route tag user on all three. A matching-account IPA is still needed; an inter-account snapshot must not be mixed with these IPAs.",
+  "AppSync-ready F1 test image built from main with addon17m: images/appstore-ready/boot.img, wuji-f=0x35aa01ae (F1 0x10000000 + AppSync 0x20000000 + the default bits), sha256 956bad28292e92d853422ba44eb730f12910a9d0db1b9fd89cbf2aad12d64e71. It has the 44-entry prelink closure with FairPlayIOKit and the AppSync runtime membership; kernel.macho sha256 6f6d91ae62efd3896dc19f3f67b538e7b0f110df17c5cd2ad108ea2ab49ead08. It has not been booted yet.",
   "The host pipeline follows ios-hyper installerd's GET order exactly (download -> setup/decrypt -> install) without the ios-hyper kernel/userland injection. It is the host-side adaptation, not App Store UI.",
   "No matching ipatool login or device installation has succeeded yet; setup, decrypt and install remain untested end to end.",
 ]
@@ -831,7 +832,7 @@ limits = [
   "Only free or already owned apps are expected to download; paid purchase, account risk and app-specific runtime checks are not handled.",
 ]
 next_action = [
-  "User runs the sudo enrollment export in a terminal, then ipatool auth login; run scripts/wuji-appstore-install.sh with a free app and report the first setup/decrypt/install result.",
+  "RAM-boot images/appstore-ready/boot.img and pair over USB; run scripts/wuji-appstore-install.sh <bundle-id> with a free app (the script drives ipatool auth login), then report the first setup/decrypt/install result with a matching-account IPA.",
 ]
 evidence = [
   { kind = "source", reference = "scripts/wuji-appstore-install.sh", result = "Host download, model setup, decrypt and AppSync install orchestration." },

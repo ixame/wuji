@@ -59,12 +59,9 @@ fi
 chmod 600 "$ENROLLMENT" 2>/dev/null || true
 
 if [ -z "${WUJI_APPSTORE_LOCAL_IPA:-}" ] && ! "$IPATOOL" --non-interactive auth info >/dev/null 2>&1; then
-  cat >&2 <<'EOF'
-wuji-appstore-install: ipatool is not signed in.
-In a terminal run  ipatool auth login  (it prompts for the Apple ID password and 2FA itself),
-then rerun this script.
-EOF
-  exit 1
+  echo "== ipatool login (interactive; it prompts for the Apple ID password and 2FA itself)"
+  "$IPATOOL" auth login || die "ipatool auth login failed"
+  "$IPATOOL" --non-interactive auth info >/dev/null 2>&1 || die "ipatool is still not signed in"
 fi
 
 mkdir -p "$MODEL_DIR"
