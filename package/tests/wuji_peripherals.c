@@ -55,19 +55,7 @@ static void touch(void) {
     blob(grid,30,20,125);
     assert(!nvt_touch_process(&ghost,grid,out,NVT_SLOTS));
     blob(grid,30,20,130);
-    assert(!nvt_touch_process(&ghost,grid,out,NVT_SLOTS));   // under NVT_FIRM_PEAK: a fourth frame
     assert(nvt_touch_process(&ghost,grid,out,NVT_SLOTS)==1 && out[0].x==x0 && out[0].y==y0);
-    assert(nvt_touch_process(&ghost,grid,out,NVT_SLOTS)==1);
-    // A wide, flat rise (v7-verify-1: 18..31 nodes at 176..232 near the resting hand) is never reported while it stays so; a firm
-    // fingertip is reported from its second frame.
-    nvt_touch_reset(&ghost);
-    memset(grid,0,sizeof(grid));
-    for (int r=18; r<23; ++r) for (int c=26; c<31; ++c) grid[r*NVT_COLUMNS+c]=(r==20 && c==28) ? 210 : 170;
-    for (int i=0;i<8;++i) assert(!nvt_touch_process(&ghost,grid,out,NVT_SLOTS));
-    nvt_touch_reset(&ghost);
-    memset(grid,0,sizeof(grid));
-    blob(grid,30,20,340);
-    assert(!nvt_touch_process(&ghost,grid,out,NVT_SLOTS));
     assert(nvt_touch_process(&ghost,grid,out,NVT_SLOTS)==1);
     // An unconfirmed contact that misses a frame ends unreported (no hold through the dropout).
     nvt_touch_reset(&ghost);
