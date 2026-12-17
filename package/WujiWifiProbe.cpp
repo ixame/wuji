@@ -85,7 +85,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) __attribute__((weak_i
 namespace {
 constexpr unsigned kTextLines = 512, kNoteLines = 128, kLine = 112;
 constexpr uint32_t kPortDebug0 = 0x728;
-volatile uint32_t *gCfg, *gDbi;   // the endpoint's configuration window and the root port's DBI (WujiWifi.c's mappings)
+volatile uint32_t *gCfg, *gDbi, *gParf;   // the endpoint's configuration window and the root port's DBI (WujiWifi.c's mappings)
 
 // ---- Stage 6 (sheng): the WiFi module (Ath12kWifi) on this board. It does its own chip power-up, MHI boot, QRTR/QMI and driver start; the
 // board provides register access, configuration space, DMA memory from the endpoint's SMMU window, Data firmware files, a clock and a log.
@@ -559,8 +559,35 @@ void netStart() {
 // the WiFi thread, which otherwise sleeps: no polling while the link is quiet.
 constexpr uint32_t kMsiAddrLo = 0x820, kMsiAddrHi = 0x824, kMsiEnable0 = 0x828, kMsiMask0 = 0x82c, kMsiStatus0 = 0x830, kMsiSpi = 141;
 volatile uint32_t gMsiWake;
+// wuji: two routes to the CPU, counted apart (the next boot tells which one Gunyah delivers):
+//  - "msi0" = SPI 141 (kaanapali.dtsi msi0..msi7 = SPI 141..148, level). Not in wuji's Android DT, whose PCIe0 lists only
+//    int_global_int (SPI 140) and INTx and sends MSIs to the GIC ITS (msi-map); every earlier boot latched vectors in the receiver
+//    (wujistore-tcp-2: iMSI status 00002d7c) and saw none on SPI 141, while SPIs that DT lists (GPU 300) arrive.
+//  - the global interrupt, SPI 140 (DT int_global_int <0 0x8c 4>): PARF INT_ALL events 23..30 are MSI_0..MSI_7 (Qualcomm pci-msm.c,
+//    enum msm_pcie_irq_event; msm_pcie_enable unmasks them in PCIE20_PARF_INT_ALL_MASK 0x22c, clears through INT_ALL_CLEAR 0x228).
+//    Only those eight are unmasked here; boot argument wifi-msi-global=0 leaves the global interrupt alone.
+constexpr uint32_t kParfIntStatus = 0x224, kParfIntClear = 0x228, kParfIntMask = 0x22c, kParfMsiBits = 0xffu << 23, kGlobalSpi = 140;
+volatile uint32_t gMsiVia141, gMsiVia140, gParfSeen;
+bool gGlobalAttached;
+void msiTake(uint32_t status);
 void msiIrq(void *) {
+    gMsiVia141 = gMsiVia141 + 1;
+    msiTake(gDbi[kMsiStatus0 / 4]);
+}
+void globalIrq(void *) {
+    const uint32_t events = gParf[kParfIntStatus / 4] & gParf[kParfIntMask / 4];
     const uint32_t status = gDbi[kMsiStatus0 / 4];
+    if (status) gDbi[kMsiStatus0 / 4] = status;               // the receiver first: its level would set the event again
+    if (events) gParf[kParfIntClear / 4] = events;
+    __asm__ volatile("dsb sy" ::: "memory");
+    gParfSeen = gParfSeen | events;
+    gMsiVia140 = gMsiVia140 + 1;
+    static uint32_t empty;
+    empty = (events | status) ? 0 : empty + 1;
+    if (empty > 10000) {gParf[kParfIntMask / 4] = gParf[kParfIntMask / 4] & ~kParfMsiBits; gGlobalAttached = false;}
+    msiTake(status);
+}
+void msiTake(uint32_t status) {
     if (status) gDbi[kMsiStatus0 / 4] = status;   // write-one-to-clear: the level line drops before the end of interrupt
     gMsiCount = gMsiCount + 1;
     gMsiBits = gMsiBits | status;
@@ -584,7 +611,19 @@ int msiAttach() {
     __asm__ volatile("dsb sy" ::: "memory");
     uint32_t readback = 0; uint64_t router = 0;
     const int rc = armcpu_spi_attach(32 + kMsiSpi, false, msiIrq, nullptr, &readback, &router);
-    gMsiAttached = rc == 0;
+    uint32_t global = 1; PE_parse_boot_argn(K("wifi-msi-global"), &global, sizeof global);
+    int grc = -1; uint32_t greadback = 0; uint64_t grouter = 0;
+    if (global && gParf) {
+        gParf[kParfIntClear / 4] = kParfMsiBits;
+        gParf[kParfIntMask / 4] = gParf[kParfIntMask / 4] | kParfMsiBits;
+        __asm__ volatile("dsb sy" ::: "memory");
+        grc = armcpu_spi_attach(32 + kGlobalSpi, false, globalIrq, nullptr, &greadback, &grouter);
+        gGlobalAttached = grc == 0;
+        if (!gGlobalAttached) gParf[kParfIntMask / 4] = gParf[kParfIntMask / 4] & ~kParfMsiBits;
+    }
+    native_wifi_logf(6, K("wifi: global SPI %u for MSIs: attach %d readback %x router %llx; PARF mask %08x status %08x"), kGlobalSpi, grc,
+                     greadback, (unsigned long long)grouter, gParf ? gParf[kParfIntMask / 4] : 0u, gParf ? gParf[kParfIntStatus / 4] : 0u);
+    gMsiAttached = rc == 0 || gGlobalAttached;
     native_wifi_logf(6, K("wifi: iMSI addr %08x:%08x enable %08x mask %08x status %08x; SPI %u attach %d readback %x router %llx"),
                      gDbi[kMsiAddrHi / 4], gDbi[kMsiAddrLo / 4], gDbi[kMsiEnable0 / 4], gDbi[kMsiMask0 / 4], gDbi[kMsiStatus0 / 4], kMsiSpi, rc,
                      readback, (unsigned long long)router);
@@ -597,14 +636,22 @@ uint64_t gMsiAttachedAt;
 bool gMsiChecked;
 void msiConfirm() {
     if (gMsiChecked || !gMsiAttached) return;
-    if (gMsiBits) {gMsiChecked = true; native_wifi_logf(6, K("wifi: MSI delivery confirmed: %u interrupts, vectors %08x"), gMsiCount, gMsiBits); return;}
+    if (gMsiBits) {
+        gMsiChecked = true;
+        native_wifi_logf(6, K("wifi: MSI delivery confirmed: %u interrupts, vectors %08x (SPI 141: %u, global SPI 140: %u, PARF events %08x)"),
+                         gMsiCount, gMsiBits, gMsiVia141, gMsiVia140, gParfSeen);
+        return;
+    }
     if (pNow() < gMsiAttachedAt + 10000) return;
     gMsiChecked = true;
     const uint32_t status = gDbi[kMsiStatus0 / 4];
     uint32_t page[2]; memcpy(page, gArena.va, sizeof page);
+    const uint32_t parf = gParf ? gParf[kParfIntStatus / 4] : 0u, mask = gParf ? gParf[kParfIntMask / 4] : 0u;
     gDbi[kMsiEnable0 / 4] = 0;
-    gMsiAttached = false;
-    native_wifi_logf(3, K("wifi: no MSI on SPI %u in 10 s (iMSI status %08x, MSI page %08x %08x): polling"), kMsiSpi, status, page[0], page[1]);
+    if (gParf) gParf[kParfIntMask / 4] = mask & ~kParfMsiBits;
+    gMsiAttached = false; gGlobalAttached = false;
+    native_wifi_logf(3, K("wifi: no MSI on SPI %u or %u in 10 s (iMSI status %08x, PARF status %08x mask %08x, calls %u/%u, MSI page %08x %08x): polling"),
+                     kMsiSpi, kGlobalSpi, status, parf, mask, gMsiVia141, gMsiVia140, page[0], page[1]);
 }
 // Sleeps until an MSI, a frame to send (sheng_wifi_wake) or ms milliseconds pass; returns at once if one came since the last wait.
 void msiWait(unsigned ms) {
@@ -880,7 +927,7 @@ void wifiThread(void *, wait_result_t) {
     wuji_wifi_ep ep{};
     err = wuji_wifi_board_endpoint(&ep);
     if (err) {fail(17, err); return;}
-    gCfg = ep.cfg; gDbi = ep.dbi;
+    gCfg = ep.cfg; gDbi = ep.dbi; gParf = ep.parf;
     native_wifi_stats[15] = gCfg[0];
     native_wifi_stats[0] = 17;
     uint32_t mib = WUJI_WIFI_DMA_MIB;

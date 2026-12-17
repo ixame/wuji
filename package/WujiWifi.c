@@ -1015,6 +1015,7 @@ wuji_wifi_board_endpoint(struct wuji_wifi_ep *ep)
 	ep->bar_len = wifi_windows[W_BAR].bytes;
 	ep->cfg = (volatile uint32_t *)wifi_va[W_CFG];
 	ep->dbi = (volatile uint32_t *)wifi_va[W_DBI];
+	ep->parf = (volatile uint32_t *)wifi_va[W_PARF];
 	ep->device_id = (uint16_t)((uint32_t)wuji_wifi_stats[2] >> 16);
 	ep->msi_cap = (uint16_t)wifi_msi_cap;
 	ep->pcie_cap = (uint16_t)wifi_pcie_cap;

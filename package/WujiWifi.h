@@ -32,6 +32,7 @@ struct wuji_wifi_ep {
 	volatile uint32_t *cfg;
 	volatile uint32_t *dbi;
 	uint16_t device_id, msi_cap, pcie_cap;
+	volatile uint32_t *parf;        /* PCIe0 PARF (0x1c00000): INT_ALL 0x224/0x228/0x22c, the global interrupt's events */
 };
 
 /* The DMA arena: wired pages, CPU-mapped normal non-cacheable, translated for SID 0x1401 by an own apps SMMU context bank at

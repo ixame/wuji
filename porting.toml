@@ -438,7 +438,7 @@ findings = [
 ]
 completion = ["The interface associates and transfers packets."]
 limits = [
-  "MSI delivery on SPI 141 through Gunyah is unproven (the probe falls back to polling; PCIe0 MSIs go to the GIC ITS).",
+  "MSI route study (not yet booted): every boot latched vectors in the iMSI receiver (wujistore-tcp-2: status 00002d7c) and none arrived on SPI 141, which wuji's Android DT does not list; WujiWifiProbe now also unmasks PARF INT_ALL MSI_0..7 (bits 23..30, Qualcomm pci-msm.c) on the global interrupt SPI 140 (DT int_global_int, delivered like GPU SPI 300) and counts each route; wifi-msi-global=0 turns that off. MSI delivery on SPI 141 through Gunyah is unproven (the probe falls back to polling; PCIe0 MSIs go to the GIC ITS).",
   "The mainline runtime scans only through the supplicant: nw_wifi_scan queues NW_CONTROL_SCAN_REQUEST, which needs a control owner (apfs-114: control owner 0, no scan).",
   "wifid scans only for interactive clients (Settings > Wi-Fi, Control Center, Setup) or auto-join candidates; an unattended boot with no known network never scans.",
   "Saved networks rejoin by themselves after a reboot since 2026-12-17 (WifiNet.cpp answers get 106, the RSSI bounds); seen in one run (v10-pm1-1), internet access not checked there.",
