@@ -124,13 +124,26 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
   为 `/usr/libexec`。
 - 2026-12-18 03:14 设备结果（当时镜像 sha256
   `db60b31046f5238b8526ba7c80f68b5fe33108b19347b5aa3cb1df91653a6e11`；之后只移除
-  `wuji-appopen` 里未工作的 FBSSystemService 解锁实验，最终镜像 sha256
+  `wuji-appopen` 里未工作的 FBSSystemService 解锁实验，得到
   `1603d716fc99095522dd8f86047f485dcc242e8ec5a4ca564119dfcd910ba6e9`，app 与
   wujistored 未变，未因这处 helper 改动再上机）：
   `/api/status`、`/api/storefront` 返回 200；`ideviceinstaller upgrade` 成功安装并保留
   `com.wuji.wujistore`；打开后 `idevicesyslog pidlist` 显示 `WujiStore` 为 370，统一
   日志有 WujiStore 进程、`127.0.0.1:8099` 和 Apple RSS/lookup 的连接，用户触点也进入
   WujiStore；进程保持运行。storepages UI 本身（Today/Games/Apps/Search）已跑起来。
+- **WiFi 回归的根因**：上机用的这两个镜像都基于 `addons/addon17m`；它的
+  `wifi-bin/unixnu-wpa_supplicant` 被一个 88 KB 的 `wujimotion` 测试二进制覆盖了
+  (`Identifier=wujimotion-…`)，不是 wpa_supplicant。日志里 `wifi` 只有
+  `control owner 0 opens 0`、`frames 0`，`wifid` 自然扫不到网络。`addon18m` 的同名
+  文件也被一个 `wujivideo` 二进制覆盖；只有 `addons/addon18` 的 879 KB、arm64e、
+  `Identifier=org.unixnu.wifi.supplicant`（wpa_supplicant 2.12，CDHash
+  `f3156526…`，与 `wifi-service.json` 一致）才是正确文件。
+- 03:28 用 **干净的 main（9ac699b；未带另一 agent 的 0086 实验补丁）+ addon18** 重做
+  addon 和镜像，sha256
+  `32230d9d1c84a1d4a95548f1d7760514f7b81f794042cf450aeaf4da2ccc438b`。手工
+  `fastboot boot` 返回 OK；但随后设备从 USB 完全消失（adb/fastboot/idevice 都为空），
+  这一版还没拿到 WiFi/开机日志，WiFi 修复仍**未设备验证**。需要设备重新上电/接入后
+  重测。
 - 这版 storepages 的 app 在解锁后从主屏图标打开即可（上方 `/api/open` 是可选辅助，
   仅在解锁时可靠）；安装 IPA 和打开过程已验证，但 **Apple ID 登录/2FA、`download →
   setup → decrypt → install` 还没有用真实账号验证**，这是当前唯一未完成的端到端步骤。
