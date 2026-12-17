@@ -55,8 +55,8 @@ func loadConfig() config {
 	return config{
 		root: root, payload: payload,
 		enrollment: envOr("WUJI_ENROLLMENT", filepath.Join(root, "enrollment.snapshot")),
-		ipatool:    envOr("WUJI_IPATOOL", filepath.Join(payload, "ipatool")),
-		unfairplay: envOr("WUJI_UNFAIRPLAY", filepath.Join(payload, "unfairplay")),
+		ipatool:    envOr("WUJI_IPATOOL", "/usr/libexec/ipatool"),
+		unfairplay: envOr("WUJI_UNFAIRPLAY", "/usr/libexec/unfairplay"),
 		appinst:    envOr("WUJI_APPINST", "/usr/libexec/unixnu-appinst"),
 		appopen:    envOr("WUJI_APPOPEN", "/usr/libexec/wuji-appopen"),
 		model:      envOr("WUJI_STORE_MODEL", filepath.Join(root, "model")),
@@ -399,6 +399,9 @@ func (s *store) installerConn(c net.Conn) {
 		if asksCode && code == "" {
 			write("need2fa")
 			return
+		}
+		if strings.TrimSpace(out) == "" {
+			out = loginErr.Error()
 		}
 		write("error %s", oneLine(out))
 	case strings.HasPrefix(line, "GET "):

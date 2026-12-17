@@ -55,14 +55,10 @@ def main():
     (work / 'xpc').mkdir()
     (work / 'signed-addon').mkdir()
 
-    for name in ('ipatool', 'unfairplay'):
-        src = tools / name
-        if not src.is_file():
-            raise SystemExit(f'missing signed tool: {src}')
-        shutil.copy2(src, work / 'appstore' / name)
-    # xpcproxy's system policy denies process-exec under /private/var. The
-    # AppSync runtime's /usr/libexec overlay is an allowed execution path.
-    for name in ('wujistored', 'wuji-appopen'):
+    # xpcproxy/launchd's system policy denies process-exec under /private/var.
+    # The AppSync runtime's /usr/libexec overlay is the allowed execution path,
+    # including for the child tools wujistored runs (ipatool, unfairplay).
+    for name in ('ipatool', 'unfairplay', 'wujistored', 'wuji-appopen'):
         src = tools / name
         if not src.is_file():
             raise SystemExit(f'missing signed tool: {src}')
