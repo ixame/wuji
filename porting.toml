@@ -78,13 +78,14 @@ inputs = [
 configuration = [
   "board.toml [firmware]: config = wuji, dsc = Platforms/Lenovo/wujiPkg/wuji.dsc; defines ENABLE_SECUREBOOT = 0, MEMORY_PROTECTION = TRUE, SHIP_MODE = FALSE, BUILDID_STRING = wuji-bringup.",
   "Boot image header_version 0 with the payload as ramdisk; [bootimg] adds /reserved-memory/splash_region (cont_splash_region, 0xFC800000, 0x2B00000) to kits/wuji/wuji.dtb.",
-  "[payload]: volume WUJIESP, loader = firmware, timeout = 3.",
+  "[payload]: volume WUJIESP, loader = firmware, timeout = 0. The optional tools/boot-menu/build.py repack adds a separate four-second selector before the UniXNU menu.",
 ]
 procedure = [
   "Build the firmware and boot image with scripts/package.sh --os ipados-27.0.1-24A446 --uefi ../uefi-wuji.",
   "adb reboot bootloader, then fastboot boot boot.img over the bottom USB-C port.",
 ]
 findings = [
+  "WujiMenu.efi uses read-only GPIO 101 and requests a cold reset on Volume Up press and release during a temporary RAM boot. Host tests and FAT readback passed. Device input and restart are unverified. No permanent boot entry or Data resizing.",
   "uefi-wuji 3975a26 uses a one-second BDS timeout and a 12.25 GiB high bank when WUJI_RAM16=1. Reject an older firmware tree before assembly.",
   "The TB324ZC ABL drops the ramdisk of a boot_img v4 header, so the board uses header_version 0.",
   "Only the bottom USB-C port enumerates in ABL fastboot; the side port works for adb under Android and drops in fastboot.",
@@ -346,7 +347,10 @@ findings = ["Touch works in iPadOS 27.0.1 on the tablet (used by hand to unlock 
 completion = ["Touch contacts and the volume and power keys reach the HID event system with correct coordinates."]
 limits = ["The touch configuration is not committed or listed with a hash in proprietary-files.txt.", "The stylus (product 0x0210) and the keyboard connector are not driven."]
 next_action = ["Add goodix_config.cfgb with its SHA-256 to proprietary-files.txt."]
-evidence = []
+evidence = [
+  { kind = "source", reference = "package/ButtonProbe.cpp", result = "Volume Up uses active-low TLMM GPIO 101 with the input-mode check also used by the optional RAM boot selector. Power and Volume Down use PON." },
+  { kind = "source", reference = "package/TouchProbe.cpp", result = "Touch frames are processed and contacts published through the HID sink. The pre-boot selector uses no touch driver." },
+]
 
 [[area]]
 id = "gpu"

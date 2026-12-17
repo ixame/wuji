@@ -90,6 +90,15 @@ def package(src, dst, tmp, efi):
     with src.open('rb') as a, out.open('rb') as b:
         require(a.read(base)==b.read(base) and src.stat().st_size==out.stat().st_size,
                 'firmware/header changed')
+    # Android v0 id covers the unpadded kernel, ramdisk and empty second stage.
+    with out.open('r+b') as f:
+        digest = hashlib.sha1()
+        for offset, length in ((page,kernel),(base,size),(base+size,0)):
+            f.seek(offset)
+            digest.update(f.read(length))
+            digest.update(struct.pack('<I',length))
+        f.seek(576)
+        f.write(digest.digest()+bytes(12))
     os.link(out,dst)
     with dst.open('rb') as f:
         print(dst, hashlib.file_digest(f,'sha256').hexdigest())

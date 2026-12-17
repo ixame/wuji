@@ -11,6 +11,8 @@ static UINTN width, height, scale;
 static const Pixel ink = {33,23,15,0}, panel = {54,40,26,0},
                    white = {253,250,244,0}, mint = {190,232,102,0};
 static BOOLEAN drawn;
+static volatile UINT32 *button = (volatile UINT32 *)(UINTN)0x0f165000;
+static const char *const labels[] = {"iPadOS", "Android"};
 
 static void box(UINTN x, UINTN y, UINTN w, UINTN h, Pixel color) {
     if (drawn && EFI_ERROR(gop->Blt(gop, &color, EfiBltVideoFill, 0, 0, x, y, w, h, 0)))
@@ -80,14 +82,14 @@ EFI_STATUS EFIAPI MenuMain(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
     box(0,0,width,height,ink);
     text(center-104*scale,"LENOVO   /   WUJI",scale,mint);
     box(left,center-72*scale,240*scale,68*scale,mint);
-    text(center-69*scale,"iPadOS",scale*2,ink);
     text(center-30*scale,"Default in 4 seconds",scale,ink);
     box(left,center+4*scale,240*scale,68*scale,panel);
-    text(center+7*scale,"Android",scale*2,white);
+    for (UINTN i=0; i<2; ++i)
+        text(center-69*scale+i*76*scale,labels[i],scale*2,i ? white : ink);
     text(center+46*scale,"Press and release Volume +",scale,mint);
     box(left,center+86*scale,240*scale,2*scale,panel);
     // TLMM is identity-mapped as NS_DEVICE by wujiPkg/MemoryMapLib.
-    if (drawn && choose(st,(volatile UINT32 *)(UINTN)0x0f165000)) {
+    if (drawn && choose(st,button)) {
         box(0,0,width,height,ink);
         text(center-10*scale,"Restarting to Android",scale,white);
         st->RuntimeServices->ResetSystem(EfiResetCold,EFI_SUCCESS,0,NULL);
