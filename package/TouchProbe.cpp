@@ -541,6 +541,9 @@ int gPeriodLo, gPeriodHi;
 int gFrameHi;                      // the last frame's highest delta (the idle read rate looks at it)
 unsigned gIdleReads, gIdleSlept;
 unsigned gActive;
+// wuji: the sense-channel common mode (thpFrame): the largest channel level this log period, its channel, the frames where it reached
+// half the threshold (a ghost's worth), and the mutual package's scan frequency (tx1_freq, package + 10) and its changes.
+int gSenseWorst; unsigned gSenseAt, gSenseFrames, gSenseOff, gTxFreq, gTxFreqChanges;
 void publish(uint32_t mask, const int *px, const int *py) {
     unsigned count = 0;
     native_touch_seq = native_touch_seq + 1;
@@ -606,15 +609,38 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         }
         lineLevel[l] = (v[21] + v[22]) / 2;
     }
+    // wuji: the same along the other axis. Across all boots to v7-verify-1, 301 of the 355 contacts that lasted 1-3 frames lay in one
+    // band, y 2262..2377 (sense samples 39-40), spread evenly over the whole width; half came more than 5 s after any real contact, so
+    // no hand made them: one sense channel moving as a whole in every drive line, which the drive-line median above cannot see (it
+    // is 1 of 44 samples there). The Goodix host algorithm (libgdix_tsa DenoiseMutualDiff) takes the common mode off both axes; each
+    // sample's median over the 28 drive lines comes off it (a finger covers 2-4 of them, so the median stays the channel's own level).
+    static int32_t senseLevel[44];
+    int senseWorst = 0; unsigned senseAt = 0;
+    for (unsigned k = 0; k < 44; k++) {
+        int32_t v[28];
+        for (unsigned l = 0; l < 28; l++) {
+            int32_t x = delta[l * 44 + k] - common - lineLevel[l]; unsigned j = l;
+            while (j && v[j - 1] > x) {v[j] = v[j - 1]; j--;}
+            v[j] = x;
+        }
+        senseLevel[k] = (v[13] + v[14]) / 2;
+        const int a = senseLevel[k] < 0 ? -senseLevel[k] : senseLevel[k];
+        if (a > senseWorst) {senseWorst = a; senseAt = k;}
+    }
+    if (!gSenseOff) {
+        if (senseWorst > gSenseWorst) {gSenseWorst = senseWorst; gSenseAt = senseAt;}
+        if (senseWorst >= (int)gThp.thr / 2) gSenseFrames++;
+    }
     for (unsigned i = 0; i < kCells; i++) {
-        int v = delta[i] - common - lineLevel[i / 44];
+        const int sense = gSenseOff ? 0 : senseLevel[i % 44];
+        int v = delta[i] - common - lineLevel[i / 44] - sense;
         if (v > 32767) v = 32767; if (v < -32768) v = -32768;
         gDelta[i] = (int16_t)v;
         // cells far from any touch follow slow drift (1/64 a frame), common mode included in the baseline's view
         // wuji (apfs-100: phantom contacts from 88 s to the end, deltas down to -380 and up to +496 with no finger): a cell far below
         // its baseline (raw above it, which no finger makes) takes the new level within a few frames, and while nothing is down every
         // cell follows slowly, whatever its delta: a cell left above thr/4 never followed before and grew into a contact.
-        const int shift = common + lineLevel[i / 44];
+        const int shift = common + lineLevel[i / 44] + sense;
         const int raw = (int)(int16_t)(d[2 * i] | (d[2 * i + 1] << 8)) + (gThp.sign ? -shift : shift);
         if (v < (int)gThp.thr / 4 && v > -(int)gThp.thr / 4) gBase[i] += (raw * 64 - gBase[i]) / 64;
         else if (v <= -(int)gThp.thr / 2) gBase[i] += (raw * 64 - gBase[i]) / 8;
@@ -762,6 +788,7 @@ void touchLoop() {
     PE_parse_boot_argn("wuji-touch-swap", &gThp.swap, sizeof(gThp.swap));
     PE_parse_boot_argn("wuji-touch-flip", &gThp.flip, sizeof(gThp.flip));
     PE_parse_boot_argn("wuji-touch-sign", &gThp.sign, sizeof(gThp.sign));
+    {static const char kSenseOff[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-touch-sense-off"; PE_parse_boot_argn(kSenseOff, &gSenseOff, sizeof(gSenseOff));}
     static const char kSwipeArg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-touch-swipe";
     unsigned swipe = 0; PE_parse_boot_argn(kSwipeArg, &swipe, sizeof(swipe));
     IOLog("wuji touch: running, threshold %u swap %u flip %u\n", gThp.thr, gThp.swap, gThp.flip);
@@ -803,6 +830,8 @@ void touchLoop() {
             const unsigned plen = frame[o] | frame[o + 1] << 8, ptype = frame[o + 2] | frame[o + 3] << 8;
             if (plen < 4 || o + plen > n) break;
             if (ptype == 0x0a && plen >= 12 + 2 * 28 * 44) {
+                const unsigned f = frame[o + 10] | frame[o + 11] << 8;
+                if (f != gTxFreq) {gTxFreqChanges++; gTxFreq = f;}
                 thpFrame(frame + o + 12, 28, 44);
                 break;
             }
@@ -816,6 +845,9 @@ void touchLoop() {
                   wuji_touch_frames[4], wuji_touch_frames[5], gSink ? "set" : "none");
             WUJI_LOG("wuji touch: %u repeated frames skipped, delta %d..%d in this period (threshold %u); idle reads %u (%u ms slept)\n",
                      gDupFrames, gPeriodLo, gPeriodHi, gThp.thr, gIdleReads, gIdleSlept);
+            WUJI_LOG("wuji touch: sense common mode max %d on channel %u, %u frames at thr/2 or more%s; scan freq %u (%u changes)\n",
+                     gSenseWorst, gSenseAt, gSenseFrames, gSenseOff ? " (not taken off)" : "", gTxFreq, gTxFreqChanges);
+            gSenseWorst = 0; gSenseFrames = 0;
             gPeriodLo = gPeriodHi = 0;
             gThp.logs = 0;
             if (gCore)
