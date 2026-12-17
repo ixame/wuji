@@ -26,6 +26,9 @@ ios-hyper 的 `2f6edc0` 直接编译（它自己已能呈现原生五标签 UITa
 ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`、
 `INSTALL path` 子集；回 `progress N text`、`done ...`、`error ...`。HTTP 页面保留作
 无 app 时的备用入口，有三个动作：
+独立 WujiStore app 在沙盒里不能连 `/var/run`，所以同一文本协议另开在
+`127.0.0.1:8098`（loopback TCP）；`storepages.m` 的两处连接由 `AF_UNIX` 改为
+`AF_INET/127.0.0.1:8098`。
 
 1. `ipatool --non-interactive auth login --email ... --password-stdin [--auth-code ...]`。
    密码只走标准输入；服务不把请求体或密码写日志。需要 2FA 时，页面要求再次提交
@@ -141,12 +144,22 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
 - 03:28 用 **干净的 main（9ac699b；未带另一 agent 的 0086 实验补丁）+ addon18** 重做
   addon 和镜像，sha256
   `32230d9d1c84a1d4a95548f1d7760514f7b81f794042cf450aeaf4da2ccc438b`。手工
-  `fastboot boot` 返回 OK；但随后设备从 USB 完全消失（adb/fastboot/idevice 都为空），
-  这一版还没拿到 WiFi/开机日志，WiFi 修复仍**未设备验证**。需要设备重新上电/接入后
-  重测。
+  `fastboot boot` 后在我这里出现过 USB 不枚举并卡在 Apple logo；`addon18` 本身在
+  main-v28 daily 的 `wuji-f=0x5aa01fe`（无 AppSync）验证过，不能据此说 addon18 坏。
+  后续改用已验证可与 AppSync 启动的 `addon17m` 底座，只替换其中错误的
+  `unixnu-wpa_supplicant`。
+- 04:18 当前最终镜像（sha256
+  `54741d159315d05e0764b655d975bb9824d1ac0591f443639ca08b36d62e2606`，干净 main
+  `6e735f6` + `addon17m` 底座 + addon18 的正确 supplicant）已从 Android 启动：
+  `wujistored` 为 69、`unixnu-wpa_supplicant` 为 288、`WujiStore` 为 391。
+  `iproxy 18091:8098` 发送 `ACCOUNT\n` 返回 `error needlogin\n`，说明 sandbox app 的
+  loopback TCP installer 通路已通。之前 “Sign in failed / The installer cannot be
+  reached” 是旧 app 连 `/var/run` Unix socket 被沙盒拒绝；新 app 已安装。
 - 这版 storepages 的 app 在解锁后从主屏图标打开即可（上方 `/api/open` 是可选辅助，
   仅在解锁时可靠）；安装 IPA 和打开过程已验证，但 **Apple ID 登录/2FA、`download →
   setup → decrypt → install` 还没有用真实账号验证**，这是当前唯一未完成的端到端步骤。
+  另外 WiFi 的链路要由用户在 Settings 实际加入网络确认；当前只确认了正确 supplicant
+  进程在跑。
 - `idevicedebug`/`idevicescreenshot` 需要 DeveloperDiskImage，而 wuji 的只读 `/System`
   使 DDI 挂载失败（`Failed to create mount path /System/Developer: Read-only file
   system`）；因此验证用了设备内 `iproxy`、安装/进程序列、`idevicesyslog` 和 app 自身
