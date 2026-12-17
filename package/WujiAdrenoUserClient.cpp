@@ -109,6 +109,8 @@ wuji_thumb_source(uint32_t n)
 	md->release();
 }
 static void uc_log(const char *fmt, ...) __printflike(1, 2);
+/* Bring-up only: reads the scanout back word by word, up to thousands of uncached physical reads in one call. Off since v21. */
+#define WUJI_SAMPLE_SCANOUT 0
 static void
 wuji_sample_scanout(void)
 {
@@ -148,6 +150,98 @@ wuji_sample_scanout(void)
 	}
 	uc_log("[PUGPU-UC] scanout after swap %u: row 200 nonzero %u/1600 x0 %08x x800 %08x; last import pa %llx%s +0x800 %08x %08x %08x %08x",
 	    n, nonzero, first, mid, (unsigned long long)src, wuji_last_import_contig ? " (contiguous)" : "", srcw[0], srcw[1], srcw[2], srcw[3]);
+}
+/* wuji-rot-test=<uptime s> (WujiSensors.c): every 100 ms a coarse picture of the panel memory (10 x 16 points), a line when it moved, and a
+ * 25 x 20 thumbnail 1 s and 3 s after each simulated turn. */
+extern "C" unsigned native_legacy_swap_timeline(char *out, unsigned cap);
+extern "C" {extern volatile uint32_t native_legacy_swap_accepted_count, native_legacy_swap_rejected_count, native_legacy_transfer_calls,
+    native_legacy_gpu_fallbacks, native_legacy_gpu_last_status;}
+static int32_t wuji_rot_start;
+/* After each completed swap of the test window: the same 160 points of the offered surface and of the panel memory. */
+static void
+wuji_rot_compare(void)
+{
+	static uint32_t lines, lastsum;
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	const int32_t ms = (int32_t)(ns / 1000000ull) - wuji_rot_start * 1000;
+	const uint64_t pa = wuji_scanout_pa, va = wuji_last_swap.address, bytes = wuji_last_swap.bytes, stride = wuji_last_swap.stride;
+	if (!wuji_rot_start || ms < 0 || ms > 9000 || !pa || !va || !bytes || lines > 260) {
+		return;
+	}
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)va, (mach_vm_size_t)bytes, kIODirectionOut,
+	    current_task());
+	if (md == nullptr || md->prepare() != kIOReturnSuccess) {
+		OSSafeReleaseNULL(md);
+		return;
+	}
+	const uint32_t bpp = wuji_last_swap.format == 1 ? 4 : 8;
+	uint32_t sum = 0, differ = 0, first = 0;
+	for (uint32_t i = 0; i < 160; i++) {
+		const uint32_t y = 80 + (i / 10) * 160, x = 80 + (i % 10) * 160;
+		IOByteCount len = 0;
+		const addr64_t at = md->getPhysicalSegment((IOByteCount)(y * stride + x * bpp), &len, kIOMemoryMapperNone);
+		const uint32_t w = at ? ml_phys_read_word((vm_offset_t)at) : 0;
+		const uint32_t f = ml_phys_read_word((vm_offset_t)(pa + (uint64_t)y * 6400 + x * 4));
+		sum = sum * 31 + w;
+		differ += (w & 0xffffff) != (f & 0xffffff);
+		first = i == 44 ? w : first;
+	}
+	const addr64_t base = md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+	md->complete();
+	md->release();
+	if (sum != lastsum) {
+		lines++;
+		uc_log("[SRC] %d ms seq %llu va %llx pa %llx id %u fmt %u %ux%u stride %llu sum %08x mid %08x differ %u", ms,
+		    (unsigned long long)wuji_last_swap.sequence, (unsigned long long)va, (unsigned long long)base, wuji_last_swap.reserved,
+		    wuji_last_swap.format, wuji_last_swap.width, wuji_last_swap.height, (unsigned long long)stride, sum, first, differ);
+	}
+	lastsum = sum;
+}
+static void
+wuji_rot_watch(void *, wait_result_t)
+{
+	uint32_t counted = 0;
+	int32_t start = 0;
+	static const char arg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-rot-test";
+	PE_parse_boot_argn(arg, &start, sizeof(start));
+	wuji_rot_start = start;
+	uint8_t last[160] = {};
+	uint32_t shown = 0;
+	while (start > 0) {
+		uint64_t ns;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+		const int32_t ms = (int32_t)(ns / 1000000ull) - start * 1000;
+		const uint64_t pa = wuji_scanout_pa;
+		if (ms > 26000) {
+			break;
+		}
+		if (ms < -1000 || !pa) {
+			IOSleep(100);
+			continue;
+		}
+		uint32_t moved = 0;
+		for (uint32_t i = 0; i < 160; i++) {
+			const uint32_t w = ml_phys_read_word((vm_offset_t)(pa + (uint64_t)(80 + (i / 10) * 160) * 6400 + (80 + (i % 10) * 160) * 4));
+			const uint8_t l = (uint8_t)((((w >> 16) & 0xff) + ((w >> 8) & 0xff) + (w & 0xff)) / 3);
+			moved += (l > last[i] ? l - last[i] : last[i] - l) > 8;
+			last[i] = l;
+		}
+		if (moved) {
+			uc_log("[ROT] %d ms: %u of 160 points moved", ms, moved);
+		}
+		if (native_legacy_swap_accepted_count != counted) {
+			counted = native_legacy_swap_accepted_count;
+			uc_log("[ROT] %d ms: swaps %u refused %u copied %u fallbacks %u status %x", ms, counted, native_legacy_swap_rejected_count,
+			    native_legacy_transfer_calls, native_legacy_gpu_fallbacks, native_legacy_gpu_last_status);
+		}
+		const uint32_t due = ms < 0 ? 0 : (uint32_t)(ms / 4000) * 2 + (ms % 4000 >= 3000 ? 2 : ms % 4000 >= 1000 ? 1 : 0);
+		if (due > shown) {
+			shown = due;
+		}
+		IOSleep(100);
+	}
+	thread_terminate(current_thread());
 }
 #define PUDDING_GPU_PROBE       0xffffffffu
 #define PUDDING_GPU_SUBMIT16_BYTES (offsetof(NativeAdrenoAbiSubmit, buffers) + 16 * sizeof(NativeAdrenoAbiSubmitBuffer))
@@ -300,6 +394,12 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
 		{
 			IOByteCount seg = 0;
 			const addr64_t pa = scanout->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+			if (!wuji_scanout_pa) {
+				thread_t watch = NULL;
+				if (kernel_thread_start(wuji_rot_watch, NULL, &watch) == KERN_SUCCESS) {
+					thread_deallocate(watch);
+				}
+			}
 			wuji_scanout_pa = pa;
 		pandora_gpu_set_noncoherent(pa, scanout->getLength());
 		uc_log("[PUGPU-UC] scanout for the hand-off: pa %llx segment %llx length %llx", (unsigned long long)pa,
@@ -661,7 +761,10 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			memcpy(&wuji_last_swap, args->structureOutput, 48);
 		}
 		if (m == WUJI_HANDOFF_BASE + 3u) {
-			wuji_sample_scanout();
+			wuji_rot_compare();
+			if (WUJI_SAMPLE_SCANOUT) {
+				wuji_sample_scanout();
+			}
 		}
 		return hr;
 	}

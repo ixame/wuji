@@ -290,6 +290,15 @@ r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELO
 source = ROOT / 'kits/wuji/LegacyDisplayProbe.cpp'
 
 
+# wuji's drivers are compiled for size: the native __TEXT_EXEC has to end before the collection's __DATA (XnuPrelink's
+# fileset_layout.py, "Native code would collide with collection data"), and with -O2 everywhere there is no room left. The GPU
+# objects keep the kernel's -O2 (they are on the frame path).
+def size_flag(dst):
+    if Path(dst).parent.name == 'gpu':
+        return ()
+    return ('-Os',) if Path(dst).stem.startswith(('WifiNet', 'WujiWifi', 'WujiQcomDwc3', 'NativeHidInput')) else ('-Oz',)
+
+
 def compile_cpp(src, dst, extra=()):
     cmd, args, i = [], r['arguments'], 0
     while i < len(args):
@@ -307,7 +316,7 @@ def compile_cpp(src, dst, extra=()):
             cmd.append(value)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
-            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *size_flag(dst), *extra]
     run(cmd, cwd=r['directory'])
 
 
@@ -329,7 +338,7 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
             cmd.append(value)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/wuji'),
-            '-I', str(ROOT / 'kits/ArmSmmu4K'), *extra]
+            '-I', str(ROOT / 'kits/ArmSmmu4K'), *size_flag(dst), *extra]
     run(cmd, cwd=rc['directory'])
 
 
@@ -677,8 +686,12 @@ compile_cpp(ROOT / 'kits/wuji/WujiAudio.cpp', OUT / 'WujiAudio.o')
 input_objects.append(OUT / 'WujiAudio.o')
 # wuji sensors (kits/wuji/WujiSensors*.c, wuji-f 0x40): SEE client over the ADSP IPC router (needs the ADSP; a status line until then).
 compile_c(ROOT / 'kits/wuji/WujiSensorsCore.c', OUT / 'WujiSensorsCore.o')
+compile_c(ROOT / 'kits/wuji/QcomQrtr.c', OUT / 'QcomQrtr.o')
+compile_c(ROOT / 'kits/wuji/WujiQrtr.c', OUT / 'WujiQrtr.o')
+compile_c(ROOT / 'kits/wuji/WujiFastrpcFiles.c', OUT / 'WujiFastrpcFiles.o')
+compile_c(ROOT / 'kits/wuji/WujiFastrpc.c', OUT / 'WujiFastrpc.o')
 compile_c(ROOT / 'kits/wuji/WujiSensors.c', OUT / 'WujiSensors.o')
-input_objects += [OUT / 'WujiSensorsCore.o', OUT / 'WujiSensors.o']
+input_objects += [OUT / 'WujiSensorsCore.o', OUT / 'WujiSensors.o', OUT / 'QcomQrtr.o', OUT / 'WujiQrtr.o', OUT / 'WujiFastrpcFiles.o', OUT / 'WujiFastrpc.o']
 # Read-only census for the home indicator / Dock folder crash (kits/wuji/WujiUiProbe.c, wuji-f 0x8000).
 compile_c(ROOT / 'kits/wuji/WujiUiProbe.c', OUT / 'WujiUiProbe.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
 input_objects.append(OUT / 'WujiUiProbe.o')
@@ -785,6 +798,39 @@ if not gpu_objects:
         compile_c(p, OUT / (p.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json',
                   ('-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-missing-field-initializers'))
         input_objects.append(OUT / (p.stem + '.o'))
+
+# Hardware video decode (kits/wuji/WujiVideo.cpp, boot argument wuji-video): UniXNU-sheng's QcomIris component (639d6a0, drivers/QcomIris,
+# its own licences) with wuji's VPU 4 patch, sheng's build-gop-legacy-display-27.py shape: the iris core's C parts, the decoder device
+# and VideoToolbox's paravirtualized codec host, whose classes register late (vt_paravirt_attach runs the initializer).
+IRIS_SOURCE = Path(os.environ.get('QCOM_IRIS_DIR') or WUJI_DEVICE / 'drivers/QcomIris')
+require((IRIS_SOURCE / 'kernel/VtParavirt.cpp').exists(), 'QcomIris module directory')
+IRIS_OUT = OUT / 'qcom-iris'
+IRIS = IRIS_OUT / 'src'
+IRIS_OUT.mkdir(exist_ok=True)
+iris_deps = IRIS_OUT / 'linux-cache'
+if (IRIS / 'deps').exists():
+    shutil.rmtree(iris_deps, ignore_errors=True)
+    shutil.move(IRIS / 'deps', iris_deps)
+shutil.rmtree(IRIS, ignore_errors=True)
+shutil.copytree(IRIS_SOURCE, IRIS, ignore=shutil.ignore_patterns('.git', 'deps'))
+if iris_deps.exists():
+    shutil.move(iris_deps, IRIS / 'deps')
+for patch in (WUJI_DEVICE / 'patches/QcomIris/series').read_text().split():
+    run(['patch', '-p1', '--forward', '--quiet', '-i', WUJI_DEVICE / 'patches/QcomIris' / patch], cwd=IRIS)
+input_objects += [Path(line.split(' ', 1)[1]) for line in run([sys.executable, ROOT / 'scripts/build-qcom-iris.py', IRIS, IRIS_OUT / 'c',
+                                                              '--tree', ROOT], text=True).splitlines() if line.startswith('OBJ ')]
+compile_c(ROOT / 'kits/wuji/Sm8850Platform/Sm8850VideoCc.c', IRIS_OUT / 'Sm8850VideoCc.o')
+compile_c(ROOT / 'kits/wuji/QcomMdt.c', IRIS_OUT / 'QcomMdt.o')
+iris_flags = ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str(IRIS / 'shim'), '-I', str(ROOT / 'kits/wuji'),
+              '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'), '-I', str(ROOT / 'kits/ArmSmmu4K'))
+for src in (ROOT / 'kits/wuji/WujiVideo.cpp', IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp', IRIS / 'kernel/VtParavirt.cpp'):
+    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags)
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
+     IRIS_OUT / 'VtParavirt.o', IRIS_OUT / 'VtParavirt.late.o'])
+for name in ('Sm8850VideoCc', 'QcomMdt', 'WujiVideo', 'IrisMedia', 'VtHost', 'VtParavirt.late'):
+    data_const_strings(IRIS_OUT / (name + '.o'))
+    input_objects.append(IRIS_OUT / (name + '.o'))
+print('Video: the iris decoder device and the VideoToolbox host')
 
 # The boot logo (kits/wuji/WujiBootLogo.c, drawn by patch 0057 with wuji-console-text=0): the IPSW's applelogo as UniXNU-data-a-live's
 # tools/bootlogo.py writes it (PLOGO: width, height, ARGB over black), kept as one grey byte a pixel in a header in the build

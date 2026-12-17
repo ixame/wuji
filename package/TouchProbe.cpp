@@ -537,6 +537,7 @@ namespace {
 void (*volatile gSink)(void *);
 void *volatile gSinkContext;
 constexpr unsigned kMax = 10, kXUnits = 30480, kYUnits = 20320;
+int gPeriodLo, gPeriodHi;
 unsigned gActive;
 void publish(uint32_t mask, const int *px, const int *py) {
     unsigned count = 0;
@@ -628,6 +629,10 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         if (gDelta[i] < lo) lo = gDelta[i]; if (gDelta[i] > hi) hi = gDelta[i];
     }
     wuji_touch_frames[2] = lo; wuji_touch_frames[3] = hi;
+    // The extremes over the whole 2 s log period: the line above keeps one frame of it, which misses a short touch (v15-daily: no contact
+    // all boot and no way to tell a finger below the threshold from none).
+    if (lo < gPeriodLo) gPeriodLo = lo;
+    if (hi > gPeriodHi) gPeriodHi = hi;
     (void)rows; (void)cols;
     struct nvt_contact out[kMax];
     const int n = nvt_touch_process(gCore, gDelta, out, (int)kMax);
@@ -691,6 +696,58 @@ void liftStalled() {
     gActive = 0;
     publish(0, nullptr, nullptr);
 }
+// wuji-touch-swipe=<uptime s>: test only (off unless set). Nothing in an unattended boot touched the screen, so v13 and v15 passed while the
+// interface stopped at the first real touch (v15-pm1-1, 77.7 s). From that uptime the loop publishes the first 20 gestures logged there
+// (contact, first and last position, times in ms), in a straight line each, 120 reports a second, 3 times 30 s apart, through the same path
+// as a finger. A plain swipe by contact 0 (v16) did not stop anything.
+struct TestGesture {int16_t id; int32_t start, x0, y0, end, x1, y1;};
+const TestGesture kGestures[] __attribute__((section("__DATA_CONST,__const"))) = {
+    {1, 736, 250, 2543, 977, 402, 1823},
+    {0, 1791, 21, 1933, 4375, 213, 1899},
+    {1, 4679, 741, 2549, 4859, 495, 2027},
+    {0, 5157, 656, 2516, 5642, 332, 2271},
+    {1, 6163, 559, 2541, 6359, 644, 1891},
+    {0, 6870, 1534, 20, 7200, 1392, 893},
+    {1, 7721, 782, 2451, 7850, 812, 2025},
+    {0, 8454, 707, 2535, 8883, 619, 1940},
+    {1, 9129, 639, 2532, 9275, 564, 1958},
+    {0, 9500, 644, 2530, 9658, 478, 1901},
+    {1, 10052, 574, 2540, 10200, 550, 2123},
+    {0, 10467, 633, 2548, 10715, 478, 2117},
+    {1, 12049, 579, 2491, 12765, 631, 2455},
+    {0, 13599, 640, 2509, 13657, 640, 2509},
+    {0, 14224, 682, 2453, 14281, 699, 2452},
+    {0, 15426, 649, 2489, 15523, 654, 2490},
+    {1, 15917, 643, 2504, 16040, 676, 2455},
+    {0, 16436, 652, 2498, 16706, 623, 2392},
+    {1, 16881, 667, 2504, 17115, 607, 2261},
+    {0, 17416, 668, 2486, 17556, 597, 2237},
+};
+uint64_t uptimeMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000ull;}
+void testSwipe(unsigned first) {
+    static unsigned done;
+    constexpr unsigned kGestureCount = sizeof(kGestures) / sizeof(kGestures[0]);
+    static int rounds; if (!rounds) {int rot = 0; static const char kRot[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-rot-test"; PE_parse_boot_argn(kRot, &rot, sizeof(rot)); rounds = rot > 0 ? 1 : 3;}
+    if (!first || done >= (unsigned)rounds * kGestureCount || gActive) return;
+    const TestGesture &g = kGestures[done % kGestureCount];
+    const uint64_t base = first * 1000ull + 30000ull * (done / kGestureCount);
+    if (uptimeMs() < base + (uint64_t)g.start) return;
+    if (done % kGestureCount == 0) WUJI_LOG("wuji touch: test gestures, round %u\n", done / kGestureCount + 1);
+    done++;
+    int px[kMax] = {}, py[kMax] = {};
+    const int length = g.end - g.start;
+    const uint64_t begin = uptimeMs();
+    for (int t = 0; t <= length; t = (int)(uptimeMs() - begin)) {
+        int hx = (g.x0 + (g.x1 - g.x0) * t / length) * (int)kXUnits / 1600, hy = (g.y0 + (g.y1 - g.y0) * t / length) * (int)kYUnits / 2560;
+        if (gThp.flip & 1u) hx = (int)kXUnits - 1 - hx;
+        if (gThp.flip & 2u) hy = (int)kYUnits - 1 - hy;
+        px[g.id] = hx; py[g.id] = hy;
+        publish(1u << g.id, px, py);
+        IOSleep(8);
+    }
+    publish(0, nullptr, nullptr);
+    if (done % kGestureCount == 0) WUJI_LOG("wuji touch: test gestures, round %u done\n", done / kGestureCount);
+}
 // The running loop: a frame whenever the IRQ line is low; while touched every frame, otherwise at most 60 a second (apfs-45 read every frame the panel made, about 120 a
 // second, each 3402 bytes with the CPU spinning on the DMA: the tablet ran hot); the grid's range every 2 s.
 void touchLoop() {
@@ -702,6 +759,8 @@ void touchLoop() {
     PE_parse_boot_argn("wuji-touch-swap", &gThp.swap, sizeof(gThp.swap));
     PE_parse_boot_argn("wuji-touch-flip", &gThp.flip, sizeof(gThp.flip));
     PE_parse_boot_argn("wuji-touch-sign", &gThp.sign, sizeof(gThp.sign));
+    static const char kSwipeArg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-touch-swipe";
+    unsigned swipe = 0; PE_parse_boot_argn(kSwipeArg, &swipe, sizeof(swipe));
     IOLog("wuji touch: running, threshold %u swap %u flip %u\n", gThp.thr, gThp.swap, gThp.flip);
     gCore = static_cast<nvt_touch_core *>(IOMallocZeroData(sizeof(nvt_touch_core)));
     if (!gCore) IOLog("wuji touch: no memory for the touch core\n");
@@ -712,6 +771,7 @@ void touchLoop() {
     unsigned looks = 0, lastIndex = 0x10000u;
     for (;;) {
         if (looks < 1000) looks++;
+        if (swipe) testSwipe(swipe);
         if (gActive && looks >= 32 && mach_absolute_time() - lastNew > stall) liftStalled();
         // wuji: while a finger is down (or was within 150 ms) the IRQ line is looked at every millisecond, not every 4: the panel makes
         // a frame every 8.3 ms, and 4 ms of polling put up to half a frame of jitter on each report.
@@ -741,7 +801,9 @@ void touchLoop() {
             IOLog("wuji touch: %d frames, %d bad, raw %d..%d, delta %d..%d, %d contacts, %d publishes, sink %s\n", wuji_touch_frames[0],
                   wuji_touch_frames[1], wuji_touch_frames[6], wuji_touch_frames[7], wuji_touch_frames[2], wuji_touch_frames[3],
                   wuji_touch_frames[4], wuji_touch_frames[5], gSink ? "set" : "none");
-            WUJI_LOG("wuji touch: %u repeated frames skipped\n", gDupFrames);
+            WUJI_LOG("wuji touch: %u repeated frames skipped, delta %d..%d in this period (threshold %u)\n", gDupFrames, gPeriodLo, gPeriodHi,
+                     gThp.thr);
+            gPeriodLo = gPeriodHi = 0;
             gThp.logs = 0;
             if (gCore)
                 WUJI_LOG("wuji touch: core lifts none %lu far %lu weak %lu palm %lu taken %lu, holds bridged %lu, merges %lu, peaks max %lu "

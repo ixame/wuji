@@ -74,3 +74,8 @@ arm64-sleep-hook.patch
 0078-wuji-48-pages.patch
 0079-wuji-large-ram-kmem.patch
 0080-wuji-dyld-two-workers.patch
+0081-wuji-panic-to-disk.patch
+0082-unixnu-builtin-boot-args.patch
+0083-unixnu-cs-lazy.patch
+0084-wuji-watchdog-deadline.patch
+0085-wuji-reboot-without-timer.patch

@@ -53,11 +53,14 @@ typedef struct {
 uint32_t wsn_build_request(uint8_t *out, uint32_t capacity, uint16_t transaction, const WsnSuid *suid, uint32_t msg_id,
                            const uint8_t *payload, uint32_t payload_length);
 /* The SUID lookup for one data type ("accel", "gyro", "ambient_light", ...), default sensor only, with updates. */
-uint32_t wsn_build_suid_lookup(uint8_t *out, uint32_t capacity, uint16_t transaction, const char *data_type);
+uint32_t wsn_build_suid_lookup(uint8_t *out, uint32_t capacity, uint16_t transaction, const char *data_type, int default_only);
 /* Streaming at sample_rate_bits (an IEEE-754 single, e.g. 0x41200000 = 10.0 Hz): sns_std_sensor_config. */
 uint32_t wsn_build_stream(uint8_t *out, uint32_t capacity, uint16_t transaction, const WsnSuid *suid, uint32_t sample_rate_bits);
 /* On-change sensors (ambient light): msg 514 with an empty payload. */
 uint32_t wsn_build_on_change(uint8_t *out, uint32_t capacity, uint16_t transaction, const WsnSuid *suid);
+
+/* Ends the streaming of sensor suid (sns_client's disable request). */
+uint32_t wsn_build_disable(uint8_t *out, uint32_t capacity, uint16_t transaction, const WsnSuid *suid);
 
 /* ---- received messages ---- */
 enum {WSN_KIND_BAD = -1, WSN_KIND_OTHER = 0, WSN_KIND_RESPONSE = 1, WSN_KIND_REPORT = 2};
@@ -71,6 +74,13 @@ int wsn_parse_suid_event(const uint8_t *payload, uint32_t length, char *type, ui
 /* sns_std_sensor_event: up to max_values floats, each scaled by scale and rounded (e.g. 1000: m/s^2 -> mm/s^2), and the status.
  * Returns the number of values, -1 on a bad message. */
 int wsn_parse_std_event(const uint8_t *payload, uint32_t length, int32_t *values, unsigned max_values, int32_t scale, uint32_t *status);
+
+/* The first field of an event that carries one state (the hall sensor's): an enumeration, or a float rounded to an integer. 0 ok, -1 not
+ * such an event. */
+int wsn_parse_state_event(const uint8_t *payload, uint32_t length, int32_t *state);
+
+/* value / 2^shift as the bits of an IEEE-754 single (rounded towards zero). */
+uint32_t wsn_f32_bits(int32_t value, int shift);
 
 /* IEEE-754 single (bits) times scale, rounded to nearest and saturated to [-INT32_MAX, INT32_MAX] (so the result can always be negated),
  * integer arithmetic only. NaN gives 0. */

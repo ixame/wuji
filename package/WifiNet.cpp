@@ -85,8 +85,8 @@ enum {
   kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10, kScanResult = 11,
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
-  kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kAbortScan = 382, kVirtualIfState = 503, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563,
+  kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
+  kAbortScan = 382, kVirtualIfState = 503, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563, kEventFilter = 564,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
 // for the scan-done event.
@@ -835,6 +835,11 @@ int apple80211(bool set, apple80211req &rq) {
       return 0;
     }
     case kScanCacheClear: case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
+    case kEventFilter:
+      // Apple80211FilterMonitoringEvent (24A446): {flag, 256-bit event mask}, 33 bytes; IO80211 filters the events it delivers itself.
+      // Refused, WiFiDeviceScheduleWithQueue gives up before it registers for network changes, so wifid never learns that en0 has an
+      // address and leaves every network after 60 s ("failed to become routable interface").
+      return 0;
     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
     case kVirtualIfState: {
       // Verified 26C5035r setVIRTUAL_IF_STATE: 20-byte apple80211_virtual_if_state
@@ -902,6 +907,12 @@ int apple80211(bool set, apple80211req &rq) {
       return copy_out(rq, &out.res, sizeof out.res);
     }
     return ENOENT; }
+  case kRssiBounds:
+    // {version, min, max, auto-join threshold} in dBm (24A446 Apple80211CopyValue 106: "RSSI_MIN", "RSSI_MAX", "RSSI_THRESHOLD").
+    // Unanswered, wifid keeps its initial threshold of +7 (WiFiDeviceCreate) and turns every known network down as "Below minimum
+    // RSSI threshold", so a saved network is never rejoined after a boot.
+    w[0] = 1; w[1] = static_cast<uint32_t>(-95); w[2] = static_cast<uint32_t>(-20); w[3] = static_cast<uint32_t>(-75);
+    return copy_out(rq, w, 16);
   case kChannelsInfo: {
     // IO80211 passes a 0x2720-byte buffer and reads uint16_t channel count at offset 0xc.
     // Returning version=1, count=0 yields an empty list cleanly instead of -3903.

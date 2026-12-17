@@ -26,10 +26,12 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 extern "C" {
 #include "BootResetCore.h"
+void clock_set_calendar_microtime(clock_sec_t secs, clock_usec_t microsecs);   // private to xnu
 }
 
 extern "C" {volatile int32_t native_buttons_stats[10];}
@@ -123,9 +125,38 @@ bool setup() {
     return true;
 }
 
+// The wall clock from the PMK8850's RTC (SID 0, rtc@6100: "qcom,pmk8350-rtc", Linux rtc-pm8xxx.c: control 0x46 bit 7 running, 0x48..0x4b
+// seconds, little-endian), as UniXNU-pudding's scripts/pudding_keys.c reads it. Read only: HLOS may not set this RTC, so it counts from
+// the PMIC's last power loss and the difference to UTC is kept beside it. Measured under Android on 2026-12-17 (`date +%s` less
+// rtc0/since_epoch); measure again after a full battery drain. wuji-rtc-offset=<seconds>: another one, 0: leave the clock alone.
+constexpr uint32_t kRtcPpid = 0x061;
+constexpr uint32_t kRtcOffset = 1793692318u;
+void clockFromRtc(uint32_t count) {
+    uint32_t offset = kRtcOffset;
+    (void)PE_parse_boot_argn("wuji-rtc-offset", &offset, sizeof offset);
+    if (!offset) return;
+    const int apid = findApid(kRtcPpid, count);
+    uint8_t control = 0, b[4] = {}, again = 0;
+    int rc = apid < 0 ? -2 : br_read8(gObs.va, &gArb, apid, 0x46, &control);
+    for (unsigned tries = 0; !rc && tries < 3; tries++) {   // again when the low byte rolled over between the reads
+        for (unsigned i = 0; !rc && i < 4; i++) rc = br_read8(gObs.va, &gArb, apid, (uint8_t)(0x48 + i), &b[i]);
+        if (!rc) rc = br_read8(gObs.va, &gArb, apid, 0x48, &again);
+        if (again == b[0]) break;
+    }
+    const uint32_t raw = b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+    const uint64_t wall = (uint64_t)raw + offset;
+    clock_sec_t was = 0; clock_usec_t us = 0;
+    clock_get_calendar_microtime(&was, &us);
+    const bool good = !rc && (control & 0x80) && again == b[0] && wall > 1796000000ull && wall < 4102444800ull;
+    if (good) clock_set_calendar_microtime((clock_sec_t)wall, 0);
+    IOLog("wuji rtc: rc %d control %#x raw %u, clock %llu -> %llu%s\n", rc, control, raw, (unsigned long long)was,
+          (unsigned long long)wall, good ? "" : " NOT SET");
+}
+
 void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "buttons");
     if (!setup()) return;
+    clockFromRtc((uint32_t)native_buttons_stats[7]);
     native_buttons_stats[0] = 3;
     uint32_t last = 0;
     unsigned quietMs = 0, beatMs = 0, beats = 0, powerMs = 0;

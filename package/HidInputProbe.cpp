@@ -3,6 +3,7 @@
 // owned offline input source. No entitlement or original provider is replaced.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/c++/OSIterator.h>
@@ -16,6 +17,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" IOService *wuji_motion_hid_allocate(unsigned kind);   // HidDevices/NativeHidInput.cpp
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -189,6 +191,18 @@ void native_hid_input_observed(unsigned event,int result) {
     }
 }
 __attribute__((noinline)) void native_hid_checkpoint(void) { __asm__ volatile("" ::: "memory"); }
+// What MobileGestalt (24A446) looks for in the device tree: "accel" and "gyro" at /arm-io answer the accelerometer and gyroscope
+// capabilities, "function-button_halleffect" at /buttons the hall sensor, without which backboardd has no cover.
+static void publishSensorCapabilities(void) {
+    static const struct {char node[12],key[28];} answers[]={
+        {"/arm-io","accel"},{"/arm-io","gyro"},{"/buttons","function-button_halleffect"}};
+    for(unsigned i=0;i<sizeof(answers)/sizeof(answers[0]);++i) {
+        IORegistryEntry *entry=IORegistryEntry::fromPath(answers[i].node,gIODTPlane);
+        const bool set=entry && (entry->getProperty(answers[i].key) || entry->setProperty(answers[i].key,(unsigned long long)1,32));
+        IOLog("wuji motion: %s %s: %s\n",answers[i].node,answers[i].key,set?"published":"not published");
+        OSSafeReleaseNULL(entry);
+    }
+}
 void native_hid_input_probe(void) {
     unsigned enabled=0;
     if(!PE_parse_boot_argn("offline-hid-input",&enabled,sizeof(enabled)) || enabled!=1)return;
@@ -240,6 +254,18 @@ void native_hid_input_probe(void) {
                         IOService *touch=native_hid_touch_allocate();
                         bool touchStarted=touch && touch->metaCast("IOHIDDevice") && touch->init() && touch->attach(resource) && touch->start(resource);
                         if(!touchStarted && touch){touch->detach(resource);OSSafeReleaseNULL(touch);}
+                    }
+                    // The motion, light and cover devices, only with the sensors that feed them (wuji-f bit 0x40).
+                    unsigned wujiF=0;
+                    PE_parse_boot_argn("wuji-f",&wujiF,sizeof(wujiF));
+                    if(started && (wujiF&0x40))publishSensorCapabilities();
+                    for(unsigned kind=0;started && (wujiF&0x40) && kind<7;++kind) {
+                        IOService *motion=wuji_motion_hid_allocate(kind);
+                        const bool attached=motion && motion->init() && motion->attach(resource);
+                        if(!attached || !motion->start(resource)) {
+                            if(attached)motion->detach(resource);
+                            OSSafeReleaseNULL(motion);
+                        }
                     }
                     // The offline devices live for this bounded boot. Its
                     // service attachment and timer remain genuine live objects.

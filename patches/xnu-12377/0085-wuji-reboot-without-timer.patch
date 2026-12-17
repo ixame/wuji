@@ -1,0 +1,62 @@
+With wuji-autoreset=0 too: a reboot that user space asks for resets the device, and the watchdog ends a hang or a panic.
+
+The held reboot (0016) is turned into a reset by the timed reset's thread (0035), and that thread did not start when the timer was
+off; neither did the watchdog. So on a daily image Settings > Shut Down, a restart from the host, the low-battery guard and every
+kernel panic stopped at a dead screen until the power key was held. Both now always run; only the timer is optional.
+--- a/bsd/kern/kern_xxx.c	2026-12-17 14:01:27
++++ b/bsd/kern/kern_xxx.c	2026-12-17 14:11:34
+@@ -560,11 +560,12 @@
+ 	uint32_t last_rounds = 0;
+ 	uint64_t last_seq = 0, still_since = 0;
+ 	int stall_reports = 0;
++	boolean_t stopping = FALSE;
+ 	for (;;) {
+ 		assert_wait_timeout((event_t)&wuji_autoreset_secs, THREAD_UNINT, 1000, NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 		uint64_t now = wuji_uptime_ns();
+-		{
++		if (wuji_autoreset_secs > 0) {
+ 			uint32_t rounds = &boot_log_rounds ? boot_log_rounds : 0;
+ 			uint64_t seq = wuji_log_seq();
+ 			if (rounds != last_rounds || seq != last_seq || seq == 0) {
+@@ -584,13 +585,21 @@
+ 		if (wuji_snapshot_taken && snapshot_ns == 0) {
+ 			snapshot_ns = now;
+ 		}
+-		if (snapshot_ns && now - snapshot_ns >= 10 * NSEC_PER_SEC) {
++		if (wuji_autoreset_secs > 0 && snapshot_ns && now - snapshot_ns >= 10 * NSEC_PER_SEC) {
+ 			wuji_autoreset_now("crash-loop snapshot");
++		}
++		if (wuji_reboot_asked_ns && !stopping) {
++			/* No more pings: the watchdog resets the device in at most 30 s, in case the last log flush never returns. */
++			extern void boot_reset_watchdog_stop(void) __attribute__((weak_import));
++			if (&boot_reset_watchdog_stop) {
++				boot_reset_watchdog_stop();
++			}
++			stopping = TRUE;
+ 		}
+ 		if (wuji_reboot_asked_ns && now - wuji_reboot_asked_ns >= 5 * NSEC_PER_SEC) {
+ 			wuji_autoreset_now("user space asked for a reboot");
+ 		}
+-		if (now >= (uint64_t)wuji_autoreset_secs * NSEC_PER_SEC) {
++		if (wuji_autoreset_secs > 0 && now >= (uint64_t)wuji_autoreset_secs * NSEC_PER_SEC) {
+ 			if (!wuji_snapshot_taken) {
+ 				wuji_snapshot();
+ 			}
+@@ -606,15 +615,12 @@
+ 	extern void wuji_log_start(void);
+ 	wuji_log_start();
+ 	(void)PE_parse_boot_argn("wuji-autoreset", &wuji_autoreset_secs, sizeof(wuji_autoreset_secs));
+-	if (wuji_autoreset_secs <= 0) {
+-		return;
+-	}
+ 	{
+ 		/* A hang or a panic stops every thread, the reset below included: the Gunyah watchdog (UniXNU-sheng's BootReset.c, 30 s,
+ 		 * pinged every 10 s while the kernel runs) then resets the device. */
+ 		extern int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) __attribute__((weak_import));
+ 		char text[160] = "no BootReset";
+-		int rc = &boot_reset_watchdog ? boot_reset_watchdog((uint32_t)wuji_autoreset_secs + 30, text, sizeof(text)) : -1;
++		int rc = &boot_reset_watchdog ? boot_reset_watchdog(wuji_autoreset_secs > 0 ? (uint32_t)wuji_autoreset_secs + 30 : 0, text, sizeof(text)) : -1;
+ 		printf("wuji-autoreset: %s (%d)\n", text, rc);
+ 	}
+ 	const uint64_t ver = wuji_psci(0x84000000ULL, 0, 0);

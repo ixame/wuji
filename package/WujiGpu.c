@@ -297,7 +297,8 @@ sweet_gic_counts(uint64_t *fired, uint64_t *unregistered, uint64_t *hard_disable
 #define SCM_GPU_INIT_REGS 0x01u
 #define GPU_ALWAYS_EN_REQ (1u << 0)
 #define GPU_TSENSE_EN_REQ (1u << 3)
-#define GPU_CLX_EN_REQ    (1u << 1)     /* wuji: qcom_scm.h QCOM_SCM_GPU_CLX_EN_REQ */
+#define GPU_BCL_EN_REQ    (1u << 1)     /* qcom_scm.h QCOM_SCM_GPU_BCL_EN_REQ, KGSL kgsl_util.h */
+#define GPU_CLX_EN_REQ    (1u << 2)     /* qcom_scm.h QCOM_SCM_GPU_CLX_EN_REQ (gpufix: was bit 1, the BCL bit) */
 
 #define GCC_PA            0x00100000u
 #define GCC_GPU_CFG_AHB   0x71004u     /* gcc_gpu_cfg_ahb_clk CBCR */
@@ -635,6 +636,12 @@ gpu_level2(void)
 		}
 	}
 	gpu_step("gpu_cc clocks (cxo, hub, gmu, ahb, smmu_vote) on");
+	/* gpucc-kaanapali.c gpu_cc_kaanapali_critical_cbcrs: the GMU's RSC, which takes the GX rail down and up in IFPC, runs on these. */
+	printf("[PUGPU]: GPUCC always-on clocks before: rscc_xo %08x cxo %08x rscc_hub %08x hub %08x\n", gpu_rd(gpu_cc, 0x9004),
+	    gpu_rd(gpu_cc, 0x9008), gpu_rd(gpu_cc, 0x93e8), gpu_rd(gpu_cc, 0x93ec));
+	gpu_wr(gpu_cc, 0x9008, gpu_rd(gpu_cc, 0x9008) | CBCR_CLK_ENABLE);
+	gpu_wr(gpu_cc, 0x93e8, gpu_rd(gpu_cc, 0x93e8) | CBCR_CLK_ENABLE);
+	gpu_wr(gpu_cc, 0x9004, gpu_rd(gpu_cc, 0x9004) | CBCR_CLK_ENABLE);
 	(void)gpu_branch_on(GPUCC_CXO, "gpu_cc_cxo");
 	(void)gpu_branch_on(GPUCC_HUB_CX_INT, "gpu_cc_hub_cx_int");
 	(void)gpu_branch_on(GPUCC_CX_GMU, "gpu_cc_cx_gmu");
@@ -701,6 +708,31 @@ gpu_set_rcg(uint32_t cmd_off, uint32_t cfg_val)
 	return ok;
 }
 
+static bool gpu_tz_regs_ok;
+
+/*
+ * KGSL gen8_enable_ahb_timeout_detection, right after the clocks and GPU_INIT_REGS as gen8_gmu_first_boot: a CX AHB access
+ * that stalls longer than 2^18 hub cycles (1.75 ms at 150 MHz, under gen8_2_0 noc_timeout_us 3410) ends as an error response
+ * instead of a NoC timeout that resets the board. ADRENO_AHB_CNTL_DEFAULT | 18 = 0x1b12; GEN8_GPU_CX_MISC_CX_AHB_*_CNTL
+ * 0x27810..0x27814 (AON, GMU, CP, VBIF_SMMU, HOST). wuji-gpu-ahb=0: off.
+ */
+static void
+gpu_ahb_timeout(void)
+{
+	uint32_t on = 1;
+	(void)PE_parse_boot_argn("wuji-gpu-ahb", &on, sizeof(on));
+	if (!gpu_gmu) gpu_gmu = ml_io_map(GMU_PA, GMU_SIZE);
+	if (!on || !gpu_gmu) {
+		printf("[PUGPU]: AHB timeout off\n");
+		return;
+	}
+	for (uint32_t i = 0; i < 5; i++) {
+		gpu_wr(gpu_gmu, 0x03d9e040u + 4u * i - GMU_PA, 0x1b12u);
+	}
+	printf("[PUGPU]: AHB timeout %08x x5 (aon %08x host %08x)\n", 0x1b12u, gpu_rd(gpu_gmu, 0x03d9e040u - GMU_PA),
+	    gpu_rd(gpu_gmu, 0x03d9e050u - GMU_PA));
+}
+
 static bool
 gpu_level3(void)
 {
@@ -727,12 +759,15 @@ gpu_level3(void)
 	pandora_scm_call(SCM_FN(6, 1), SCM_ARGS(1), id, 0, &a0, &a1);
 	printf("[PUGPU]: SCM is_call_avail(gpu, init_regs) -> a0 %#llx a1 %#llx\n", a0, a1);
 	gpu_step("SCM GPU_INIT_REGS (ALWAYS_EN | TSENSE_EN)");
-	uint32_t clx = 1;   /* wuji: as upstream a6xx_gmu_secure_init for A840 (clx_tbl set): CLX_EN_REQ too */
+	/* KGSL gen8_scm_gpu_init_cx_regs: ALWAYS | BCL | CLX | TSENSE; the GMU features follow only if TZ took them. */
+	uint32_t clx = 0, bcl = 1;   /* gpufix: CLX off by default (CLX on reset the board within ~20 level changes) */
 	(void)PE_parse_boot_argn("wuji-gpu-clx", &clx, sizeof(clx));
-	pandora_scm_call(SCM_FN(SCM_SVC_GPU, SCM_GPU_INIT_REGS), SCM_ARGS(1),
-	    GPU_ALWAYS_EN_REQ | GPU_TSENSE_EN_REQ | (clx ? GPU_CLX_EN_REQ : 0), 0, &a0, &a1);
-	printf("[PUGPU]: SCM GPU_INIT_REGS(%#x) -> a0 %#llx a1 %#llx\n",
-	    GPU_ALWAYS_EN_REQ | GPU_TSENSE_EN_REQ, a0, a1);
+	(void)PE_parse_boot_argn("wuji-gpu-bcl", &bcl, sizeof(bcl));
+	const uint32_t req = GPU_ALWAYS_EN_REQ | GPU_TSENSE_EN_REQ | (bcl ? GPU_BCL_EN_REQ : 0) | (clx ? GPU_CLX_EN_REQ : 0);
+	pandora_scm_call(SCM_FN(SCM_SVC_GPU, SCM_GPU_INIT_REGS), SCM_ARGS(1), req, 0, &a0, &a1);
+	gpu_tz_regs_ok = a0 == 0;
+	printf("[PUGPU]: SCM GPU_INIT_REGS(%#x) -> a0 %#llx a1 %#llx\n", req, a0, a1);
+	gpu_ahb_timeout();
 	return a0 == 0;
 }
 
@@ -1138,6 +1173,7 @@ gmu_hfi_init(void)
 	clean_dcache64((addr64_t)h->pa, (unsigned)h->bytes, TRUE);
 }
 
+static uint32_t gpu_pm(void);
 static bool
 gpu_level5(void)
 {
@@ -1165,6 +1201,9 @@ gpu_level5(void)
 
 	/* a6xx_gmu_fw_start, a8xx path. */
 	gpu_step("GMU: FAL veto, firmware, HFI table, configuration");
+	const bool ifpc = (gpu_pm() & 2u) != 0;   /* WG_PM_IFPC, defined below */
+	/* KGSL gen8_gmu_register_config: "Init the power state register before GMU turns on GX". Mainline leaves it out. */
+	if (ifpc) gmu_wr(0x1f7e9, 0xf);
 	gmu_wr(GMU_CX_FALNEXT_INTF, 1);
 	gmu_wr(GMU_CX_FAL_INTF, 1);
 	bool loaded = gmu_fw_load(fw, fwlen);
@@ -1187,6 +1226,11 @@ gpu_level5(void)
 	}
 	gpu_wr(gbif, 0, 0x20023000);    /* a840_gbif GBIF_CX_CONFIG, written again for a8xx */
 	gpu_wr(gbif, 0, 0x20023000);
+	if (ifpc) {
+		gpu_wr(gpu_regs, 0x3c45u * 4, 1u << 3);   /* GBIF_HALT, as KGSL writes it before the GMU boots */
+		printf("[PUGPU]: IFPC: rpmh power state %08x gbif halt %08x before the GMU starts\n", gmu_rd(0x1f7e9),
+		    gpu_rd(gpu_regs, 0x3c45u * 4));
+	}
 	gmu_wr(GMU_MRC_GBIF_QOS_CTRL, 0x33);
 	gmu_wr(GMU_SYS_BUS_CONFIG, 1);  /* a6xx_gmu_power_config; a8xx returns after these three */
 	gmu_wr(GMU_ICACHE_CONFIG, 1);
@@ -1230,6 +1274,89 @@ gpu_level5(void)
 #define GMU_GMU2HOST_INTR_INFO    0x1f992u
 #define GMU_GMU2HOST_INTR_MASK    0x1f993u
 #define GMU_HOST2GMU_INTR_SET     0x1f994u
+
+/*
+ * wuji: GPU power management the way KGSL does it on this GPU, boot-arg wg-pm (default 0):
+ *   1  the GMU and hub clocks follow the DDR vote (gmu_core_scale_gmu_frequency)
+ *   2  IFPC: the GMU turns GX off after 300 us without work (gen8_hfi_send_ifpc_feature_ctrl, upstream ADRENO_QUIRK_IFPC)
+ * With IFPC, OOB GPU_SET is held from level 8 to the end of level 14 (as hw_init under upstream's OOB) and released there;
+ * after that every CPU access to a GX register takes gpu_gx_get, or is the fenced WPTR write, or runs under KEEPALIVE.
+ */
+#define WG_PM_GMUCLK 1u
+#define WG_PM_IFPC   2u
+#define WG_PM_NOIRQ  8u        /* experiment: the GPU's interrupt line is masked before GX is released */
+#define WG_PM_RAILS  16u       /* experiment: the apps RSC holds CX, MX and the GPU's top DDR votes before GX is released */
+#define WG_PM_TRACE  4u        /* IFPC start in logged steps, a second or more apart, so the log on disk names the last one */
+static uint32_t gpu_top_bcm[8][2], gpu_top_bcms;   /* the highest bandwidth row: address, command */
+static bool gpu_oob_held;      /* bring-up: OOB GPU_SET stays set between the levels (IFPC only) */
+static bool gpu_ifpc_live;     /* the restore list is written and the bring-up's OOB is released */
+static uint32_t gpu_gx_refs;
+static lck_grp_t gpu_gx_grp;
+static lck_mtx_t gpu_gx_lock;
+
+static uint32_t
+gpu_pm(void)
+{
+	static int32_t pm = -1;
+	if (pm < 0) {
+		uint32_t v = 0;
+		(void)PE_parse_boot_argn("wg-pm", &v, sizeof(v));
+		pm = (int32_t)(v & 0xffu);
+	}
+	return (uint32_t)pm;
+}
+
+/* a6xx_gmu_set_oob(GMU_OOB_GPU_SET), non-legacy bits. */
+static bool
+gpu_oob_request(void)
+{
+	bool ok;
+	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 30);
+	(void)gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1u << 31, 1u << 31, 100000, &ok);
+	gmu_wr(GMU_GMU2HOST_INTR_CLR, 1u << 31);
+	return ok;
+}
+
+static bool
+gpu_oob_up(void)
+{
+	if (gpu_oob_held) return true;
+	const bool ok = gpu_oob_request();
+	gpu_oob_held = ok && (gpu_pm() & WG_PM_IFPC);
+	return ok;
+}
+
+static void
+gpu_oob_down(void)
+{
+	if (!gpu_oob_held) gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
+}
+
+/* Runtime: GX on and kept on until gpu_gx_put. Thread context. Free without IFPC (level 14 holds the OOB for good). */
+static bool
+gpu_gx_get(void)
+{
+	if (!gpu_ifpc_live) return true;
+	lck_mtx_lock(&gpu_gx_lock);
+	bool ok = gpu_gx_refs > 0 || gpu_oob_request();
+	if (ok) {
+		gpu_gx_refs++;
+	} else {
+		gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
+		GPU_LOG("[PUGPU] IFPC: OOB GPU_SET not acked, GX registers left alone\n");
+	}
+	lck_mtx_unlock(&gpu_gx_lock);
+	return ok;
+}
+
+static void
+gpu_gx_put(void)
+{
+	if (!gpu_ifpc_live) return;
+	lck_mtx_lock(&gpu_gx_lock);
+	if (gpu_gx_refs && --gpu_gx_refs == 0) gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
+	lck_mtx_unlock(&gpu_gx_lock);
+}
 #define HFI_QUEUE_DWORDS          1024u
 #define HFI_F2H_MSG_ERROR         100u
 #define HFI_H2F_MSG_TABLE         15u
@@ -1238,7 +1365,7 @@ gpu_level5(void)
 /*
  * Wuji native OPPs. Live KGSL frequencies match both DT tables 2 and 3,
  * including all rail levels, ACD values and bandwidth ranges. Keep the
- * known 18+off wire layout. The 1300 MHz row is inventory only.
+ * known N+off wire layout (19 with 1300 MHz, as Android).
  */
 struct gpu_opp { uint32_t hz, level, acd; uint8_t bw, bw_min, bw_max; };
 static const struct gpu_opp gpu_opps_legacy[] __attribute__((section("__DATA_CONST,__const"))) = {
@@ -1260,6 +1387,7 @@ static const struct gpu_opp gpu_opps_legacy[] __attribute__((section("__DATA_CON
 	{ 1050000000, 0x1a0, 0x88295ffd, 9, 8, 10 },
 	{ 1100000000, 0x1b0, 0x88295ffd, 11, 10, 11 },
 	{ 1200000000, 0x1c0, 0xa02e5ffd, 11, 10, 11 },
+	{ 1300000000, 0x1c4, 0x802d5ffd, 11, 11, 11 },   /* DT pwrlevels-2 and -3 @0; on wuji's live KGSL list */
 };
 /* gpu-hyper: adapted from ios-hyper drivers/board/adreno_gen8.c gpu_speeds[] (APSL-2.0, from dada's hakios Adreno driver):
  * bin 0xfc's levels without 191, 282 and 461 MHz, so 15 levels + off fit KGSL's 16. Indices: 1 160, 2 222, 3 342, 4 382,
@@ -1504,13 +1632,31 @@ gpu_acd_enable(void)
 #define LIMIT(feature, domain, en, sid, mit, cur) \
 	(uint32_t)(feature) | ((uint32_t)(domain) << 8), (en), 0, 0, 0, (sid), (mit), (cur)
 
+/* KGSL gen8_hfi_send_bcl_feature_ctrl: HFI_FEATURE_BCL with gen8_2_x bcl_data (response type 1, throttle 83/75/62). */
+#define HFI_FEATURE_BCL       11u
+#define GEN8_2_X_BCL_DATA     ((62u << 15) | (75u << 8) | (83u << 1) | 0x1u)
+static void
+gpu_bcl_enable(void)
+{
+	uint32_t on = 1;
+	(void)PE_parse_boot_argn("wuji-gpu-bcl", &on, sizeof(on));
+	if (!on || !gpu_tz_regs_ok) {
+		printf("[PUGPU]: BCL off (%s)\n", on ? "GPU_INIT_REGS failed" : "wuji-gpu-bcl=0");
+		return;
+	}
+	static uint32_t ctrl[4];
+	ctrl[1] = HFI_FEATURE_BCL; ctrl[2] = 1; ctrl[3] = GEN8_2_X_BCL_DATA;
+	const bool ok = hfi_send(HFI_H2F_FEATURE_CTRL, ctrl, 4);
+	printf("[PUGPU]: BCL: FEATURE_CTRL %s (data %08x)\n", ok ? "ACKED" : "NOT ACKED", GEN8_2_X_BCL_DATA);
+}
+
 static void
 gpu_clx_enable(void)
 {
-	uint32_t on = 1;
+	uint32_t on = 0;   /* gpufix: wuji-gpu-clx=1 to enable */
 	(void)PE_parse_boot_argn("wuji-gpu-clx", &on, sizeof(on));
-	if (!on) {
-		printf("[PUGPU]: CLX off (wuji-gpu-clx=0)\n");
+	if (!on || !gpu_tz_regs_ok) {
+		printf("[PUGPU]: CLX off (%s)\n", on ? "GPU_INIT_REGS failed" : "wuji-gpu-clx=0");
 		return;
 	}
 	static uint32_t ctrl[4], clx[2 + 12], ctrl2[4];
@@ -1535,6 +1681,79 @@ gpu_clx_enable(void)
 	const bool ok4 = ok3 && hfi_send(HFI_H2F_MSG_TABLE_ID, lim, (uint32_t)(sizeof(lim) / 4));
 	printf("[PUGPU]: CLX: FEATURE_CTRL %s, table %s; IFF_PCLX %s, limits table %s\n", ok ? "ACKED" : "NOT ACKED",
 	    ok2 ? "ACKED" : "NOT ACKED", ok3 ? "ACKED" : "NOT ACKED", ok4 ? "ACKED" : "NOT ACKED");
+}
+
+/* KGSL gen8_hfi_send_ifpc_feature_ctrl with GEN8_GMU_LONG_IFPC_HYST (300 us of 19.2 MHz ticks). */
+#define HFI_FEATURE_IFPC      9u
+static void
+gpu_ifpc_enable(void)
+{
+	if (!(gpu_pm() & WG_PM_IFPC)) return;
+	static uint32_t ctrl[4];
+	ctrl[1] = HFI_FEATURE_IFPC; ctrl[2] = 1; ctrl[3] = 0x1680u;
+	const bool ok = hfi_send(HFI_H2F_FEATURE_CTRL, ctrl, 4);
+	printf("[PUGPU]: IFPC: FEATURE_CTRL %s (hysteresis 300 us)\n", ok ? "ACKED" : "NOT ACKED");
+}
+
+/*
+ * gmu_core_scale_gmu_frequency (KGSL): the GMU clock follows the DDR vote, wuji DT qcom,gmu-perf-ddr-bw 5285156 / 6074218 / 10687500
+ * KBps -> qcom,gmu-freq-table 475 / 575 / 700 / 750 MHz (CX levels 0x38 / 0x40 / 0x80 / 0x100), the hub clock with it (hub_opp_table
+ * 150 / 200 / 300 / 400 MHz). The RCG stays on PLL0's even output and PLL0 itself slews (Linux __alpha_pll_trion_set_rate with the
+ * Lucid 5LPE latch bits, gpucc-kaanapali.c tables). CX comes first: one apps vote at 0x180, the DT's boot proxy level, above every level.
+ */
+#include "Sm8850Platform/Sm8850Rpmh.h"
+static const struct { uint32_t kbps, mhz, l, alpha, hub_cfg, hub_mhz; } gmu_clks[] __attribute__((section("__DATA_CONST,__const"))) = {
+	{ 0,        475, 0x31, 0x7aaa, 0x603, 150 },
+	{ 5285156,  575, 0x3b, 0xe556, 0x505, 200 },
+	{ 6074218,  700, 0x48, 0xeaab, 0x503, 300 },
+	{ 10687500, 750, 0x4e, 0x2000, 0x502, 400 },
+};
+static uint32_t gmu_clk_at, gmu_clk_moves, gmu_clk_mhz = 475;
+static bool gmu_clk_off;
+
+static bool
+gpu_pll0_rate(uint32_t l, uint32_t alpha)
+{
+	gpu_wr(gpu_cc, 0x10, (gpu_rd(gpu_cc, 0x10) & ~0xffffu) | l);
+	gpu_wr(gpu_cc, 0x14, alpha);
+	gpu_wr(gpu_cc, 0x0, gpu_rd(gpu_cc, 0x0) | (1u << 14));          /* latch the input */
+	__asm__ volatile ("dsb sy" ::: "memory");
+	delay(1);
+	const bool ack = (gpu_rd(gpu_cc, 0x0) & (1u << 13)) != 0;
+	gpu_wr(gpu_cc, 0x0, gpu_rd(gpu_cc, 0x0) & ~(1u << 14));
+	bool lock;
+	(void)gpu_poll(gpu_cc, 0x0, 1u << 31, 1u << 31, 1500, &lock);
+	delay(100);
+	return ack && lock;
+}
+
+/* Thread context, after the DDR vote was taken. */
+static void
+gpu_gmu_clock(uint32_t kbps)
+{
+	static bool ready;
+	if (!(gpu_pm() & WG_PM_GMUCLK) || gmu_clk_off) return;
+	if (!ready) {
+		ready = true;
+		uint32_t mx = 0, cx = 0;
+		const int e1 = wuji_rpmh_arc("mx.lvl", 0x180, &mx), e2 = wuji_rpmh_arc("cx.lvl", 0x180, &cx);
+		const bool pll = (gpu_rd(gpu_cc, GPUCC_GMU_RCG + 4u) & 0x700u) == 0x200u && (gpu_rd(gpu_cc, 0x0) & (1u << 31));
+		gmu_clk_off = e1 || e2 || !pll;
+		GPU_LOG("[PUGPU] GMU clock: mx.lvl index %u (%d), cx.lvl index %u (%d), pll0 %s: scaling %s\n", mx, e1, cx, e2, pll ? "ok" : "not used",
+		    gmu_clk_off ? "off" : "on");
+		if (gmu_clk_off) return;
+	}
+	uint32_t want = 0;
+	for (uint32_t i = 1; i < sizeof(gmu_clks) / sizeof(gmu_clks[0]); i++) if (kbps >= gmu_clks[i].kbps) want = i;
+	if (want == gmu_clk_at) return;
+	const bool ok = gpu_pll0_rate(gmu_clks[want].l, gmu_clks[want].alpha) && gpu_set_rcg(GPUCC_HUB_RCG, gmu_clks[want].hub_cfg);
+	if (gmu_clk_moves++ < 12 || !ok) {
+		GPU_LOG("[PUGPU] GMU clock %u -> %u MHz, hub %u MHz%s (pll0 %08x l %08x alpha %08x)\n", gmu_clk_mhz, gmu_clks[want].mhz,
+		    gmu_clks[want].hub_mhz, ok ? "" : " FAILED, scaling ends", gpu_rd(gpu_cc, 0x0), gpu_rd(gpu_cc, 0x10), gpu_rd(gpu_cc, 0x14));
+	}
+	gmu_clk_at = want;
+	gmu_clk_mhz = gmu_clks[want].mhz;
+	gmu_clk_off = !ok;
 }
 
 /* a6xx_hfi_send_msg: msg[0] is filled with the header; true when the GMU acked without error. */
@@ -1670,9 +1889,9 @@ gpu_level6(void)
 				printf("[PUGPU]: mx level %#x not in cmd-db\n", level);
 				return false;
 			}
-			dep = (0x3fffu << 14) | (j << 8) | 0xff;
+			dep = (0x3ffffu << 14) | (j << 8) | 0xff;   /* KGSL gen8 setup_gx_arc_votes: 0x3FFFF << 14 */
 		}
-		g[3 * i] = gxv;
+		g[3 * i] = i ? gxv : 0;         /* KGSL setup_gx_arc_votes: the off level's vote is 0, whatever cmd-db says */
 		g[3 * i + 1] = dep;
 		g[3 * i + 2] = i ? gpu_opps[i - 1].hz / 1000 : 0;
 	}
@@ -1766,6 +1985,11 @@ gpu_level7(void)
 			ddr_data[8 * i + j] = v;
 		}
 	}
+	gpu_top_bcms = MIN((uint32_t)NBCM, 8u);
+	for (unsigned j = 0; j < gpu_top_bcms; j++) {
+		gpu_top_bcm[j][0] = ddr_addrs[j];
+		gpu_top_bcm[j][1] = ddr_data[8 * (NBW - 1) + j];
+	}
 	bw[1] = NBW;
 	bw[3] = NBCM;
 	for (unsigned j = 0; j < NBCM; j++) {
@@ -1795,7 +2019,9 @@ gpu_level7(void)
 		return false;
 	}
 	gpu_acd_enable();
+	gpu_bcl_enable();
 	gpu_clx_enable();
+	gpu_ifpc_enable();
 	static uint32_t fw_start[2], start[1];
 	fw_start[1] = 0;        /* handle */
 	ok = hfi_send(HFI_H2F_MSG_CORE_FW_START, fw_start, 2);
@@ -1831,7 +2057,7 @@ static uint32_t gpu_gov_cap(uint32_t target);
 static uint32_t
 wuji_gpu_ceiling(uint32_t mhz)
 {
-	if (mhz < 160 || mhz > 1050) mhz = 500;
+	if (mhz < 160 || mhz > 1300) mhz = 500;
 	uint32_t level = 1;
 	while (level + 1 < NGPU && gpu_opps[level].hz <= mhz * 1000000u) ++level;
 	return level;
@@ -1845,6 +2071,23 @@ wuji_gpu_bandwidth(uint32_t level, uint32_t requested)
 }
 
 static uint32_t gpu_fixed_perf, gpu_fixed_bw;   /* the level-8 vote, for P11's row */
+static uint32_t gpu_vote_at, gpu_vote_bw_at;   /* the last level and bus index the GMU took (split votes) */
+
+/*
+ * KGSL gen8_hwsched_dcvs_set: bw[31:16] is the AB vote, INVALID_AB_VALUE (0xffff) when there is none (adreno_gmu_bus_ab_quantize;
+ * with gmu_ab an AB of 0 is never sent). Ours sent AB 0 on every vote. wuji-gpu-ab=0: the old AB 0.
+ */
+static uint32_t
+gpu_ab_none(void)
+{
+	static int32_t on = -1;
+	if (on < 0) {
+		uint32_t v = 1;
+		(void)PE_parse_boot_argn("wuji-gpu-ab", &v, sizeof(v));
+		on = v != 0;
+	}
+	return on ? 0xffff0000u : 0u;
+}
 
 static bool
 gpu_level8(void)
@@ -1884,9 +2127,11 @@ gpu_level8(void)
 	bwi = wuji_gpu_bandwidth(perf, bwi);
 	gpu_fixed_perf = perf;
 	gpu_fixed_bw = bwi;
+	gpu_vote_at = perf;
+	gpu_vote_bw_at = bwi;
 	vote[1] = 1;            /* ack_type: blocking */
 	vote[2] = perf;         /* perf index */
-	vote[3] = bwi;          /* bw index */
+	vote[3] = bwi | gpu_ab_none();   /* bw index; AB none as KGSL */
 	bool voted = hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4);
 	printf("[PUGPU]: HFI GX vote %u MHz, %u KBps %s; pwr_clk_status %08x intr info %08x\n",
 	    gpu_opps[perf - 1].hz / 1000000, gpu_ddr_kbps[bwi], voted ? "ACKED" : "NOT ACKED",
@@ -1895,9 +2140,8 @@ gpu_level8(void)
 		return false;
 	}
 	/* a6xx_gmu_set_oob(GMU_OOB_GPU_SET), non-legacy bits, as a8xx hw_init starts */
-	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 30);
-	uint32_t info = gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1u << 31, 1u << 31, 100000, &ok);
-	gmu_wr(GMU_GMU2HOST_INTR_CLR, 1u << 31);
+	ok = gpu_oob_up();
+	const uint32_t info = gmu_rd(GMU_GMU2HOST_INTR_INFO);
 	printf("[PUGPU]: OOB GPU_SET %s (intr info %08x, pwr_clk_status %08x)\n", ok ? "acked" : "NOT ACKED",
 	    info, gmu_rd(GMU_PWR_CLK_STATUS));
 	if (!ok) {
@@ -1912,7 +2156,7 @@ gpu_level8(void)
 		printf("[PUGPU]: RBBM_STATUS %08x\n", gpu_rd(gpu, 4 * RBBM_STATUS_A8XX));
 	}
 	/* a6xx_gmu_clear_oob(GMU_OOB_GPU_SET) */
-	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
+	gpu_oob_down();
 	return voted && ok;
 }
 
@@ -2047,10 +2291,10 @@ ring_kick(void)
 			break;
 		}
 		delay(10);
-	} while (++tries < 200);
+	} while (++tries < (gpu_ifpc_live ? 2000u : 200u));
 	{
 		static uint32_t wptr_post_logs;
-		if (!gpu_ready || tries != 0 || wptr_post_logs < 32u) {
+		if (gpu_ifpc_live ? tries > 100 : (!gpu_ready || tries != 0 || wptr_post_logs < 32u)) {
 			if (gpu_ready && tries == 0) {
 				wptr_post_logs++;
 			}
@@ -2092,9 +2336,7 @@ gpu_level10(void)
 		return false;
 	}
 	/* a6xx_gmu_set_oob(GMU_OOB_GPU_SET), held for the whole level */
-	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 30);
-	(void)gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1u << 31, 1u << 31, 100000, &ok);
-	gmu_wr(GMU_GMU2HOST_INTR_CLR, 1u << 31);
+	ok = gpu_oob_up();
 	printf("[PUGPU]: OOB GPU_SET %s, pwr_clk_status %08x\n", ok ? "acked" : "NOT ACKED", gmu_rd(GMU_PWR_CLK_STATUS));
 	if (!ok || (gmu_rd(GMU_PWR_CLK_STATUS) & 3)) {
 		return false;
@@ -2102,7 +2344,7 @@ gpu_level10(void)
 
 	gpu_step("CP: hw_init registers, SQE start");
 	gw(CP_APERTURE_CNTL_HOST, 0);
-	gw(GBIF_HALT, 0);
+	if (!(gpu_pm() & WG_PM_IFPC)) gw(GBIF_HALT, 0);   /* IFPC: KGSL's BIT(3) from gpu_level5 stays */
 	(void)gr(GBIF_HALT);
 	gw(RBBM_GBIF_HALT, 0);
 	(void)gr(RBBM_GBIF_HALT);
@@ -2170,7 +2412,7 @@ gpu_level10(void)
 		    ((const uint32_t *)gpu_bufs[2].va)[0]);
 	}
 	/* a6xx_gmu_clear_oob(GMU_OOB_GPU_SET) */
-	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
+	gpu_oob_down();
 	return init;
 }
 
@@ -2318,9 +2560,7 @@ static bool
 gpu_level11(void)
 {
 	bool ok;
-	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 30);
-	(void)gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1u << 31, 1u << 31, 100000, &ok);
-	gmu_wr(GMU_GMU2HOST_INTR_CLR, 1u << 31);
+	ok = gpu_oob_up();
 	if (!ok) {
 		printf("[PUGPU]: OOB GPU_SET NOT ACKED\n");
 		return false;
@@ -2351,7 +2591,7 @@ gpu_level11(void)
 			    idle ? "consumed" : "NOT consumed", v);
 		}
 	}
-	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
+	gpu_oob_down();
 	gpu_zap_ok = secure_off && wrote;
 	return gpu_zap_ok;
 }
@@ -2370,9 +2610,7 @@ static bool
 gpu_level12(void)
 {
 	bool ok;
-	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 30);
-	(void)gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1u << 31, 1u << 31, 100000, &ok);
-	gmu_wr(GMU_GMU2HOST_INTR_CLR, 1u << 31);
+	ok = gpu_oob_up();
 	if (!ok) {
 		printf("[PUGPU]: OOB GPU_SET NOT ACKED\n");
 		return false;
@@ -2402,7 +2640,7 @@ gpu_level12(void)
 		    gr(CP_IB1_INIT_SIZE_PIPE));
 	}
 	gw(CP_APERTURE_CNTL_HOST, 0);
-	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
+	gpu_oob_down();
 	return idle && v == 0x1b000012;
 }
 
@@ -2884,6 +3122,10 @@ ring_put_n(uint32_t op, const uint32_t *p, uint32_t n)
 	}
 }
 
+/* Where each submission ends in the ring: with IFPC the room is counted from the last retired one, not from CP_RB_RPTR. */
+#define GPU_RING_ENDS 64u
+static uint32_t gpu_ring_end[GPU_RING_ENDS];
+
 /* One submission as a7xx_submit (Linux) and NativeAdrenoRing frame it: BR, the context entry of
  * a6xx_set_pagetable on the first one, cache flush and invalidate, THREAD (BR 1 or BOTH 3) and
  * IFPC off, the IB, then the fence: scratch, CCU invalidates, BV timestamp, BR waits for it,
@@ -2935,6 +3177,7 @@ gpu_submit(const uint64_t *ib, const uint32_t *dwords, unsigned n, uint32_t thre
 	ring_put_n(0x46, fw, 4);                                 /* ring timestamp, IRQ */
 	v = 3; ring_put_n(0x17, &v, 1);
 	v = 0x100; ring_put_n(0x65, &v, 1);                      /* IFPC on */
+	gpu_ring_end[seq % GPU_RING_ENDS] = ring_wptr;
 	ring_kick();
 	return seq;
 }
@@ -2981,9 +3224,7 @@ gpu_level13(void)
 	printf("[PUGPU]: test buffer pa %#llx at iova %#llx; table pages used %u of %u\n", bo_pa,
 	    GPU_TEST_IOVA, gpu_smmu.tnext, gpu_smmu.tpages);
 
-	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 30);
-	(void)gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1u << 31, 1u << 31, 100000, &ok);
-	gmu_wr(GMU_GMU2HOST_INTR_CLR, 1u << 31);
+	ok = gpu_oob_up();
 	if (!ok) {
 		printf("[PUGPU]: OOB GPU_SET NOT ACKED\n");
 		return false;
@@ -3012,7 +3253,7 @@ gpu_level13(void)
 		printf("[PUGPU]: submission %u: buffer word %u = %08x (want %08x)\n", seq, k, w, 0x13130000u + k);
 		all = f && w == 0x13130000u + k;
 	}
-	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
+	gpu_oob_down();
 	return all;
 }
 
@@ -3238,7 +3479,12 @@ static bool gpu_irq_on;                          /* waiters sleep on gpu_fence_c
 static int gpu_irq_state;                        /* 0 none, 1 starting, 2 on, 3 off (refused or given up) */
 static void (*gpu_irq_enable)(void);             /* PandoraAdrenoGpu.cpp: enable the event source */
 static uint64_t gpu_irq_count, gpu_irq_fences, gpu_irq_empty, gpu_wait_sleeps, gpu_wait_missed;
-static uint32_t gpu_irq_other, gpu_irq_empty_run;
+static uint32_t gpu_irq_other, gpu_irq_empty_run, gpu_irq_fenced;
+static uint32_t gpu_irq_fenced_run;
+#define GMU_PWR_COL_KEEPALIVE     0x1f7e4u
+#define GMU_AO_AHB_FENCE_CTRL     0x23b10u
+#define GMU_AO_COUNTER_L          0x1f840u
+#define GMU_AO_COUNTER_H          0x1f841u
 
 /* gpu-hyper: in the fence interrupt, the time on the GPU of the fence that just retired (see gpu_sub_abs). */
 static void
@@ -3267,9 +3513,35 @@ int pandora_gpu_irq(void);
 int
 pandora_gpu_irq(void)
 {
+	/* gen8_irq_handler: GX may go off once the status is read, so KEEPALIVE first, then wait for the AHB fence to open. */
+	const bool ifpc = gpu_ifpc_live;
+	if (ifpc) {
+		gmu_wr(GMU_PWR_COL_KEEPALIVE, 1);
+		unsigned us = 0;
+		while (gmu_rd(GMU_AO_AHB_FENCE_CTRL) != 0 && us < 100) {
+			delay(1);
+			us++;
+		}
+		if (us == 100 && gmu_rd(GMU_AO_AHB_FENCE_CTRL) != 0) {
+			gpu_irq_fenced++;
+			gmu_wr(GMU_PWR_COL_KEEPALIVE, 0);
+			/* The line is level-triggered and cannot be cleared behind the fence: 100 us per entry never reaches the storm guard's
+			 * rate, so count here and go back to polling instead of holding the boot CPU (and UFS's interrupt) for good. */
+			if (++gpu_irq_fenced_run >= 16) {
+				__atomic_store_n(&gpu_irq_on, false, __ATOMIC_RELEASE);
+				gpu_irq_state = 3;
+				thread_wakeup((event_t)&gpu_fence_chan);
+				return 1;
+			}
+			thread_wakeup((event_t)&gpu_fence_chan);
+			return 0;
+		}
+	}
+	gpu_irq_fenced_run = 0;
 	const uint32_t st = gr(RBBM_INT_0_STATUS);
 	gpu_irq_count++;
 	if (st == 0) {
+		if (ifpc) gmu_wr(GMU_PWR_COL_KEEPALIVE, 0);
 		gpu_irq_empty++;
 		if (++gpu_irq_empty_run >= 64) {
 			__atomic_store_n(&gpu_irq_on, false, __ATOMIC_RELEASE);
@@ -3281,6 +3553,10 @@ pandora_gpu_irq(void)
 	}
 	gpu_irq_empty_run = 0;
 	gw(RBBM_INT_CLEAR_CMD, st);
+	if (ifpc) {
+		(void)gr(RBBM_INT_0_STATUS);     /* the clear is posted before GX may go off */
+		gmu_wr(GMU_PWR_COL_KEEPALIVE, 0);
+	}
 	if (st & RBBM_INT_CP_CACHE_FLUSH_TS) {
 		gpu_irq_fences++;
 		if (__atomic_load_n(&gpu_gov_frames, __ATOMIC_RELAXED)) {
@@ -3305,8 +3581,12 @@ gpu_irq_start(void)
 	if (!__atomic_compare_exchange_n(&gpu_irq_state, &expect, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		return;
 	}
-	const uint32_t stale = gr(RBBM_INT_0_STATUS);
-	gw(RBBM_INT_CLEAR_CMD, stale);
+	const bool gx = gpu_gx_get();
+	const uint32_t stale = gx ? gr(RBBM_INT_0_STATUS) : 0;
+	if (gx) {
+		gw(RBBM_INT_CLEAR_CMD, stale);
+		gpu_gx_put();
+	}
 	gpu_irq_enable();
 	/* wuji: the enable may have refused (attach failed), and once attached the handler may turn the line off (storm, 64 empty)
 	 * at any moment (pandora_gpu_irq_refuse: state 3, then gpu_irq_on cleared). Here on first, then 1 -> 2 only if nobody
@@ -3955,9 +4235,20 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 	const uint64_t t_looked = mach_absolute_time();
 	const uint32_t size = (uint32_t)(gpu_bufs[0].bytes / 4), need = 128 + 4 * n;
 	for (unsigned t = 0; !err; t++) {
-		uint32_t rptr = gr(CP_RB_RPTR);
-		if (((rptr - ring_wptr - 1) & (size - 1)) >= need) {
-			break;
+		uint32_t rptr;
+		if (gpu_ifpc_live) {
+			/* The retired submission's last few dwords may still be unread: 64 to spare. */
+			flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
+			const uint32_t done = ((const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF))[1], open = gpu_seqno - done;
+			rptr = gpu_ring_end[done % GPU_RING_ENDS];
+			if (open < GPU_RING_ENDS - 1 && ((rptr - ring_wptr - 1) & (size - 1)) >= need + 64) {
+				break;
+			}
+		} else {
+			rptr = gr(CP_RB_RPTR);
+			if (((rptr - ring_wptr - 1) & (size - 1)) >= need) {
+				break;
+			}
 		}
 		if (t == 10000) {
 			err = EBUSY;
@@ -4094,6 +4385,12 @@ uint64_t pandora_gpu_timestamp(void);
 uint64_t
 pandora_gpu_timestamp(void)
 {
+	if (gpu_ifpc_live) {            /* gen8_read_alwayson: the GMU's copy, readable with GX off */
+		uint32_t h = gmu_rd(GMU_AO_COUNTER_H), l = gmu_rd(GMU_AO_COUNTER_L);
+		const uint32_t h2 = gmu_rd(GMU_AO_COUNTER_H);
+		if (h2 != h) l = gmu_rd(GMU_AO_COUNTER_L);
+		return ((uint64_t)h2 << 32) | l;
+	}
 	lck_mtx_lock(&gpu_lock);
 	uint32_t hi = gr(0x8e8), lo = gr(0x8e7), hi2 = gr(0x8e8);
 	if (hi2 != hi) {
@@ -4314,6 +4611,126 @@ gpu_level15(void)
 	    br_gmemp, gr(0x62), gr(0x8b6), gr(0xe01), gr(0x3c00));
 }
 
+static const uint32_t ifpc_regs[] __attribute__((section("__DATA_CONST,__const"))) = {
+	0x440, 0x5ec, 0xae02, 0xae03, 0xae05, 0xae08, 0xae09, 0xae0a, 0xae0f, 0x500, 0x58f, 0xae6c, 0xae73, 0xae74, 0xae76,
+	0xae12, 0xae13, 0x8b6, 0x850, 0x851, 0x852, 0x853, 0x854, 0x855, 0x856, 0x857, 0x858, 0x859, 0x85a, 0x85b, 0x85c,
+	0x85d, 0x85e, 0x85f, 0x860, 0x861, 0x862, 0x863, 0x864, 0x865, 0x866, 0x867, 0x868, 0x869, 0x86a, 0x86b, 0x86c, 0x86d,
+	0x86e, 0x86f, 0x870, 0x871, 0x872, 0x873, 0x874, 0x875, 0x876, 0x877, 0x878, 0x879, 0x87a, 0x87b, 0x87c, 0x87d, 0x87e,
+	0x87f, 0x880, 0x881, 0x882, 0x883, 0x884, 0x88f,
+};
+static const uint32_t ifpc_preempt_regs[] __attribute__((section("__DATA_CONST,__const"))) = {
+	0xae6b, 0xae6d, 0xe01, 0xe10, 0xe12, 0xf01, 0xf02, 0xe04, 0xf08, 0xf09, 0xf0a, 0xf0b, 0xf06, 0xf07, 0xf04, 0xf05,
+	0xe16, 0xe06, 0xe07, 0xe08, 0xe09, 0xe11, 0x8f00, 0xae10, 0xae11, 0xb604, 0xb600, 0xb602, 0xb606, 0xb607, 0xb608,
+	0xb609, 0xb60a, 0xb60b, 0xb60c, 0xb60d, 0xb60e, 0xb60f, 0xb610, 0xb611, 0xb612, 0xb613, 0xb614, 0xb615, 0xb616,
+	0xb617, 0xb618, 0xb619,
+};
+static const struct { uint32_t off, pipes; } ifpc_pipe_regs[] __attribute__((section("__DATA_CONST,__const"))) = {
+	{ 0x8600, 0x6 }, { 0x8700, 0x6 }, { 0x8702, 0x6 }, { 0x9e0a, 0x6 }, { 0x9e50, 0x6 }, { 0x9f20, 0x6 }, { 0x9e22, 0x6 },
+	{ 0x9e23, 0x6 }, { 0x9e64, 0x6 }, { 0x9e0d, 0x6 }, { 0x8e07, 0x2 }, { 0x8e06, 0x2 }, { 0x8e08, 0x2 }, { 0x8f00, 0x2 },
+	{ 0x8e01, 0x6 }, { 0x8f01, 0x2 }, { 0x8e04, 0x6 }, { 0x8f02, 0x2 }, { 0xa600, 0x6 }, { 0xa639, 0x6 }, { 0xa63a, 0x6 },
+	{ 0xa63b, 0x6 }, { 0xa63c, 0x6 }, { 0x9741, 0x6 }, { 0x8b4, 0xfe }, { 0x8b8, 0xfe }, { 0x84e, 0xe }, { 0x8af, 0xe },
+	{ 0x8e09, 0x2 }, { 0x8e0a, 0x2 }, { 0x8e50, 0x2 },
+};
+#define IFPC_LIST_OFF   0x800u          /* in scratch: the address CP_ME_INIT got (level 10) */
+#define IFPC_LIST_BYTES 0x800u
+
+/*
+ * gen8_patch_pwrup_reglist (KGSL, gen8_2_0 lists; upstream a8xx_patch_pwrup_reglist): what the SQE writes back when GX comes on
+ * again. struct cpu_gpu_lock { gpu_req, cpu_req, turn, u8 ifpc_len, u8 preemption_len, u16 dynamic_len }, then pairs (register,
+ * value), then triplets (aperture, register, value). Then the OOB of the bring-up goes and the GMU may turn GX off.
+ */
+static void
+gpu_ifpc_start(void)
+{
+	if (!gpu_oob_held) return;
+	lck_mtx_lock(&gpu_lock);
+	const bool trace = (gpu_pm() & WG_PM_TRACE) != 0;
+	uint32_t *l = (uint32_t *)(gpu_bufs[2].va + IFPC_LIST_OFF), *d = l + 4, dyn = 0;
+	if (trace) { GPU_LOG("[PUGPU] IFPC: 1 reading the global lists\n"); gpu_sleep(2500); }
+	const uint32_t n1 = sizeof(ifpc_regs) / 4, n2 = sizeof(ifpc_preempt_regs) / 4;
+	gw(CP_APERTURE_CNTL_HOST, 0);
+	for (uint32_t i = 0; i < n1; i++) { *d++ = ifpc_regs[i]; *d++ = gr(ifpc_regs[i]); }
+	for (uint32_t i = 0; i < n2; i++) { *d++ = ifpc_preempt_regs[i]; *d++ = gr(ifpc_preempt_regs[i]); }
+	if (trace) { GPU_LOG("[PUGPU] IFPC: 2 reading the pipe lists\n"); gpu_sleep(2500); }
+	for (uint32_t pipe = 1; pipe <= 7; pipe++) {
+		if (pipe == 3) continue;        /* no LPAC here */
+		for (uint32_t i = 0; i < sizeof(ifpc_pipe_regs) / sizeof(ifpc_pipe_regs[0]); i++) {
+			if (!(ifpc_pipe_regs[i].pipes & (1u << pipe))) continue;
+			*d++ = pipe << 12; *d++ = ifpc_pipe_regs[i].off; *d++ = gr_pipe(pipe, ifpc_pipe_regs[i].off);
+			dyn++;
+		}
+	}
+	gw(CP_APERTURE_CNTL_HOST, 0);
+	l[0] = l[1] = l[2] = 0;
+	l[3] = n1 | (n2 << 8) | (dyn << 16);
+	const uint32_t bytes = (uint32_t)((uintptr_t)d - (uintptr_t)l);
+	clean_dcache64((addr64_t)gpu_bufs[2].pa + IFPC_LIST_OFF, IFPC_LIST_BYTES, TRUE);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	const uint32_t cp = gr(0x8e7), ao = gmu_rd(GMU_AO_COUNTER_L);
+	GPU_LOG("[PUGPU] IFPC: restore list %u + %u pairs, %u triplets, %u bytes; always-on cp %08x gmu %08x; releasing GX\n", n1, n2, dyn,
+	    bytes, cp, ao);
+	if (bytes > IFPC_LIST_BYTES) panic("wuji: IFPC list of %u bytes", bytes);
+	lck_grp_init(&gpu_gx_grp, "wuji-gpu-gx", LCK_GRP_ATTR_NULL);
+	lck_mtx_init(&gpu_gx_lock, &gpu_gx_grp, LCK_ATTR_NULL);
+	__atomic_store_n(&gpu_ifpc_live, true, __ATOMIC_SEQ_CST);
+	gpu_oob_held = false;
+	GPU_LOG("[PUGPU] IFPC: always-on clocks rscc_xo %08x cxo %08x rscc_hub %08x hub %08x\n", gpu_rd(gpu_cc, 0x9004),
+	    gpu_rd(gpu_cc, 0x9008), gpu_rd(gpu_cc, 0x93e8), gpu_rd(gpu_cc, 0x93ec));
+	if (gpu_pm() & WG_PM_NOIRQ) {
+		extern int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
+		GPU_LOG("[PUGPU] IFPC: GPU interrupt masked -> %d\n", armcpu_spi_mask ? armcpu_spi_mask(332, true) : -1);
+		pandora_gpu_irq_refuse();
+	}
+	if (gpu_pm() & WG_PM_RAILS) {
+		extern int wuji_rpmh_arc(const char *, uint32_t, uint32_t *);
+		extern int wuji_rpmh_write(const uint32_t *, const uint32_t *, unsigned, unsigned *);
+		uint32_t a[4], v[4], cxi = 0, mxi = 0;
+		const unsigned n = MIN(gpu_top_bcms, 4u);
+		for (unsigned j = 0; j < n; j++) { a[j] = gpu_top_bcm[j][0]; v[j] = gpu_top_bcm[j][1]; }
+		const int m = wuji_rpmh_arc("mx.lvl", 0x180, &mxi), c = wuji_rpmh_arc("cx.lvl", 0x180, &cxi);
+		const int b = n ? wuji_rpmh_write(a, v, n, NULL) : -1;
+		GPU_LOG("[PUGPU] IFPC: apps votes mx %u -> %d, cx %u -> %d, %u bandwidth commands -> %d\n", mxi, m, cxi, c, n, b);
+	}
+	if (trace) {
+		static const uint32_t hold_us[] = { 1000, 5000, 50000 };
+		for (uint32_t k = 0; k < sizeof(hold_us) / 4; k++) {
+			GPU_LOG("[PUGPU] IFPC: release %u: GX free for %u us; irqs %llu fenced %llu\n", k, hold_us[k],
+			    (unsigned long long)gpu_irq_count, (unsigned long long)gpu_irq_fenced);
+			gpu_sleep(2500);
+			gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
+			uint32_t p = 0, r = 0, f = 0, off_us = 0;
+			for (uint32_t us = 0; us < MIN(hold_us[k], 5000u); us += 50) {
+				delay(50);
+				p = gmu_rd(GMU_PWR_CLK_STATUS); r = gmu_rd(0x1f7e9); f = gmu_rd(GMU_AO_AHB_FENCE_CTRL);
+				if (!off_us && p) off_us = us + 50;
+			}
+			if (hold_us[k] > 5000) gpu_sleep(hold_us[k] / 1000);
+			p = gmu_rd(GMU_PWR_CLK_STATUS); r = gmu_rd(0x1f7e9); f = gmu_rd(GMU_AO_AHB_FENCE_CTRL);
+			/* Logged before the wake-up: a tablet lost here died of the collapse, one lost after it of the power-up. */
+			GPU_LOG("[PUGPU] IFPC: release %u: GX still free: pwr_clk %08x rpmh %08x fence %08x (first change %u us)\n", k, p, r,
+			    f, off_us);
+			gpu_sleep(2500);
+			GPU_LOG("[PUGPU] IFPC: release %u: asking for GX\n", k);
+			gpu_sleep(2500);
+			const bool on = gpu_oob_request();
+			const uint32_t p2 = gmu_rd(GMU_PWR_CLK_STATUS), f2 = gmu_rd(GMU_AO_AHB_FENCE_CTRL);
+			GPU_LOG("[PUGPU] IFPC: release %u: before pwr_clk %08x rpmh %08x fence %08x (first change %u us); OOB %s pwr_clk %08x fence %08x\n",
+			    k, p, r, f, off_us, on ? "acked" : "NOT acked", p2, f2);
+			gpu_sleep(2500);
+			if (!on) panic("wuji: IFPC OOB lost");
+			uint32_t bad = 0;
+			for (uint32_t i = 0; i < n1 + n2; i++) {
+				const uint32_t v = gr(l[4 + 2 * i]);
+				if (v != l[5 + 2 * i] && bad++ < 8) GPU_LOG("[PUGPU] IFPC: register %05x is %08x, was %08x\n", l[4 + 2 * i], v, l[5 + 2 * i]);
+			}
+			GPU_LOG("[PUGPU] IFPC: release %u: %u of %u registers differ; rptr %u wptr %u\n", k, bad, n1 + n2, gr(CP_RB_RPTR), gr(CP_RB_WPTR));
+		}
+	}
+	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
+	lck_mtx_unlock(&gpu_lock);
+}
+_Static_assert(16 + 8 * (sizeof(ifpc_regs) + sizeof(ifpc_preempt_regs)) / 4 < IFPC_LIST_BYTES, "IFPC list");
+
 /* Level 14: hold OOB GPU_SET, open the user interface, and use it once from the kernel the way
  * the user client will: a buffer, mapped at the window start, an IB in it, submit, wait, free.
  * With level 15 asked for, the rest of hw_init comes first, before any client can open. */
@@ -4321,9 +4738,7 @@ static bool
 gpu_level14(bool rest)
 {
 	bool ok;
-	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 30);
-	(void)gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1u << 31, 1u << 31, 100000, &ok);
-	gmu_wr(GMU_GMU2HOST_INTR_CLR, 1u << 31);
+	ok = gpu_oob_up();
 	if (!ok) {
 		printf("[PUGPU]: OOB GPU_SET NOT ACKED\n");
 		return false;
@@ -4373,6 +4788,7 @@ gpu_level14(bool rest)
 		printf("[PUGPU]: self-test free -> %d\n", f);
 		pandora_gpu_close(c);
 	}
+	if (good && rest) gpu_ifpc_start();
 	return good;
 }
 
@@ -4555,6 +4971,7 @@ gpu_hang_walk(const char *name, uint64_t base, uint32_t init, uint64_t cp_ib2, b
 static void
 gpu_hang_dump(uint32_t ring)
 {
+	if (!gpu_gx_get()) return;
 	printf("[PUGPU] HANG: ring timestamp %u, issued %u, rbbm %08x int0 %08x cp int %08x "
 	    "rptr %u rptr bv %u wptr %u\n", ring, gpu_seqno, gr(RBBM_STATUS_A8XX), gr(RBBM_INT_0_STATUS),
 	    gr(CP_INTERRUPT_STATUS_GLOBAL), gr(CP_RB_RPTR), gr(CP_RB_RPTR_BV), ring_wptr);
@@ -4624,6 +5041,7 @@ gpu_hang_dump(uint32_t ring)
 			    h->first, (unsigned long long)h->ib0, h->dw0, (unsigned long long)h->ibn, h->dwn);
 		}
 	}
+	gpu_gx_put();
 }
 
 /*
@@ -4669,10 +5087,11 @@ gpu_watch(void)
 		const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
 		flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
 		uint32_t ring = mem[1], fsr = gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x58);
-		if (ring != last_ring || fsr != last_fsr) {
+		if ((ring != last_ring || fsr != last_fsr) && gpu_gx_get()) {
 			printf("[PUGPU] WATCH: %u s ring timestamp %u (issued %u) rbbm %08x cp int %08x rptr %u wptr %u; "
 			    "table pages %u of %u\n", (t + 1) * 5, ring, gpu_seqno, gr(RBBM_STATUS_A8XX),
 			    gr(CP_INTERRUPT_STATUS_GLOBAL), gr(CP_RB_RPTR), ring_wptr, gpu_smmu.tnext, gpu_smmu.tpages);
+			gpu_gx_put();
 			last_ring = ring;
 		} else if ((int32_t)(last_issued - ring) > 0 && ring != dumped) {
 			/* 0196: work that was already pending at the last tick, no progress since (bb22's
@@ -4723,6 +5142,8 @@ const uint32_t pandora_gpu_level_count = (WUJI_GPU_VARIANT & GPU_VAR_GX15) ? GPU
 #define GMU_AO_GPU_CX_BUSY_MASK       0x23b0eu
 #define GMU_POWER_COUNTER_ENABLE_A8   0x1fc10u
 #define GMU_POWER_COUNTER_SELECT_XO0  0x1fc40u
+#define GMU_POWER_COUNTER_SELECT_XO1  0x1fc41u   /* countable 4: IFPC entries (a8xx hw_init) */
+#define GMU_POWER_COUNTER_XO1_L       0x1fca2u
 #define GMU_POWER_COUNTER_XO0_L       0x1fca0u
 #define GMU_POWER_COUNTER_XO0_H       0x1fca1u
 #define DCVS_TICK_MS        16u
@@ -4762,10 +5183,13 @@ gpu_fault_check(void)
 	const uint32_t ring = mem[1];
 	const struct gpu_hist *h = &gpu_hist[(ring + 1) % GPU_HIST];
 	const bool known = h->seq == ring + 1 && h->client >= 0 && h->client < (int)GPU_MAX_CLIENTS;
+	const bool gx = gpu_gx_get();
+	const uint32_t client_pf = gx ? gr(UCHE_CLIENT_PF_A8XX) : 0;
+	if (gx) gpu_gx_put();
 	printf("[PUGPU] FAULT: fsr %08x far %08x%08x fsynr0 %08x fsynr1 %08x uche client pf %08x; retired %u issued %u; "
 	    "next fence %u client %d (%s) thread %u ibs %u ib0 %llx+%u\n", fsr,
 	    gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x64), far_lo, gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x68),
-	    gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x6c), gr(UCHE_CLIENT_PF_A8XX), ring, gpu_seqno, h->seq, h->client,
+	    gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x6c), client_pf, ring, gpu_seqno, h->seq, h->client,
 	    known ? gpu_clients[h->client].name : "?", h->thread, h->n, (unsigned long long)h->ib0, h->dw0);
 }
 
@@ -4789,14 +5213,56 @@ gpu_retired(void)
 	return mem[1];
 }
 
+/* One GX_BW_PERF_VOTE; 0xff in a field: unchanged (KGSL INVALID_DCVS_IDX). */
 static bool
-gpu_vote(uint32_t perf)
+gpu_vote_raw(uint32_t freq, uint32_t bw)
 {
 	static uint32_t vote[4];
 	vote[1] = 1;            /* ack_type: blocking */
-	vote[2] = perf;
-	vote[3] = wuji_gpu_bandwidth(perf, gpu_opps[perf - 1].bw);      /* the level's qcom,bus-freq */
+	vote[2] = freq;
+	vote[3] = bw | gpu_ab_none();
 	return hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4);
+}
+
+/*
+ * KGSL kgsl_pwrctrl_pwrlevel_change: raising, the bus vote (gen8_hwsched_bus_set) goes before the clock (gen8_hwsched_clock_set);
+ * lowering, the clock goes first. Each is its own message with the other field 0xff, and an unchanged bus level is not sent.
+ * wuji-gpu-split=0: the old combined vote.
+ */
+static bool
+gpu_vote(uint32_t perf)
+{
+	static int32_t split = -1;
+	if (split < 0) {
+		uint32_t v = 1;
+		(void)PE_parse_boot_argn("wuji-gpu-split", &v, sizeof(v));
+		split = v != 0;
+	}
+	const uint32_t bw = wuji_gpu_bandwidth(perf, gpu_opps[perf - 1].bw);   /* the level's qcom,bus-freq */
+	if (!split || !gpu_vote_at) {
+		const bool ok = gpu_vote_raw(perf, bw);
+		if (ok) {
+			gpu_vote_at = perf;
+			gpu_vote_bw_at = bw;
+			gpu_gmu_clock(gpu_ddr_kbps[bw]);
+		}
+		return ok;
+	}
+	const bool up = perf > gpu_vote_at;
+	if (up && bw != gpu_vote_bw_at) {
+		if (!gpu_vote_raw(0xffu, bw)) return false;
+		gpu_vote_bw_at = bw;
+	}
+	if (perf != gpu_vote_at) {
+		if (!gpu_vote_raw(perf, 0xffu)) return false;
+		gpu_vote_at = perf;
+	}
+	if (!up && bw != gpu_vote_bw_at) {
+		if (!gpu_vote_raw(0xffu, bw)) return false;
+		gpu_vote_bw_at = bw;
+	}
+	gpu_gmu_clock(gpu_ddr_kbps[gpu_vote_bw_at]);
+	return true;
 }
 
 /* The lowest level up to TOP whose frequency is at least HZ (TOP when none is). */
@@ -5021,7 +5487,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
  * anything is drawn; nothing submitted and all done for 300 ms: rest at 222 MHz and sleep until the next submission, which wakes
  * at about 900 MHz (902); work in hand with nothing retired for 5 s: the resting level; a vote the GMU does not ack ends the
  * governor and the level stays. wuji's changes: the busy share comes from the GMU's XO busy counter (as the DCVS thread), the
- * frame time from the fence interrupt (gpu_frame_note), the ceiling is 1050 MHz (ios-hyper's top) under wuji_cpu's GPU thermal
+ * frame time from the fence interrupt (gpu_frame_note), the ceiling is wg-max (up to 1300 MHz) under wuji_cpu's GPU thermal
  * and body caps, the bandwidth of each level is its DT bus-freq (as ios-hyper), and each crossing of 500 <-> 578 MHz is logged.
  */
 #define GOV_LOOK_MS        16u
@@ -5045,9 +5511,11 @@ gpu_gmu_health(const char *who, uint32_t level)
 	uint32_t *rq = hfi_q(1), *dq = hfi_q(2);
 	hfi_inval(rq, 48);
 	hfi_inval(dq, 48);
-	GPU_LOG("[PUGPU] %s: at %u MHz; GMU ao_irq %08x g2h %08x resp r/w %u/%u dbg r/w %u/%u init %08x pwr_clk %08x rpmh %08x\n", who,
+	GPU_LOG("[PUGPU] %s: at %u MHz; GMU ao_irq %08x g2h %08x resp r/w %u/%u dbg r/w %u/%u init %08x pwr_clk %08x rpmh %08x "
+	    "gmu %u MHz (%u moves) ifpc %u fenced irqs %u\n", who,
 	    gpu_opps[level - 1].hz / 1000000, gmu_rd(GMU_AO_HOST_INTR_STATUS), gmu_rd(GMU_GMU2HOST_INTR_INFO), rq[10], rq[11], dq[10],
-	    dq[11], gmu_rd(GMU_CM3_FW_INIT_RESULT), gmu_rd(GMU_PWR_CLK_STATUS), gmu_rd(0x1f7e9));
+	    dq[11], gmu_rd(GMU_CM3_FW_INIT_RESULT), gmu_rd(GMU_PWR_CLK_STATUS), gmu_rd(0x1f7e9),
+	    gmu_clk_mhz, gmu_clk_moves, gmu_rd(GMU_POWER_COUNTER_XO1_L), gpu_irq_fenced);
 }
 
 /* GX_BW_PERF_VOTE for LEVEL with bandwidth index BW. */
@@ -5057,8 +5525,13 @@ gpu_vote_bw(uint32_t level, uint32_t bw)
 	static uint32_t vote[4];
 	vote[1] = 1;            /* ack_type: blocking */
 	vote[2] = level;
-	vote[3] = wuji_gpu_bandwidth(level, bw);
-	return hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4);
+	vote[3] = wuji_gpu_bandwidth(level, bw) | gpu_ab_none();
+	const bool ok = hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4);
+	if (ok) {
+		gpu_vote_at = level;
+		gpu_vote_bw_at = vote[3] & 0xffffu;
+	}
+	return ok;
 }
 
 static uint32_t gov_crossings;
@@ -5116,6 +5589,7 @@ gpu_gov_thread(void *arg, wait_result_t result)
 	(void)result;
 	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
 	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
+	gmu_wr(GMU_POWER_COUNTER_SELECT_XO1, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO1) & ~0xffu) | 4u);
 	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
 	const uint32_t top = wuji_gov_top, rest = gpu_level_for(GOV_REST_HZ, top);
 	const uint32_t least = gpu_level_for(GOV_LEAST_HZ, top), wake = gpu_level_for(GOV_WAKE_HZ, top);

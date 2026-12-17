@@ -1,0 +1,17 @@
+The watchdog stops being pinged 30 s after the timed reset should have run.
+
+v10-pm22-1 stayed off USB for good: its threads still ran (the watchdog was pinged), but the timed reset waits for the log on
+UFS first, and that never came back. With a deadline the Gunyah watchdog ends such a boot too. Only with wuji-autoreset=N.
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+index 80c5470..a0c95ef 100644
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -614,7 +614,7 @@ wuji_autoreset_start(void)
+ 		 * pinged every 10 s while the kernel runs) then resets the device. */
+ 		extern int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) __attribute__((weak_import));
+ 		char text[160] = "no BootReset";
+-		int rc = &boot_reset_watchdog ? boot_reset_watchdog(0, text, sizeof(text)) : -1;
++		int rc = &boot_reset_watchdog ? boot_reset_watchdog((uint32_t)wuji_autoreset_secs + 30, text, sizeof(text)) : -1;
+ 		printf("wuji-autoreset: %s (%d)\n", text, rc);
+ 	}
+ 	const uint64_t ver = wuji_psci(0x84000000ULL, 0, 0);

@@ -79,7 +79,7 @@ uint32_t wsn_build_request(uint8_t *out, uint32_t capacity, uint16_t transaction
     return WSN_QMI_HEADER + tlvs;
 }
 
-uint32_t wsn_build_suid_lookup(uint8_t *out, uint32_t capacity, uint16_t transaction, const char *data_type)
+uint32_t wsn_build_suid_lookup(uint8_t *out, uint32_t capacity, uint16_t transaction, const char *data_type, int default_only)
 {
     uint8_t payload[64];
     Pb b = {payload, 0, sizeof payload};
@@ -89,7 +89,7 @@ uint32_t wsn_build_suid_lookup(uint8_t *out, uint32_t capacity, uint16_t transac
     /* sns_suid_req {string data_type = 1; bool register_updates = 2; bool default_only = 3;} */
     putBytes(&b, 1, (const uint8_t *)data_type, n);
     putTag(&b, 2, 0); putVarint(&b, 1);
-    putTag(&b, 3, 0); putVarint(&b, 1);
+    putTag(&b, 3, 0); putVarint(&b, default_only ? 1 : 0);
     if (b.at > b.cap) return 0;
     static const WsnSuid lookup __attribute__((section("__DATA_CONST,__const"))) = {WSN_SUID_LOOKUP_WORD, WSN_SUID_LOOKUP_WORD};   /* not __TEXT */
     return wsn_build_request(out, capacity, transaction, &lookup, WSN_MSGID_SUID_REQ, payload, b.at);
@@ -107,6 +107,11 @@ uint32_t wsn_build_stream(uint8_t *out, uint32_t capacity, uint16_t transaction,
 uint32_t wsn_build_on_change(uint8_t *out, uint32_t capacity, uint16_t transaction, const WsnSuid *suid)
 {
     return wsn_build_request(out, capacity, transaction, suid, WSN_MSGID_ON_CHANGE_CONFIG, 0, 0);
+}
+
+uint32_t wsn_build_disable(uint8_t *out, uint32_t capacity, uint16_t transaction, const WsnSuid *suid)
+{
+    return wsn_build_request(out, capacity, transaction, suid, WSN_MSGID_CLIENT_DISABLE, 0, 0);
 }
 
 /* ---- QMI ---- */
@@ -271,6 +276,29 @@ int wsn_parse_std_event(const uint8_t *payload, uint32_t length, int32_t *values
     }
     if (r < 0) return -1;
     return (int)(count < max_values ? count : max_values);
+}
+
+int wsn_parse_state_event(const uint8_t *payload, uint32_t length, int32_t *state)
+{
+    PbField f;
+    uint32_t at = 0;
+    while (nextField(payload, length, &at, &f) > 0) {
+        if (f.field != 1) continue;
+        if (f.wire == 0 && f.value < 256) {*state = (int32_t)f.value; return 0;}
+        if (f.wire == 5) {*state = wsn_f32_scaled((uint32_t)f.value, 1); return 0;}
+        if (f.wire == 2 && f.length >= 4) {*state = wsn_f32_scaled(le32(f.data), 1); return 0;}
+        return -1;
+    }
+    return -1;
+}
+
+uint32_t wsn_f32_bits(int32_t value, int shift)
+{
+    if (!value) return 0;
+    const uint32_t m = value < 0 ? 0u - (uint32_t)value : (uint32_t)value;
+    const int top = 31 - __builtin_clz(m);
+    const uint32_t mantissa = top > 23 ? m >> (top - 23) : m << (23 - top);
+    return (value < 0 ? 0x80000000u : 0) | (uint32_t)(top - shift + 127) << 23 | (mantissa & 0x7fffff);
 }
 
 int32_t wsn_f32_scaled(uint32_t bits, int32_t scale)

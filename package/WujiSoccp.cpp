@@ -43,6 +43,7 @@ extern "C" {
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "ShengAdsp.h"
+extern "C" void wuji_audio_ipcc_doorbell(uint32_t id) __attribute__((weak_import));
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -142,6 +143,7 @@ void ipccIrq(void *) {
         // sheng's QCOM_IPCC_CLIENT_LPASS (3) is the ADSP; the SOCCP is client 13 with the same signals (pandora's ed_soccp).
         if (id == qcom_ipcc_id(kClient, QCOM_IPCC_SIGNAL_SMP2P)) bits |= kEvSmp2p;
         else if (id == qcom_ipcc_id(kClient, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
+        else if (&wuji_audio_ipcc_doorbell) wuji_audio_ipcc_doorbell(id);   // the audio DSP's: its thread wakes (WujiAudio.cpp)
     }
     if (!bits) return;
     wuji_soccp_stats[2] = wuji_soccp_stats[2] + 1;

@@ -56,6 +56,7 @@
 #include <vm/vm_map_xnu.h>
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
+#include <kern/debug.h>
 #include "WujiLog.h"
 
 #define WUJI_F_UIPROBE 0x00008000u  /* proposed bit: the feature was assigned none; the lead confirms before use */
@@ -342,12 +343,15 @@ static void uip_worker(void *arg, wait_result_t wr __unused) {
  */
 #define WUJI_F_AUDIO 0x00000004u
 #define AMX_PERIOD_S 10u
-#define AMX_INSTANCES 2u
-#define AMX_ROWS 30u
-#define AMX_UNTIL_S 1200u
+#define AMX_INSTANCES 4u
+#define AMX_ROWS 800u
+#define AMX_UNTIL_S 2400u
 #define AMX_VISITS (256u * 1024u)   /* as 0067's MEMLIMIT_LEDGER_TAG_VISITS */
 
 static const char kAmxName[] UIP_CONST = "audiomxd";
+/* wuji: the two interface processes as well (v15-pm1-1: both stopped at the first touch while the kernel ran on). */
+static const char kAmxBoard[] UIP_CONST = "SpringBoard";
+static const char kAmxBack[] UIP_CONST = "backboardd";
 /* After the KB values: the walk ran, hit its visit cap, or found no map (task ending). */
 static const char kAmxWalk[3][2] UIP_CONST = {"", "+", "?"};
 
@@ -372,11 +376,51 @@ struct amx_state {
     uint32_t last[AMX_INSTANCES];          /* uptime (s) of the last row */
     uint8_t live[AMX_INSTANCES], seen[AMX_INSTANCES];
     uint32_t used, rows, now;
+    int back, board;                       /* pids of backboardd and SpringBoard */
+    int32_t csw, csw_before, touches;      /* backboardd's context switches now and a period ago; touch reports then */
+    int32_t board_csw, board_before;       /* SpringBoard's */
+    int shot;
 };
+
+/*
+ * wuji: the interface stopped at a touch with the kernel running on (v15-pm1-1). When touches were reported in the last period and
+ * backboardd hardly ran, the threads of backboardd and SpringBoard are written to the log once, as a hex kcdata stackshot (tools/
+ * lldbmacros/kcdata.py reads it). With wuji-touch-swipe=1..., test boots, also once at 150 s, which shows that this works.
+ */
+extern volatile int32_t wuji_touch_frames[8];
+static const char kAmxSwipe[] UIP_CONST = "wuji-touch-swipe";
+#define AMX_SHOT_SIZE (2u * 1024u * 1024u)
+#define AMX_SHOT_LOG (160u * 1024u)
+static void amx_shot(int pid, const char *why) {
+    uint8_t *buf = (uint8_t *)IOMallocData(AMX_SHOT_SIZE);
+    if (!buf) return;
+    unsigned bytes = 0;
+    kern_return_t kr = stack_snapshot_from_kernel(pid, buf, AMX_SHOT_SIZE,
+        STACKSHOT_KCDATA_FORMAT | STACKSHOT_SAVE_LOADINFO | STACKSHOT_THREAD_WAITINFO, 0, 0, &bytes);
+    WUJI_LOG("wuji-shot: begin pid %d %s kr %d bytes %u\n", pid, why, kr, bytes);
+    if (kr == KERN_SUCCESS) {
+        char line[129];
+        for (unsigned at = 0; at < bytes && at < AMX_SHOT_LOG; at += 64) {
+            unsigned n = 0;
+            for (; n < 64 && at + n < bytes; n++) {
+                unsigned hi = buf[at + n] >> 4, lo = buf[at + n] & 15u;
+                line[2 * n] = (char)(hi < 10 ? '0' + hi : 'a' + hi - 10);
+                line[2 * n + 1] = (char)(lo < 10 ? '0' + lo : 'a' + lo - 10);
+            }
+            line[2 * n] = 0;
+            WUJI_LOG("wuji-shot: %05x %s\n", at, line);
+            if ((at & 0x3ffu) == 0) IOSleep(1);
+        }
+    }
+    WUJI_LOG("wuji-shot: end pid %d\n", pid);
+    IOFreeData(buf, AMX_SHOT_SIZE);
+}
 
 static int amx_filter(proc_t p, void *arg __unused) {
     /* called under proc_list_lock: no blocking, a name compare only */
-    return strncmp(proc_best_name(p), kAmxName, sizeof(kAmxName)) == 0;
+    const char *name = proc_best_name(p);
+    return strncmp(name, kAmxName, sizeof(kAmxName)) == 0 || strncmp(name, kAmxBoard, sizeof(kAmxBoard)) == 0 ||
+        strncmp(name, kAmxBack, sizeof(kAmxBack)) == 0;
 }
 
 static int amx_row(proc_t p, void *arg) {
@@ -385,7 +429,7 @@ static int amx_row(proc_t p, void *arg) {
     uint32_t i = 0;
     while (i < s->used && s->pid[i] != pid) i++;
     if (i == s->used) {
-        if (s->used == AMX_INSTANCES) return PROC_RETURNED;   /* only the first two instances */
+        if (s->used == AMX_INSTANCES) return PROC_RETURNED;   /* only the first four instances */
         s->pid[i] = pid;
         s->first[i] = s->now;
         s->live[i] = 1;
@@ -424,11 +468,13 @@ static int amx_row(proc_t p, void *arg) {
         walked = s->info.truncated ? 1 : 0;
     }
 
+    if (strncmp(proc_best_name(p), kAmxBack, sizeof(kAmxBack)) == 0) { s->back = pid; s->csw = ev.csw; }
+    if (strncmp(proc_best_name(p), kAmxBoard, sizeof(kAmxBoard)) == 0) { s->board = pid; s->board_csw = ev.csw; }
     s->rows++;
     s->last[i] = s->now;
-    WUJI_LOG("wuji-amxd: audiomxd[%d] #%u r%u up %u age %ld fp %llu tag2 %llu anon %llu KB%s thr %d flt %d cow %d msg %d/%d"
+    WUJI_LOG("wuji-amxd: %s[%d] #%u r%u up %u age %ld fp %llu tag2 %llu anon %llu KB%s thr %d flt %d cow %d msg %d/%d"
         " sys %d/%d csw %d cpu %llu/%llu ms\n",
-        pid, i + 1, s->rows, s->now, age, fp, tag2, anon, kAmxWalk[walked], threads, ev.faults,
+        proc_best_name(p), pid, i + 1, s->rows, s->now, age, fp, tag2, anon, kAmxWalk[walked], threads, ev.faults,
         ev.cow_faults, ev.messages_sent, ev.messages_received, ev.syscalls_mach, ev.syscalls_unix, ev.csw,
         user_ns / 1000000ull, sys_ns / 1000000ull);
     return PROC_RETURNED;
@@ -455,6 +501,21 @@ static void amx_worker(void *arg __unused, wait_result_t wr __unused) {
                     s->last[i]);
             }
             live += s->live[i];
+        }
+        {
+            const int32_t touches = wuji_touch_frames[5];
+            unsigned test = 0;
+            PE_parse_boot_argn(kAmxSwipe, &test, sizeof(test));
+            const int stuck = s->csw_before && touches - s->touches >= 20 &&
+                (s->csw - s->csw_before < 500 || (s->board_before && s->board_csw - s->board_before < 50));
+            if (s->back && !s->shot && (stuck || (test && s->now >= 150))) {
+                s->shot = 1;
+                amx_shot(s->back, stuck ? "backboardd stopped" : "backboardd test");
+                if (s->board) amx_shot(s->board, stuck ? "SpringBoard, backboardd stopped" : "SpringBoard test");
+            }
+            s->touches = touches;
+            s->csw_before = s->csw;
+            s->board_before = s->board_csw;
         }
         if (s->rows >= AMX_ROWS || s->now >= AMX_UNTIL_S || (s->used == AMX_INSTANCES && !live)) break;
         IOSleep(AMX_PERIOD_S * 1000u);
