@@ -1419,9 +1419,14 @@ State *makeState(uint32_t flags) {
 }  // namespace
 
 // The DSP's doorbells, from whoever reads the IPCC (WujiSoccp.cpp's ipccIrq, interrupt context): wake the thread, nothing else.
+// wuji perf: the doorbells by signal (0 GLINK, 2 SMP2P, else other), for WujiFastrpc.c's 30 s [adsp] row.
+extern "C" volatile uint32_t wuji_adsp_doorbell_sig[3];
+volatile uint32_t wuji_adsp_doorbell_sig[3];
 extern "C" void wuji_audio_ipcc_doorbell(uint32_t id) {
     if (!g || (id >> 16) != kClient) return;   // review: nothing at all while wuji-f 0x4 is clear
     native_adsp_stats[2] = native_adsp_stats[2] + 1;
+    const uint32_t sig = id & 0xffffu;
+    wuji_adsp_doorbell_sig[sig == 0 ? 0 : sig == 2 ? 1 : 2] = wuji_adsp_doorbell_sig[sig == 0 ? 0 : sig == 2 ? 1 : 2] + 1;
     __atomic_fetch_or(&gPending, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gPending);
 }

@@ -48,7 +48,7 @@
 | 刷新率 | 120 Hz 时序请求（README） | — | **DV**：120 Hz DPU 零拷贝扫描输出 + GPU fence 同步 | data-a-live：120 Hz 下约 110 fps | **DV**：120 Hz 面板刷新（390db98）；DPU 直接扫描输出（wuji-f 0x80000）未在设备上跑过 |
 | 触觉反馈 / 振动 | 无 | 无 | 无 | starlte **DV**："vibration felt"（starlte.toml:292）。apollo：经 AW8697 振动。pclm10：AW8697 探测通过。gts7xlwifi：触觉可用（README） | 无（硬件马达尚未清点） |
 | 视频解码（VideoToolbox） | **DV（部分）**：QcomIris VPU，VT 交出 60 帧带画面的帧；HEVC 媒体会话大量失败（0x01000005）；没有编码器（porting.toml:1557/1565，video 区） | 无 | 无 | — | **无**（没有 Iris/VPU 驱动） |
-| Metal | "翻译 Metal"：Adreno740 + AdrenoMetal（Turnip + metal2vulkan），系统界面由 GPU 合成；用 cryptid 0 跑第三方 Metal 应用还在待办（porting.toml:564） | 继承 sheng，未验证 | **DV**：Adreno 840v2 Metal，0 次 GPU 故障，有毛玻璃效果 | data-a-live：NativeMetal + metal2vulkan，部分格式会少画。**没有任何记录有原生 AGX Metal**，都是走翻译 | **DV**：翻译 Metal（pudding_gpu=15，wuji-gpu-metal=1），GPU 固定 500 MHz，没有 DCVS（porting.toml gpu） |
+| Metal | "翻译 Metal"：Adreno740 + AdrenoMetal（Turnip + metal2vulkan），系统界面由 GPU 合成；用 cryptid 0 跑第三方 Metal 应用还在待办（porting.toml:564） | 继承 sheng，未验证 | **DV**：Adreno 840v2 Metal，0 次 GPU 故障，有毛玻璃效果 | data-a-live：NativeMetal + metal2vulkan，部分格式会少画。**没有任何记录有原生 AGX Metal**，都是走翻译 | **DV**：翻译 Metal（pudding_gpu=15，wuji-gpu-metal=1）；GPU 调频器 gpu-hyper 默认开启（wuji-f 0x10），222–1300 MHz（wujistore-tcp-2：480 s 内 178 次切换，无复位）；还没有 IFPC |
 
 ### 1.3 系统、账号、身份
 
@@ -108,7 +108,7 @@
 
 ---
 
-## 3. 蜂窝（wuji 有调制解调器）可行性笔记
+## 3. 蜂窝可行性笔记（SoC 带调制解调器，但 TB324ZC 很可能是纯 Wi-Fi 版：Android 日志里没有 MPSS 启动，ISubsysRadio 不存在）
 
 - 官方路线是 QcomBaseband（docs/porting/baseband.md）。参考实现是 SC7180、IPA v4.2、iOS 17，控制面走 GLINK/QRTR 承载 QMI。SM8850 的调制解调器同样在 SoC 内部（MPSS 经 PAS 启动，控制面走 QRTR/GLINK），所以**控制面的架构可以复用**；数据面需要 SM8850 的 IPA 版本（v5.x）重写 GSI/IPA 配置，Coachz 的 `ipa/` 不能直接用。
 - iOS 侧：需要 AppleBaseband* 类名、ABPInterfaceProtocol 通道、`/baseband` ADT 节点、`baseband-chipset` 和对应的 CommCenter job。参考实现在 iPadOS 根上用的是 J121AP/mav16；在 iPadOS 27 上，需要按选定 IPSW 的 ABI 重新确定 baseband-chipset 和 BBUpdater 固件（baseband.md §3.4-3.5）。苹果的 `.bbfw` 只从本地 IPSW 读取，不进 git。

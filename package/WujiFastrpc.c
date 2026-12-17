@@ -42,6 +42,7 @@ static const char *const kNames[kCalls] FR_CONST = {kN0, kN1, kN2, kN3, kN4};
 volatile int32_t wuji_fastrpc_stats[8];
 extern volatile int32_t wuji_sensors_stats[16];
 extern volatile int32_t native_adsp_stats[16];   /* WujiAudio.cpp: [2] doorbells */
+extern volatile uint32_t wuji_adsp_doorbell_sig[3] __attribute__((weak_import));   /* WujiAudio.cpp: GLINK, SMP2P, other */
 
 struct Message {uint32_t client, thread; uint64_t context; uint32_t handle, scalars; uint64_t address, size;};
 _Static_assert(sizeof(struct Message) == 40, "fastrpc message");
@@ -257,6 +258,21 @@ static void progress(void)
     static unsigned quiet, retries;
     uint64_t step;
     const uint64_t now = mach_absolute_time();
+    /* wuji perf: wujistore-tcp-2 counted ~185 ADSP doorbells a second with no FastRPC calls (10 Hz accelerometer only); this row
+     * splits them by signal next to the GLINK messages, every 30 s, so the next boot names the source. */
+    static uint64_t rowDue;
+    static uint32_t lastSig[3], lastRx, lastTx;
+    if (&wuji_adsp_doorbell_sig && now >= rowDue) {
+        uint64_t thirty; nanoseconds_to_absolutetime(30000000000ull, &thirty);
+        if (rowDue) {
+            const uint32_t s0 = wuji_adsp_doorbell_sig[0], s1 = wuji_adsp_doorbell_sig[1], s2 = wuji_adsp_doorbell_sig[2];
+            const uint32_t rx = (uint32_t)native_adsp_stats[9], tx = (uint32_t)native_adsp_stats[10];
+            WUJI_LOG("wuji adsp: 30 s: doorbells glink %u smp2p %u other %u; glink messages in %u out %u\n", s0 - lastSig[0],
+                     s1 - lastSig[1], s2 - lastSig[2], rx - lastRx, tx - lastTx);
+            lastSig[0] = s0; lastSig[1] = s1; lastSig[2] = s2; lastRx = rx; lastTx = tx;
+        }
+        rowDue = now + thirty;
+    }
     if (now < due) return;
     nanoseconds_to_absolutetime(3000000000ull, &step);
     due = now + step;

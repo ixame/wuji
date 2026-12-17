@@ -538,6 +538,8 @@ void (*volatile gSink)(void *);
 void *volatile gSinkContext;
 constexpr unsigned kMax = 10, kXUnits = 30480, kYUnits = 20320;
 int gPeriodLo, gPeriodHi;
+int gFrameHi;                      // the last frame's highest delta (the idle read rate looks at it)
+unsigned gIdleReads, gIdleSlept;
 unsigned gActive;
 void publish(uint32_t mask, const int *px, const int *py) {
     unsigned count = 0;
@@ -629,6 +631,7 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         if (gDelta[i] < lo) lo = gDelta[i]; if (gDelta[i] > hi) hi = gDelta[i];
     }
     wuji_touch_frames[2] = lo; wuji_touch_frames[3] = hi;
+    gFrameHi = hi;
     // The extremes over the whole 2 s log period: the line above keeps one frame of it, which misses a short touch (v15-daily: no contact
     // all boot and no way to tell a finger below the threshold from none).
     if (lo < gPeriodLo) gPeriodLo = lo;
@@ -769,13 +772,23 @@ void touchLoop() {
     uint64_t lastTouch = 0, recent; nanoseconds_to_absolutetime(150ull * 1000 * 1000, &recent);
     uint64_t lastNew = mach_absolute_time(), stall; nanoseconds_to_absolutetime(250ull * 1000 * 1000, &stall);
     unsigned looks = 0, lastIndex = 0x10000u;
+    // wuji perf: with nothing on the glass for kIdleAfter the loop reads one frame in about three (idleMs after a frame, the IRQ line
+    // looked at every 8 ms) instead of every one: wujistore-tcp-2 read ~80 frames/s all boot with 0 contacts. Any frame whose highest
+    // delta reaches half the down threshold (idle noise stays under 25 at 150) or a contact brings the full rate back at once; the
+    // first frame of a touch after a quiet spell comes at most idleMs + 8 ms later. wuji-touch-idle-ms=0 keeps the old rate.
+    static const char kIdleArg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-touch-idle-ms";
+    unsigned idleMs = 20; PE_parse_boot_argn(kIdleArg, &idleMs, sizeof(idleMs));
+    if (idleMs > 50) idleMs = 50;
+    uint64_t idleAfter; nanoseconds_to_absolutetime(5000ull * 1000 * 1000, &idleAfter);
+    uint64_t lastNear = mach_absolute_time();
     for (;;) {
+        const bool quiet = idleMs && !gActive && mach_absolute_time() - lastNear > idleAfter;
         if (looks < 1000) looks++;
         if (swipe) testSwipe(swipe);
         if (gActive && looks >= 32 && mach_absolute_time() - lastNew > stall) liftStalled();
         // wuji: while a finger is down (or was within 150 ms) the IRQ line is looked at every millisecond, not every 4: the panel makes
         // a frame every 8.3 ms, and 4 ms of polling put up to half a frame of jitter on each report.
-        if (!irqAsserted()) {IOSleep(gActive || mach_absolute_time() - lastTouch < recent ? 1 : 4); continue;}
+        if (!irqAsserted()) {IOSleep(gActive || mach_absolute_time() - lastTouch < recent ? 1 : quiet ? 8 : 4); continue;}
         unsigned n = 0;
         // wuji: the IRQ is a falling edge on Android (one per frame); polling its level read the same frame again while the line
         // stayed low (apfs-100: about 340 "frames" a second while touched), which also undid the two-frame onset. A frame whose index
@@ -801,8 +814,8 @@ void touchLoop() {
             IOLog("wuji touch: %d frames, %d bad, raw %d..%d, delta %d..%d, %d contacts, %d publishes, sink %s\n", wuji_touch_frames[0],
                   wuji_touch_frames[1], wuji_touch_frames[6], wuji_touch_frames[7], wuji_touch_frames[2], wuji_touch_frames[3],
                   wuji_touch_frames[4], wuji_touch_frames[5], gSink ? "set" : "none");
-            WUJI_LOG("wuji touch: %u repeated frames skipped, delta %d..%d in this period (threshold %u)\n", gDupFrames, gPeriodLo, gPeriodHi,
-                     gThp.thr);
+            WUJI_LOG("wuji touch: %u repeated frames skipped, delta %d..%d in this period (threshold %u); idle reads %u (%u ms slept)\n",
+                     gDupFrames, gPeriodLo, gPeriodHi, gThp.thr, gIdleReads, gIdleSlept);
             gPeriodLo = gPeriodHi = 0;
             gThp.logs = 0;
             if (gCore)
@@ -814,7 +827,10 @@ void touchLoop() {
                          gCore->reference_frames);
         }
         if (gActive) lastTouch = now;
-        IOSleep(now - lastTouch < recent ? 1 : 8);   // wuji: idle 8 ms (pudding), not 16: a new touch waited up to 16 ms for its first frame
+        if (gActive || gFrameHi >= (int)gThp.thr / 2) lastNear = now;
+        const bool idleNow = idleMs && !gActive && now - lastNear > idleAfter;
+        if (idleNow) {gIdleReads++; gIdleSlept += idleMs;}
+        IOSleep(now - lastTouch < recent ? 1 : idleNow ? idleMs : 8);   // wuji: idle 8 ms (pudding), not 16: a new touch waited up to 16 ms for its first frame
     }
 }
 
