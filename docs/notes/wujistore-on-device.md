@@ -15,8 +15,8 @@ ios-hyper 的 `2f6edc0` 直接编译（它自己已能呈现原生五标签 UITa
 | --- | --- |
 | 常驻服务 + HTTP 备用页 | `tools/wujistore/main.go` → `/usr/libexec/wujistored`（AppSync overlay） |
 | App Store 界面 | `tools/wujistore-app/` → `WujiStore.app`（`storepages.m`，由 Mac 侧 `ideviceinstaller` 安装一次） |
-| iOS `ipatool` | `/private/var/ngpu/appstore/ipatool` |
-| iOS `unfairplay` | `/private/var/ngpu/appstore/unfairplay` |
+| iOS `ipatool` | `/usr/libexec/ipatool`（AppSync overlay） |
+| iOS `unfairplay` | `/usr/libexec/unfairplay`（AppSync overlay） |
 | LaunchDaemon | `org.unixnu.wujistore`，加入现有的签名 `xpc/launchd.plist` |
 | 私有状态 | `/var/mobile/Library/WujiStore/`（mode 700；enrollment 600，model 700） |
 | addon 打包 | `scripts/stage-wujistore-runtime.py` |
@@ -80,6 +80,12 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
   `tools/patches/unicorn-ios.patch`。为 Xcode 27.2 的 clang 额外做了两处本地兼容：
   `int128.h` 的旧 `typedef Int128 __int128_t` 在 `__clang__` 下不再定义；给 Unicorn C
   编译加 `-include sys/mman.h -DCONFIG_POSIX_MEMALIGN=1` 并安装 `pkg-config`。
+  **Unicorn 必须用 `-DUNICORN_ARCH=aarch64`**（ios-hyper 的
+  `external/ipatool/build.sh` 用的是这个）；ipatool 的 anisette 总是
+  `uc_open(UC_ARCH_ARM64=2)`。ipatool 上游 `tools/build-ios.sh` 的
+  `UNICORN_ARCH=x86` 会让设备登录报
+  `create arm64 emulator: unicorn error 2: Invalid/unsupported architecture
+  (UC_ERR_ARCH)`。我第一次照上游用了 x86，这是后来登录失败的根因。
   iOS 签名 entitlement 来自上游 `resources/ios-entitlements.plist`，并加
   `dynamic-codesigning=true`（ios-hyper 的构建也加这个供 Unicorn 使用）。
 - **wujistored**：`tools/wujistore` 纯 Go；iOS 构建：
@@ -96,13 +102,14 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
 - **addon**：
 
   ```sh
-  python3 scripts/stage-wujistore-runtime.py ../addons/addon17m ../build-state/ios-bin ../addons/wujistore
+  python3 scripts/stage-wujistore-runtime.py ../addons/addon17m-fixsupp ../build-state/ios-bin ../addons/wujistore
   ```
 
-  脚本将 `ipatool`/`unfairplay` 放进 `appstore/`，将 `wujistored` 放进
-  `appsync/libexec/`（挂到 `/usr/libexec`，同时复制 `wuji-appopen`），在 launchd cache 中加入
+  脚本将 `ipatool`/`unfairplay`/`wujistored`/`wuji-appopen` 全放进
+  `appsync/libexec/`（挂到 `/usr/libexec`），在 launchd cache 中加入
   `org.unixnu.wujistore`（指向 `/usr/libexec/wujistored`），保留其余 daemon，追加新
-  CDHash 到 owner trust。addon 为 62.5 MB（上限 64 MiB）。
+  CDHash 到 owner trust。addon 约 63.2 MB（上限 64 MiB）。`addon17m-fixsupp` 是
+  `addon17m` 加上从 `addon18` 拷出的正确 `wifi-bin/unixnu-wpa_supplicant`。
 
   第一版把 `wujistored` 放在 `/private/var/ngpu/appstore/`，启动时被 xpcproxy 的
   system policy 拒绝 `process-exec*`；AppSync overlay 的 `/usr/libexec` 是 launchd
@@ -162,6 +169,15 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
   `wifi-net: en0 address 192.168.31.182`，说明正确 supplicant 下 WiFi 能关联；它是在
   boot 后约 12.5 分钟才出现 IP 的（wifid 的扫描需要交互窗口/等待）。因此在这之前
   Sign In 会让 ipatool 无网络而失败；应先在 Settings → Wi-Fi 触发扫描并确认拿到 IP。
+- 04:48 在设备上查到的真实登录错误（当时的 c7a6585e 镜像）：
+  WiFi 尚未就绪时 dummy LOGIN 返回 `get Store machine identity: could not find
+  network interfaces with a valid mac address`；WiFi 就绪后返回
+  `prepare Apple authentication: ... create arm64 emulator: unicorn error 2:
+  Invalid/unsupported architecture (UC_ERR_ARCH)`。**最后的失败是 Unicorn 少了
+  aarch64 guest 后端，不是 WiFi/socket/序列号**。重新用
+  `-DUNICORN_ARCH=aarch64` 构建 Unicorn 并重链后得到镜像
+  `f85a803dcdaf33bdcba8b742a11de1617a60ae6d2ce2ec37667a8b3c50d83748`
+  （干净 main `f00ffd2`）；因用户要求先不重启，这个镜像尚未上机验证。
 - `idevicedebug`/`idevicescreenshot` 需要 DeveloperDiskImage，而 wuji 的只读 `/System`
   使 DDI 挂载失败（`Failed to create mount path /System/Developer: Read-only file
   system`）；因此验证用了设备内 `iproxy`、安装/进程序列、`idevicesyslog` 和 app 自身
