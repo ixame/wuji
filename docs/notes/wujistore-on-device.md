@@ -158,8 +158,10 @@ ios-hyper installerd 的 `ACCOUNT`、`LOGIN base64(...)`、`GET BUNDLEID SIZE`�
 - 这版 storepages 的 app 在解锁后从主屏图标打开即可（上方 `/api/open` 是可选辅助，
   仅在解锁时可靠）；安装 IPA 和打开过程已验证，但 **Apple ID 登录/2FA、`download →
   setup → decrypt → install` 还没有用真实账号验证**，这是当前唯一未完成的端到端步骤。
-  另外 WiFi 的链路要由用户在 Settings 实际加入网络确认；当前只确认了正确 supplicant
-  进程在跑。
+  另外，04:17 这轮 TCP 镜像的 BootLog 最终在约 752 s 出现
+  `wifi-net: en0 address 192.168.31.182`，说明正确 supplicant 下 WiFi 能关联；它是在
+  boot 后约 12.5 分钟才出现 IP 的（wifid 的扫描需要交互窗口/等待）。因此在这之前
+  Sign In 会让 ipatool 无网络而失败；应先在 Settings → Wi-Fi 触发扫描并确认拿到 IP。
 - `idevicedebug`/`idevicescreenshot` 需要 DeveloperDiskImage，而 wuji 的只读 `/System`
   使 DDI 挂载失败（`Failed to create mount path /System/Developer: Read-only file
   system`）；因此验证用了设备内 `iproxy`、安装/进程序列、`idevicesyslog` 和 app 自身
