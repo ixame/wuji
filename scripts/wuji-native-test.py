@@ -25,7 +25,7 @@ assert len(rows) == 19 and rows[-1]['hz'] == 1300000000 and profile['initial_hz'
 for table in ('legacy','kgsl'):
     data = extract('gpu_opps_'+table+'[]','};')
     values = [[int(x,0) for x in s.split(',')] for s in re.findall(r'{ ([^{}\n]+?) }',data)]
-    expected = [[r[k] for k in ('hz','level','acd','bw','bw_min','bw_max')] for r in rows[:-1]
+    expected = [[r[k] for k in ('hz','level','acd','bw','bw_min','bw_max')] for r in (rows if table == 'legacy' else rows[:-1])
                 if table == 'legacy' or r['hz']//1000000 not in (191,282,461)]
     assert values == expected,table
 gmu = extract('gmu_opps_legacy[]','};')
@@ -60,7 +60,7 @@ int main(void) {
    if(bw==r->bw) assert(x==bw);
   }
   for(unsigned mhz=0;mhz<=1300;mhz++){
-   unsigned limit=(mhz<160||mhz>1050)?500:mhz;
+   unsigned limit=(mhz<160||mhz>1300)?500:mhz;
    unsigned l=wuji_gpu_ceiling(mhz);
    assert(l>=1 && l<NGPU && gpu_opps[l-1].hz<=limit*1000000u);
    assert(l+1>=NGPU || gpu_opps[l].hz>limit*1000000u);
