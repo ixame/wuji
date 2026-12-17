@@ -71,8 +71,8 @@
 | 触摸 | **DV**（Novatek） | DV（S3910） | DV（S3910P） | 多台 | **DV**：GT9976N 经 QUP4 SE0 GPI DMA，sheng 触摸核心（a27fe62、deef029）；porting.toml input 仍写 "planned"，**记录落后于实际** |
 | 实体按键（电源/音量） | DV | DV（音量键对调） | DV（PMK8850/TLMM） | 多台 | DV：SPMI v8 PON + TLMM 101（957bbcd）；电源键目前只控制面板待机 |
 | 休眠 / 唤醒 | macOS：platform-sleep=1（ArmCpu 挂起、唤醒源、看门狗喂狗、背光恢复），主机测试 + 作者设备上的定时唤醒（reports/macos-sleep-wake.md；docs/porting/power.md:355）。iPadOS：休眠时背光关闭未验证（porting.toml:321） | 部分：PSCI CPU_SUSPEND 空闲钩子，但没有核心真正挂起 | 无：S3/挂起未实现 | diting：电源键休眠/唤醒可用，但唤醒后屏幕闪烁（services124/125）；starlte：没有挂起 | 部分：只有面板待机 disp-standby=2（WujiDisplayStandby.cpp），sleep-disabled=1，没有平台休眠（porting.toml power） |
-| 电池 / 充电信息 | **DV**：通过 DSP battmgr 读取 PD/PPS，显示电量、电流、温度、循环次数；限制：没有认证时只能 2 A，低电量关机会在 vnode_rele_ext 处 panic（porting.toml:949/981） | 部分：直接读 bq28z610 电量计 | **DV**：BQ27z561 | starlte/apollo：电量和充电状态可见 | **DV（只读）**：SOCCP battmgr 发布 100%（WujiBattery.cpp）；不能控制充电，没有电池健康度，没有低电量关机（power limits） |
-| 温控 / thermalmonitord | 源码：thermal-level=1 发布 mTPL 压力等级（未在硬件上运行），LMh/TSENS 都有（porting.toml:947） | 部分 | 部分 | data-a-live：只按芯片温度降频，机身发烫 | 部分：CPU 封顶（patch 0011），没有发给 thermalmonitord 的压力等级 |
+| 电池 / 充电信息 | **DV**：通过 DSP battmgr 读取 PD/PPS，显示电量、电流、温度、循环次数；限制：没有认证时只能 2 A，低电量关机会在 vnode_rele_ext 处 panic（porting.toml:949/981） | 部分：直接读 bq28z610 电量计 | **DV**：BQ27z561 | starlte/apollo：电量和充电状态可见 | **DV（只读）**：SOCCP battmgr 发布 100%（WujiBattery.cpp）；不能控制充电，没有电池健康度，低电量守护经 0087 关机（未上机）（power limits） |
+| 温控 / thermalmonitord | 源码：thermal-level=1 发布 mTPL 压力等级（未在硬件上运行），LMh/TSENS 都有（porting.toml:947） | 部分 | 部分 | data-a-live：只按芯片温度降频，机身发烫 | **DV**：WujiThermalLevel（wuji-f 0x800000）发布 AppleSMCSensorDispatcher 的 mTPL，thermalmonitord 约每 5 s 读一次（b11a）；CPU 封顶仍是 patch 0011 |
 | RTC / 自动时间 | board-clock 位（PMK8550 计数器 + SDAM 偏移） | — | **DV**：PMK8850 RTC | starlte：S2MPS18 RTC | 未记录（需要确认 PMK8850 RTC） |
 
 ---
