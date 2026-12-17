@@ -55,6 +55,13 @@
 // in the keyboard rows (a hand arriving or a palm edge) and each typed a key; real taps lasted 40..110 ms.
 #define NVT_ONSET_FRAMES 2
 #define NVT_WEAK_ONSET_FRAMES 3
+// wuji: after that fix (v7-verify-1, 151 contacts) the one- and two-frame contacts left were wide and flat, 18..31 nodes at a peak of
+// 176..232, all in the band near y 2300 px where a hand rests: a palm edge or a hovering hand, not a fingertip (contacts that lasted
+// had a median of 9 nodes at 345). A new contact that wide and that flat is not confirmed while it stays so, and one whose peak is
+// under NVT_FIRM_PEAK waits NVT_SOFT_ONSET_FRAMES (one frame, 8 ms, more for a light touch).
+#define NVT_FLAT_AREA 16
+#define NVT_FIRM_PEAK 260
+#define NVT_SOFT_ONSET_FRAMES 4
 // The reference follows the panel only while nothing touches it. In a frame without a finger (new, reported or held through a
 // dropout) and without a palm, every node moves 1/NVT_REFERENCE_RATE of its delta, at least one unit, towards its value. A node above
 // the peak threshold that is no contact (a warm node, a single-node spike) does not stop this, so it cannot freeze the reference and

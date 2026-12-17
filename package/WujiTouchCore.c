@@ -302,8 +302,10 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
         follow(slot,found[best].x,found[best].y,found[best].peak<NVT_DOWN_THRESHOLD);
         // HID decides edge origin from tip-down. Debounce for two samples (three when the second is weak, NvtTouchCore.h), but
         // publish the first sample's position on that first visible report.
-        if (!slot->confirmed && (slot->age >= NVT_WEAK_ONSET_FRAMES ||
-                                 (slot->age >= NVT_ONSET_FRAMES && found[best].peak >= NVT_DOWN_THRESHOLD))) {
+        const int flat = found[best].area >= NVT_FLAT_AREA && found[best].peak < NVT_FIRM_PEAK;
+        const int onset = found[best].peak < NVT_FIRM_PEAK ? NVT_SOFT_ONSET_FRAMES
+                        : found[best].peak >= NVT_DOWN_THRESHOLD ? NVT_ONSET_FRAMES : NVT_WEAK_ONSET_FRAMES;
+        if (!slot->confirmed && !flat && slot->age >= onset) {
             slot->confirmed = 1;
             slot->rx = slot->ox;
             slot->ry = slot->oy;
