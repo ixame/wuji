@@ -84,7 +84,7 @@ lba_bytes = 4096
 
 [payload]
 volume = "WUJIESP"
-size_mib = 144   # b11b: AppSync runtime in the GPU addon (payload files 132 MiB at 128); sheng sets 176
+size_mib = 176   # F2/F3 + AppSync + device-side wujistored addon: payload files 153 MiB at 144; sheng uses 176
 loader = "firmware"
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 title = "Lenovo Y700 Wuji (TB324ZC) UniXNU"
