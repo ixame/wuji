@@ -6,9 +6,10 @@ on its own thread when the reboot is asked for, waits for it (at most 10 s) and 
 flush, then: for RB_HALT (Shut Down) PSCI SYSTEM_OFF where PSCI_FEATURES offers it, else, or if it returns, the warm reset as
 before. wuji-poweroff=0 keeps the reset for Shut Down. reboot_kernel and the unmount stay off (vnode_rele_ext panic, 6d639da).
 The watchdog is no longer pinged from the request on, so a hang anywhere here still ends in a reset at most 30 s later.
+wuji_poweroff_request() is the same path for the kernel's own power-off (WujiBattery's low-battery guard).
 --- a/bsd/kern/kern_xxx.c
 +++ b/bsd/kern/kern_xxx.c
-@@ -515,6 +515,65 @@
+@@ -515,8 +515,67 @@
  /* wuji audio (kits/wuji/WujiAudio.cpp, wuji-f 0x4): the speaker amplifiers' reset pins low before any reset or hold. No lock,
   * mapping or I2C; absent (weak) when the audio objects are not linked. */
  extern void wuji_audio_quiesce(void) __attribute__((weak_import));
@@ -38,7 +39,7 @@ The watchdog is no longer pinged from the request on, so a hang anywhere here st
 +	}
 +	return VFS_RETURNED;
 +}
-+
+ 
 +static void
 +wuji_sync_thread(__unused void *arg, __unused wait_result_t wr)
 +{
@@ -51,7 +52,7 @@ The watchdog is no longer pinged from the request on, so a hang anywhere here st
 + * same SMC conduit as the SYSTEM_RESET2 below). wuji-poweroff=0 keeps the earlier warm reset to Android. A firmware without
 + * SYSTEM_OFF, or one that returns from it, gets that reset; a hang there is ended by the watchdog (no more pings since the request).
 + */
-+static void __attribute__((noreturn))
+ static void __attribute__((noreturn))
 +wuji_poweroff_now(void)
 +{
 +	if (&wuji_audio_quiesce) {
@@ -71,10 +72,30 @@ The watchdog is no longer pinged from the request on, so a hang anywhere here st
 +	printf("wuji-poweroff: SYSTEM_OFF returned %lld\n", (long long)rc);
 +	wuji_autoreset_now("power off returned");
 +}
- 
- static void __attribute__((noreturn))
++
++static void __attribute__((noreturn))
  wuji_autoreset_now(const char *why)
-@@ -561,6 +620,7 @@
+ {
+ 	if (&wuji_audio_quiesce) {
+@@ -548,6 +607,17 @@
+ 	}
+ }
+ 
++/* wuji: a kernel power-off request (WujiBattery's low-battery guard): the held-reboot path above with RB_HALT, so sync, then SYSTEM_OFF. */
++void wuji_poweroff_request(void);
++void
++wuji_poweroff_request(void)
++{
++	if (wuji_reboot_opt < 0) {
++		wuji_reboot_opt = RB_HALT;
++	}
++	wuji_autoreset_note_reboot();
++}
++
+ static void
+ wuji_autoreset_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -561,6 +631,7 @@
  	uint64_t last_seq = 0, still_since = 0;
  	int stall_reports = 0;
  	boolean_t stopping = FALSE;
@@ -82,7 +103,7 @@ The watchdog is no longer pinged from the request on, so a hang anywhere here st
  	for (;;) {
  		assert_wait_timeout((event_t)&wuji_autoreset_secs, THREAD_UNINT, 1000, NSEC_PER_MSEC);
  		thread_block(THREAD_CONTINUE_NULL);
-@@ -595,8 +655,31 @@
+@@ -595,8 +666,31 @@
  				boot_reset_watchdog_stop();
  			}
  			stopping = TRUE;
@@ -115,7 +136,7 @@ The watchdog is no longer pinged from the request on, so a hang anywhere here st
  			wuji_autoreset_now("user space asked for a reboot");
  		}
  		if (wuji_autoreset_secs > 0 && now >= (uint64_t)wuji_autoreset_secs * NSEC_PER_SEC) {
-@@ -683,6 +766,7 @@
+@@ -683,6 +777,7 @@
  				wuji_reboot_replay();
  				printf("wuji-reboot: %s[%d] opt 0x%x: %s\n", p->p_name, proc_getpid(p), uap->opt, why[0] ? why : "(no message)");
  				wuji_reboot_held = 1;

@@ -92,6 +92,7 @@ uint32_t gGuardPercentHits, gGuardMvHits;
 uint64_t gGuardLastNs, gGuardRowNs;
 }
 extern "C" void wuji_autoreset_note_reboot(void) __attribute__((weak_import));   // 0035 (bsd/kern/kern_xxx.c): reset 5 s later
+extern "C" void wuji_poweroff_request(void) __attribute__((weak_import));        // 0087: sync, then PSCI SYSTEM_OFF (reset fallback)
 extern "C" int sync(void *p, void *uap, int32_t *retval);                         // bsd/vfs/vfs_syscalls.c: every mount, MNT_NOWAIT
 
 namespace {
@@ -136,7 +137,10 @@ void guardThread(void *, wait_result_t) {
     const bool done = __atomic_load_n(&gGuardSyncDone, __ATOMIC_ACQUIRE) != 0;
     WUJI_LOG("wuji battery guard: sync %s after %llu ms\n", done ? kGuardDone : kGuardSyncLate, (uptimeNs() - from) / 1000000ull);
     __atomic_store_n(&gGuardState, (uint32_t)GuardDone, __ATOMIC_RELEASE);
-    if (&wuji_autoreset_note_reboot) {
+    if (&wuji_poweroff_request) {
+        WUJI_LOG("wuji battery guard: low battery: powering off (0087: volume sync, then PSCI SYSTEM_OFF)\n");
+        wuji_poweroff_request();
+    } else if (&wuji_autoreset_note_reboot) {
         WUJI_LOG("wuji battery guard: low battery: resetting through wuji-autoreset (log flush, PSCI reset in 5 s)\n");
         wuji_autoreset_note_reboot();
     } else {

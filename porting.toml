@@ -685,7 +685,7 @@ completion = ["Battery level is reported and sleep and wake work."]
 limits = [
   "No platform sleep: sleep-disabled = 1 and the power key only drives panel standby.",
   "Charger control and battery health are read-only through battmgr; nothing is written back.",
-  "There is no real power-off: the low-battery guard and Settings > Shut Down both end in 0035's warm reset to Android. A real shutdown waits for UniXNU-aston's read-only unmount patch to be proven on wuji in its own boot.",
+  "Power-off (0087, not yet booted): Settings > Shut Down (launchd halt, RB_HALT) and the low-battery guard (wuji_poweroff_request) sync the writable volumes (MNT_WAIT, at most 10 s, then 6 s for the Data store flush) and call PSCI SYSTEM_OFF; a firmware without it, or one that returns, gets the warm reset to Android as before; wuji-poweroff=0 keeps the reset for Shut Down. Restart keeps the reset (with the sync). reboot_kernel and the unmount stay off (vnode_rele_ext).",
 ]
 next_action = [
   "Implement platform sleep (the official platform-sleep path) after the buttons move to interrupts, and record the suspend and resume lines.",
