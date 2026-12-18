@@ -29,6 +29,17 @@ Subject: [PATCH] wuji: wuji-s=N, a clean reset at boot checkpoint N (bring-up pr
  static uint64_t
  wuji_uptime_ns(void)
  {
+--- a/osfmk/kern/debug.c	2026-12-19 07:36:56
++++ b/osfmk/kern/debug.c	2026-12-19 07:36:56
+@@ -2600,6 +2600,8 @@
+ void
+ unixnu_fileset_unmapped(uint64_t arg0, uint64_t arg1)
+ {
++	extern void wuji_stop_at(uint32_t checkpoint);   /* 0090: wuji-s=10 resets here, a probe for stubbed calls before the console */
++	wuji_stop_at(10);
+ 	panic("fileset: original component called an unmapped kernel function from %p (x0 0x%llx x1 0x%llx)",
+ 	    __builtin_ptrauth_strip(__builtin_return_address(0), 0), arg0, arg1);
+ }
 --- a/osfmk/kern/startup.c	2026-12-19 07:12:42
 +++ b/osfmk/kern/startup.c	2026-12-19 07:24:36
 @@ -711,6 +711,8 @@
