@@ -15,6 +15,7 @@ SM8550=$(ls -d ../UniXNU/out/feeds/UniXNU-sm8550-common-*/kits/Sm8550Platform 2>
 LOCAL=(); [ -n "$SM8550" ] && LOCAL=(--local-module "kit:Sm8550Platform=$(cd "$SM8550" && pwd)")
 [ -n "${WUJI_GOP_DIR:-}" ] && LOCAL+=(--local-module "driver:GopFramebuffer=$WUJI_GOP_DIR")
 [ -n "${WUJI_GPU_ADDON:-}" ] && TRUST=(--owner-trust-cache "$WUJI_GPU_ADDON/owner-trust.bundle" --gpu-addon "$WUJI_GPU_ADDON/gpuaddon.bin")
+for arg in ${WUJI_KERNEL_ARGS:-}; do LOCAL+=(--kernel-arg "$arg"); done
 SEED=${WUJI_DATA_SEED:-$WUJI_HOME/seed/wuji-data-$WUJI_OS_BUILD.dbr}
 python3 ../UniXNU/unixnu payload -D . --os $P --uefi ../uefi-wuji --kernel $O/kernel/kernel.macho "${TRUST[@]}" "${LOCAL[@]}" --data-ramdisk "$SEED" --skip-setup
 python3 scripts/fix-wuji-prelink.py --splice $O/boot/boot.img $O/payload/payload.img

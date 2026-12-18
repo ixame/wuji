@@ -81,6 +81,8 @@ fi
 if [ -n "${WUJI_GPU_ADDON:-}" ]; then
   TRUST=(--owner-trust-cache "$WUJI_GPU_ADDON/owner-trust.bundle" --gpu-addon "$WUJI_GPU_ADDON/gpuaddon.bin")
 fi
+# Per-unit boot arguments that stay out of git (wuji-map=<block> from scripts/wuji-map.py): WUJI_KERNEL_ARGS="a=1 b=2"
+for arg in ${WUJI_KERNEL_ARGS:-}; do LOCAL+=(--kernel-arg "$arg"); done
 echo "== package.sh"
 SEED=${WUJI_DATA_SEED:-$WUJI_HOME/seed/wuji-data-$WUJI_OS_BUILD.dbr}
 scripts/package.sh --os "$PROFILE" --uefi ../uefi-wuji "${TRUST[@]}" "${LOCAL[@]}" --data-ramdisk "$SEED" --skip-setup
