@@ -114,7 +114,11 @@ def cmd_gpt(head_bin, tail_bin, gib, outdir):
     pad = lambda b: bytes(b) + bytes(-len(b) % BLOCK)
     (out / 'gpt-primary.bin').write_bytes(pad(head) + pad(array))           # LBA 1 .. 1 + entry_blocks
     b_entry_lba = struct.unpack_from('<Q', bhead, 72)[0]
-    (out / 'gpt-backup.bin').write_bytes(pad(array) + pad(bhead))          # LBA b_entry_lba .. backup
+    # LBA b_entry_lba .. backup as they are now (any blocks between the array and the header kept), array and header replaced
+    region = bytearray(tail[(b_entry_lba - tail_base) * BLOCK:(backup + 1 - tail_base) * BLOCK])
+    region[:len(pad(array))] = pad(array)
+    region[-BLOCK:] = pad(bhead)
+    (out / 'gpt-backup.bin').write_bytes(bytes(region))
     plan = {'lun0_blocks': backup + 1, 'userdata': [ud_first, new_first - 1], 'unixnu': [new_first, last_usable],
             'unixnu_gib': round((last_usable - new_first + 1) * BLOCK / (1 << 30), 2),
             'userdata_gib': round((new_first - ud_first) * BLOCK / (1 << 30), 2), 'unixnu_entry': slot,
