@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Post-prelink fixup for iPadOS 27.0.1 (24A446) on wuji:
+"""Post-prelink fixup for iPadOS 27 (24A446, 24C69: WUJI_OS_BUILD) on wuji:
 1. com.apple.security.sandbox: remap 1 unmapped GOT slot -> _thread_tid
 2. com.apple.filesystems.tmpfs (when it is prelinked; board.toml no longer selects it): remap 11 mis-bound vnop_*_desc slots -> new
    kernel _vnop_*_desc
@@ -11,14 +11,30 @@ from pathlib import Path
 
 BASE_VM = 0xFFFFFFF007004000
 
-ORIG_VNOP_TARGETS = {
-    0x4894D10: "_vnop_readlink_desc",
-    0x4894C10: "_vnop_inactive_desc",
-    0x4894C50: "_vnop_reclaim_desc",
-    0x4894E10: "_vnop_mnomap_desc",
-    0x4894E90: "_vnop_pagein_desc",
-    0x4894F10: "_vnop_listxattr_desc",
+# The original kernelcache's vnodeop_desc of each descriptor APFS reads, as an offset from BASE_VM (checked by the
+# vdesc_name string at +8 of each). 24C69 moved the whole table by +0xa40c0.
+VNOP_TARGETS_BY_BUILD = {
+    "24A446": {
+        0x4894D10: "_vnop_readlink_desc",
+        0x4894C10: "_vnop_inactive_desc",
+        0x4894C50: "_vnop_reclaim_desc",
+        0x4894E10: "_vnop_mnomap_desc",
+        0x4894E90: "_vnop_pagein_desc",
+        0x4894F10: "_vnop_listxattr_desc",
+    },
+    "24C69": {
+        0x4938DD0: "_vnop_readlink_desc",
+        0x4938CD0: "_vnop_inactive_desc",
+        0x4938D10: "_vnop_reclaim_desc",
+        0x4938ED0: "_vnop_mnomap_desc",
+        0x4938F50: "_vnop_pagein_desc",
+        0x4938FD0: "_vnop_listxattr_desc",
+    },
 }
+BUILD = os.environ.get("WUJI_OS_BUILD", "24A446")
+if BUILD not in VNOP_TARGETS_BY_BUILD:
+    sys.exit(f"fix-wuji-prelink: no vnop descriptor table for build {BUILD}")
+ORIG_VNOP_TARGETS = VNOP_TARGETS_BY_BUILD[BUILD]
 
 
 def find_nm():
