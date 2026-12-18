@@ -45,7 +45,12 @@ for _ in $(seq 1 90); do [ -n "$(fb_serial)" ] && break; sleep 1; done
 # Keep the RAM check and the boot bound to the same device.
 target=${serial:-$(fb_serial)}
 [ -n "$target" ] || exit 3
-product=$(fastboot -s "$target" getvar product 2>&1 | awk -F': ' '/^product:/ {print $2}')
+# getvar can hang on a fresh USB enumeration (2026-12-19: 8 min until the bootloader gave up and booted Android): retry with a bound.
+product=""
+for _ in 1 2 3; do
+  product=$(timeout 15 fastboot -s "$target" getvar product 2>&1 | awk -F': ' '/^product:/ {print $2}')
+  [ -n "$product" ] && break; sleep 2
+done
 if [ "$product" != "Wuji" ]; then log "fastboot product '$product' is not Wuji"; exit 3; fi
 start=$(date +%s)
 log "fastboot boot"
