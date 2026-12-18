@@ -36,3 +36,7 @@ export WUJI_FAST_REF=${WUJI_FAST_REF:-1}
 # no script below names an iOS build itself.
 eval "$(python3 "$_wuji_env_dir/os_env.py")"
 unset _wuji_env_dir
+# The QcaBluetooth checkout the kernel's Bluetooth archive compiles (build-wuji-legacy-display-27.py), when not passed explicitly.
+if [ -z "${QCA_BLUETOOTH_DIR:-}" ] && [ -f "$WUJI_HOME/refs/QcaBluetooth/include/qbt.h" ]; then
+  export QCA_BLUETOOTH_DIR="$WUJI_HOME/refs/QcaBluetooth"
+fi
