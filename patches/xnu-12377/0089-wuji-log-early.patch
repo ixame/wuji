@@ -1,5 +1,5 @@
 From: wuji
-Subject: [PATCH] wuji: wuji-log-early=1, the console file before IOKit starts
+Subject: [PATCH] wuji: wuji-le=1, the console file before IOKit starts
 
 --- a/osfmk/kern/startup.c	2026-12-19 06:57:11
 +++ b/osfmk/kern/startup.c	2026-12-19 06:57:11
@@ -9,11 +9,12 @@ Subject: [PATCH] wuji: wuji-log-early=1, the console file before IOKit starts
  		wuji_early_watchdog();
 +	}
 +	{
-+		/* 0089: wuji-log-early=1 probes UFS and opens the console file (bsd/dev/wuji_ufs.c) before IOKit starts, so a panic
-+		 * in kext matching or early driver start still reaches the disk (0081). Without it the log starts with storage (~37 s). */
++		/* 0089: wuji-le=1 (log early) probes UFS and opens the console file (bsd/dev/wuji_ufs.c) before IOKit starts, so a
++		 * panic in kext matching or early driver start still reaches the disk (0081). Without it the log starts with storage
++		 * (~37 s). A short diagnostic argument: wuji-f has no free bit and the command line is at its 1000-byte limit. */
 +		extern void wuji_log_start(void);
 +		uint32_t early = 0;
-+		if (PE_parse_boot_argn("wuji-log-early", &early, sizeof(early)) && early) {
++		if (PE_parse_boot_argn("wuji-le", &early, sizeof(early)) && early) {
 +			kernel_bootstrap_log("wuji_log_start (early)");
 +			wuji_log_start();
 +		}
