@@ -81,3 +81,5 @@ arm64-sleep-hook.patch
 0085-wuji-reboot-without-timer.patch
 0086-wuji-runtime-file-map.patch
 0087-wuji-shutdown-sync-poweroff.patch
+0088-wuji-own-partition.patch
+0089-wuji-log-early.patch
