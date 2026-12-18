@@ -34,6 +34,18 @@ def main():
                 and saved["sha256"] == reference.file_hash(final))
     except (OSError, ValueError, KeyError):
         same = False
+    if not same and os.environ.get("WUJI_FAST_REF") == "1" and not final.is_file():
+        # A new OS profile of the same XNU source (out/<board>/<profile>/<defconfig>/tree): the reference is our own patched
+        # xnu-12377 RELEASE kernel, independent of the iOS build, so the sibling profile's reference names the same functions.
+        siblings = sorted(root.parents[2].glob("*/*/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf"),
+                          key=lambda path: path.stat().st_mtime, reverse=True)
+        for sibling in siblings:
+            if sibling.resolve() != final.resolve() and sibling.with_suffix(".json").is_file():
+                final.parent.mkdir(parents=True, exist_ok=True)
+                final.write_bytes(sibling.read_bytes())
+                record.write_bytes(sibling.with_suffix(".json").read_bytes())
+                print(f"wuji-fileset-ref: WUJI_FAST_REF=1, took the reference of a sibling profile: {sibling}")
+                break
     if not same and os.environ.get("WUJI_FAST_REF") == "1" and final.is_file():
         # Local iteration only: a reference of older patches still names every function the change did not touch.
         # The prelink regression policy fails the build if that leaves a new gap; CI never sets this.
