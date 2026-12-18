@@ -383,7 +383,7 @@ index e890c57..26774e2 100644
 +
 +
 +
-+		/* Ensure mobile prefs dir (uid 501) and write skip-setup + no-auto-dim plists for 24A446 */
++		/* Ensure mobile prefs dir (uid 501) and write skip-setup + no-auto-dim plists for the OS build (24C69) */
 +		{
 +			static const char * const mob_dirs[] = {
 +				"/private/var/mobile",
@@ -440,10 +440,10 @@ index e890c57..26774e2 100644
 +			static const char mig_plist[] =
 +			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 +			    "<plist version=\"1.0\"><dict>"
-+			    "<key>LastSystemVersion</key><string>24A446</string>"
++			    "<key>LastSystemVersion</key><string>24C69</string>"
 +			    "<key>DMUserDataDisposition</key><dict>"
 +			    "<key>SyntheticDidUpgrade</key><false/>"
-+			    "<key>buildVersion</key><string>24A446</string>"
++			    "<key>buildVersion</key><string>24C69</string>"
 +			    "</dict>"
 +			    "</dict></plist>\n";
 +			(void)wuji_write_file_bytes("/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",

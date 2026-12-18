@@ -12,7 +12,7 @@ payload.runtime.appsync = true), run by hand like scripts/stage-bluetooth-runtim
 trust outside payload.runtime. os_mount and addon_hashes are imported unchanged, and the official addon-add-dir.py and
 trust-append-module.py do the writing:
   1. UniXNU scripts/appsync/build.py --os-root <mounted OS> --output WORK/appsync (verbatim: it refuses any executable whose SHA-256
-     differs from its 24A446 pins, adds /usr/lib/UniXNUAppSync.dylib to each, re-signs ad hoc with the original identifier and
+     differs from its per-build pins (PINS_BY_BUILD), adds /usr/lib/UniXNUAppSync.dylib to each, re-signs ad hoc with the original identifier and
      entitlements, builds the signer library from the pinned ldid/OpenSSL/libplist sources (signer.py, cached in UniXNU/.cache))
   2. addon-add-dir.py: the report's four directories (appsync/lib, appsync/libexec, appsync/helper, appsync/coreservices)
   3. addon_hashes with the report's system_executables (nested Apple code copied unchanged inside the SpringBoard and helper
@@ -26,6 +26,7 @@ MobileInstallationHelperService .xpc and coreservices over /System/Library/CoreS
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -80,7 +81,8 @@ def main():
     with runtime.os_mount(args.os_image, mount_work) as mount:
         runtime.script('appsync/build.py', '--os-root', mount, '--output', appsync)
     report = json.loads((appsync / 'report.json').read_text())
-    if (report.get('target'), report.get('build'), report.get('scope')) != ('ios27', '24A446', 'all-user-bundles'):
+    expected = os.environ.get('UNIXNU_IPSW_BUILD') or os.environ.get('WUJI_OS_BUILD') or report.get('build')
+    if (report.get('target'), report.get('build'), report.get('scope')) != ('ios27', expected, 'all-user-bundles'):
         raise SystemExit('unexpected AppSync report: ' + str((report.get('target'), report.get('build'), report.get('scope'))))
     if set(report['files']) != OWNER_FILES:
         raise SystemExit('unexpected AppSync outputs: ' + ', '.join(sorted(set(report['files']) ^ OWNER_FILES)))
@@ -137,7 +139,7 @@ def main():
     candidate.replace(out / 'owner-trust.bundle')
     (out / 'appsync-service.json').write_bytes((appsync / 'report.json').read_bytes())
     (out / 'appsync-runtime.json').write_text(json.dumps(dict(
-        appsync_tool='UniXNU scripts/appsync/build.py', target='ios27', build='24A446',
+        appsync_tool='UniXNU scripts/appsync/build.py', target='ios27', build=report['build'],
         originals={k: v['sha256'] for k, v in report['originals'].items()},
         cdhashes={r: report['files'][r]['cdhash'] for r in sorted(OWNER_FILES)},
         system_executables=len(report['system_executables']), appended=missing,
