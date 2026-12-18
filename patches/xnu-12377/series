@@ -84,3 +84,4 @@ arm64-sleep-hook.patch
 0088-wuji-own-partition.patch
 0089-wuji-log-early.patch
 0090-wuji-stop-checkpoints.patch
+0091-wuji-273-launch-constraint-accessors.patch

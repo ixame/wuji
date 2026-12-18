@@ -1,0 +1,57 @@
+From: wuji
+Subject: [PATCH] wuji: the three iPadOS 27.3 launch-constraint accessors AMFI calls
+
+--- a/osfmk/kern/cs_blobs.h	2026-12-19 07:41:16
++++ b/osfmk/kern/cs_blobs.h	2026-12-19 07:41:16
+@@ -311,6 +311,11 @@
+ 
+ struct launch_constraint_data {
+ 	cs_launch_type_t launch_type;
++	/* 0091: iPadOS 27.3's AMFI reads three more bool bytes through three accessors next to launch_type's (24C69 kernelcache
++	 * 0xfffffe000b2cb57c/58c/59c: ldrb [x0, #1..3] & 1). Their meaning is not public yet: this kernel leaves them false. */
++	uint8_t wuji_flag1;
++	uint8_t wuji_flag2;
++	uint8_t wuji_flag3;
+ };
+ typedef struct launch_constraint_data* launch_constraint_data_t;
+ 
+--- a/security/mac_process.c	2026-12-19 07:41:16
++++ b/security/mac_process.c	2026-12-19 07:41:16
+@@ -952,7 +952,7 @@
+ 		size_t spawnattrlen = 0;
+ 		void *spawnattr = exec_spawnattr_getmacpolicyinfo(&imgp->ip_px_smpx, mpc->mpc_name, &spawnattrlen);
+ 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
+-		struct launch_constraint_data lcd;
++		struct launch_constraint_data lcd = {};   /* 0091: the 27.3 flag bytes stay false */
+ 		lcd.launch_type = CS_LAUNCH_TYPE_NONE;
+ 
+ 		/* Check to see if psa_launch_type was initalized */
+--- a/bsd/kern/kern_cs.c	2026-12-19 07:41:16
++++ b/bsd/kern/kern_cs.c	2026-12-19 07:41:16
+@@ -1987,3 +1987,26 @@
+ {
+ 	return lcd->launch_type;
+ }
++
++/*
++ * 0091: the three accessors iPadOS 27.3 (24C69) placed after launch_constraint_data_get_launch_type, paired to these by the
++ * XnuPrelink fixture. Same code as Apple's: bit 0 of byte 1, 2 and 3 of the launch constraint data.
++ */
++__attribute__((used)) bool launch_constraint_data_get_flag1(launch_constraint_data_t lcd);
++__attribute__((used)) bool launch_constraint_data_get_flag2(launch_constraint_data_t lcd);
++__attribute__((used)) bool launch_constraint_data_get_flag3(launch_constraint_data_t lcd);
++__attribute__((used)) bool
++launch_constraint_data_get_flag1(launch_constraint_data_t lcd)
++{
++	return lcd->wuji_flag1 & 1;
++}
++__attribute__((used)) bool
++launch_constraint_data_get_flag2(launch_constraint_data_t lcd)
++{
++	return lcd->wuji_flag2 & 1;
++}
++__attribute__((used)) bool
++launch_constraint_data_get_flag3(launch_constraint_data_t lcd)
++{
++	return lcd->wuji_flag3 & 1;
++}
