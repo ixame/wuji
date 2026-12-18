@@ -1,0 +1,46 @@
+From: wuji
+Subject: [PATCH] wuji: wuji-part=<name>, the pinned files in a GPT partition of their own
+
+--- a/bsd/dev/wuji_ufs.c	2026-12-19 06:21:49
++++ b/bsd/dev/wuji_ufs.c	2026-12-19 06:21:49
+@@ -85,6 +85,13 @@
+ _Static_assert(sizeof(struct wuji_map_header) == 128, "wuji map header layout");
+ static uint8_t wuji_userdata_guid[16];
+ static boolean_t wuji_map_arg;        /* wuji-map= given: only the map's tables are used */
++/*
++ * 0088: wuji-part=<GPT name> (only with wuji-map=): the pinned files live in a partition of their own, not in Android's
++ * userdata, so reflashing or wiping Android leaves iPadOS alone. Everything "userdata-relative" (the map's tables, the VUD
++ * segments, the root and console extents) is then relative to that partition; the map's partition first/last/GUID are
++ * compared with its live GPT entry as before. Its type GUID is not checked (only userdata's is).
++ */
++static char wuji_part_name[37] = "userdata";
+ static int wuji_map_status = -1;      /* -1 no map, 0 in use, >0 refused (wuji_map_load step) */
+ static uint64_t wuji_map_block;
+ static const struct wuji_vud_segment *wuji_map_vud;
+@@ -1964,6 +1971,13 @@
+ wuji_ufs_probe(void)
+ {
+ 	wuji_map_arg = PE_parse_boot_argn("wuji-map", &wuji_map_block, sizeof(wuji_map_block));
++	if (wuji_map_arg) {
++		char part[37] = "";
++		if (PE_parse_boot_argn("wuji-part", part, sizeof(part)) && part[0] != 0) {
++			strlcpy(wuji_part_name, part, sizeof(wuji_part_name));
++			printf("wuji-part: pinned files in GPT partition %s\n", wuji_part_name);
++		}
++	}
+ 	uint8_t *gpt;
+ 	uint32_t ocs = 0;
+ 	uint8_t cdb[10];
+@@ -2126,10 +2140,10 @@
+ 				name[c] = (char)ch;
+ 			}
+ 			name[c] = 0;
+-			if (!ascii || strcmp(name, "userdata") != 0) {
++			if (!ascii || strcmp(name, wuji_part_name) != 0) {
+ 				continue;
+ 			}
+-			if (found || memcmp(e, wuji_userdata_type_guid, 16) != 0) {
++			if (found || (strcmp(wuji_part_name, "userdata") == 0 && memcmp(e, wuji_userdata_type_guid, 16) != 0)) {
+ 				return ENXIO;
+ 			}
+ 			uint64_t first = ufs_gpt_le64(e + 32);
