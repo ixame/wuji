@@ -2,12 +2,11 @@ From: wuji
 Subject: [PATCH] wuji: wuji-le=1, the console file before IOKit starts
 
 --- a/osfmk/kern/startup.c	2026-12-19 06:57:11
-+++ b/osfmk/kern/startup.c	2026-12-19 06:57:11
-@@ -806,6 +806,16 @@
- 		/* wuji: the Gunyah watchdog from here on, so that a hang or panic before bsd_init resets the device too. */
++++ b/osfmk/kern/startup.c	2026-12-19 06:59:39
+@@ -807,6 +807,17 @@
  		extern void wuji_early_watchdog(void);
  		wuji_early_watchdog();
-+	}
+ 	}
 +	{
 +		/* 0089: wuji-le=1 (log early) probes UFS and opens the console file (bsd/dev/wuji_ufs.c) before IOKit starts, so a
 +		 * panic in kext matching or early driver start still reaches the disk (0081). Without it the log starts with storage
@@ -18,6 +17,7 @@ Subject: [PATCH] wuji: wuji-le=1, the console file before IOKit starts
 +			kernel_bootstrap_log("wuji_log_start (early)");
 +			wuji_log_start();
 +		}
- 	}
++	}
  	kernel_bootstrap_log("PE_init_iokit");
  	PE_init_iokit();
+ #endif
