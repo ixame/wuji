@@ -366,6 +366,7 @@ roots = [
 ]
 
 # 24C69's /private/var carries 26 MiB of MobileAsset/PreinstalledAssetsV2 (absent from 24A446), so the Data seed packs to 30 MB
-# instead of 1.3 MB; the payload files (153 MiB at 176 with the 24A446 seed) need the extra room.
+# instead of 1.3 MB; the payload files need the extra room. 192 is the ceiling: the tablet's ABL starts nothing with a larger
+# ramdisk (208 gave no output at all, not even the USB console, 2026-12-19 273-a/273-b; 192 was verified earlier).
 [os_overrides."ipados-27.3-24C69".payload]
-size_mib = 208
+size_mib = 192
