@@ -83,7 +83,7 @@ if [ -n "${WUJI_GPU_ADDON:-}" ]; then
 fi
 echo "== package.sh"
 SEED=${WUJI_DATA_SEED:-$WUJI_HOME/seed/wuji-data-$WUJI_OS_BUILD.dbr}
-scripts/package.sh --os 27 --uefi ../uefi-wuji "${TRUST[@]}" "${LOCAL[@]}" --data-ramdisk "$SEED" --skip-setup
+scripts/package.sh --os "$PROFILE" --uefi ../uefi-wuji "${TRUST[@]}" "${LOCAL[@]}" --data-ramdisk "$SEED" --skip-setup
 OUT_DIR="../UniXNU/out/wuji/$PROFILE/wuji_ipados27"
 echo "== fix-wuji-prelink"
 python3 scripts/fix-wuji-prelink.py "$OUT_DIR/kernel/kernel.macho"
