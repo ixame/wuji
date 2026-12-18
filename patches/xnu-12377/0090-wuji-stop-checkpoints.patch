@@ -30,7 +30,7 @@ Subject: [PATCH] wuji: wuji-s=N, a clean reset at boot checkpoint N (bring-up pr
  wuji_uptime_ns(void)
  {
 --- a/osfmk/kern/startup.c	2026-12-19 07:12:42
-+++ b/osfmk/kern/startup.c	2026-12-19 07:14:13
++++ b/osfmk/kern/startup.c	2026-12-19 07:24:36
 @@ -711,6 +711,8 @@
  #if HAS_UPSI_FAILURE_INJECTION
  	check_for_failure_injection(XNU_STAGE_SCHEDULER_START);
@@ -51,7 +51,39 @@ Subject: [PATCH] wuji: wuji-s=N, a clean reset at boot checkpoint N (bring-up pr
  #endif
  
  	assert(ml_get_interrupts_enabled() == FALSE);
-@@ -941,6 +945,7 @@
+@@ -848,10 +852,12 @@
+ 	 */
+ 	vm_commpage_init();
+ 	vm_commpage_text_init();
++	wuji_stop_at(5);
+ 
+ #if CONFIG_MACF
+ 	kernel_bootstrap_log("mac_policy_initmach");
+ 	mac_policy_initmach();
++	wuji_stop_at(6);
+ #if CONFIG_VNGUARD
+ 	kernel_bootstrap_log("vnguard_policy_init");
+ 	vnguard_policy_init();
+@@ -890,8 +896,10 @@
+ 
+ 	/* Load the static and engineering trust caches */
+ 	load_static_trust_cache();
++	wuji_stop_at(7);
+ 
+ 	kernel_startup_initialize_upto(STARTUP_SUB_LOCKDOWN);
++	wuji_stop_at(8);
+ 
+ 	/*
+ 	 * Get rid of segments used to bootstrap kext loading. This removes
+@@ -912,6 +920,7 @@
+ 	/* No changes to kernel text and rodata beyond this point. */
+ 	kernel_bootstrap_log("machine_lockdown");
+ 	machine_lockdown();
++	wuji_stop_at(9);
+ 
+ #ifdef CONFIG_XNUPOST
+ 	kern_return_t result = kernel_list_tests();
+@@ -941,6 +950,7 @@
  	 *	Start the user bootstrap.
  	 */
  #ifdef  MACH_BSD
