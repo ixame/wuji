@@ -15,12 +15,15 @@ import struct
 import subprocess
 import sys
 from kernel_target import ARCH, IOS_VERSION, TRIPLE
-# The OS profile's build selects the class fixtures: the reviewed iPadOS 27 ones, or the macOS 27.3 ones that
-# gen-board-abi.py writes from the symbols of the macOS collection.
+# The OS profile's build selects the class fixtures: the reviewed iPadOS 27 ones (24A446, and 24C69 ported from them by
+# port-abi-fixture.py), or the macOS 27.3 ones that gen-board-abi.py writes from the symbols of the macOS collection.
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24A446'
 MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
-if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or (BUILD, MACOS) not in (('24A446', False), ('26C5035r', True)):
-    raise SystemExit('This Legacy display builder supports arm64e iPadOS 27 (24A446) and macOS 27.3 (26C5035r).')
+FIXTURES = ('legacy-display', 'software-aes', 'hid-device', 'usb-xdci')
+missing = [f'{name}-{BUILD}.json' for name in FIXTURES if not Path(__file__).resolve().with_name(f'{name}-{BUILD}.json').is_file()]
+if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or (MACOS and BUILD != '26C5035r') or (not MACOS and missing):
+    raise SystemExit(f'This Legacy display builder supports arm64e iPadOS 27 builds with class fixtures and macOS 27.3 '
+                     f'(26C5035r); {BUILD} lacks {", ".join(missing) or "nothing"}.')
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/native-legacy-display'
 OUT.mkdir(parents=True, exist_ok=True)
@@ -982,4 +985,4 @@ sources = [
     owned_slots=owned,
     native_slots=native,
 ), indent=2) + '\n')
-print(f'NativeLegacyDisplay (wuji 24A446): built {archive.name} ({archive.stat().st_size} bytes)')
+print(f'NativeLegacyDisplay (wuji {BUILD}): built {archive.name} ({archive.stat().st_size} bytes)')
