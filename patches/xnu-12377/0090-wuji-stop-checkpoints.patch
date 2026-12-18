@@ -1,0 +1,61 @@
+From: wuji
+Subject: [PATCH] wuji: wuji-stop=N, a clean reset at boot checkpoint N (bring-up probe without a log)
+
+--- a/bsd/kern/kern_xxx.c	2026-12-19 07:12:42
++++ b/bsd/kern/kern_xxx.c	2026-12-19 07:12:42
+@@ -504,6 +504,25 @@
+ 	return x0;
+ }
+ 
++/*
++ * 0090: wuji-stop=N resets the tablet at boot checkpoint N (osfmk/kern/startup.c), straight through PSCI SYSTEM_RESET: no log,
++ * no printf, nothing that needs storage. A bring-up probe for a kernel that dies before its console reaches the disk: Android
++ * comes back about 50 s after fastboot boot when the checkpoint was reached, about 110 s (the 30 s watchdog) when it was not.
++ */
++void wuji_stop_at(uint32_t checkpoint);
++void
++wuji_stop_at(uint32_t checkpoint)
++{
++	uint32_t stop = 0;
++	if (!PE_parse_boot_argn("wuji-stop", &stop, sizeof(stop)) || stop != checkpoint) {
++		return;
++	}
++	(void)wuji_psci(0x84000009ULL, 0, 0);
++	for (;;) {
++		__asm__ volatile ("wfe");
++	}
++}
++
+ static uint64_t
+ wuji_uptime_ns(void)
+ {
+--- a/osfmk/kern/startup.c	2026-12-19 07:12:42
++++ b/osfmk/kern/startup.c	2026-12-19 07:12:42
+@@ -711,6 +711,8 @@
+ #if HAS_UPSI_FAILURE_INJECTION
+ 	check_for_failure_injection(XNU_STAGE_SCHEDULER_START);
+ #endif
++	extern void wuji_stop_at(uint32_t checkpoint);   /* 0090: wuji-stop=N, bsd/kern/kern_xxx.c */
++	wuji_stop_at(1);
+ 
+ 	kernel_bootstrap_thread_log("idle_thread_create");
+ 	/*
+@@ -818,8 +820,10 @@
+ 			wuji_log_start();
+ 		}
+ 	}
++	wuji_stop_at(2);
+ 	kernel_bootstrap_log("PE_init_iokit");
+ 	PE_init_iokit();
++	wuji_stop_at(3);
+ #endif
+ 
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+@@ -941,6 +945,7 @@
+ 	 *	Start the user bootstrap.
+ 	 */
+ #ifdef  MACH_BSD
++	wuji_stop_at(4);
+ 	bsd_init();
+ #endif
+ 
