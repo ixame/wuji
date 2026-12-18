@@ -10,7 +10,7 @@ L=${1:?label}; RUNS=${2:-1}; W=${WUJI_W:-$WUJI_REPO}; cd "$W"
 LOGDIR=$WUJI_STATE_DIR/logs; mkdir -p "$LOGDIR"
 DEVICE_DIR=$W NO_COLOR=1 bash "$S/package27.sh" 2>&1 | perl -MPOSIX -pe '$|=1; print strftime("%H:%M:%S ", localtime)' > "$LOGDIR/package-$L.log"; rc=${PIPESTATUS[0]}
 echo "build exit=$rc (log $LOGDIR/package-$L.log)"; [ $rc = 0 ] || { tail -40 "$LOGDIR/package-$L.log"; exit 1; }
-O=$W/../UniXNU/out/wuji/ipados-27.0.1-24A446/wuji_ipados27
+O=$W/../UniXNU/out/wuji/$WUJI_PROFILE/wuji_ipados27
 for t in armcpu-ipi-clearpend wuji-early-watchdog sheng-exc sheng_idle_sigp; do echo "$t in kernel: $(strings -a "$O/kernel/kernel.macho" | grep -c -- "$t")"; done
 D=$WUJI_HOME/images/$L; mkdir -p "$D"; cp "$WUJI_BOOTS_DIR/$(basename "$W").img" "$D/boot.img"
 for n in $(seq 1 "$RUNS"); do

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Local mirror of wuji's .github/workflows/package.yml "Build UniXNU package" step for os = 27 (iPadOS 27.0.1 24A446).
+# Local mirror of wuji's .github/workflows/package.yml "Build UniXNU package" step for os = 27 (the OS profile of board.toml).
 #
 #   DEVICE_DIR=<worktree> [WUJI_GPU_ADDON=<addon dir>] [WUJI_GOP_DIR=<GopFramebuffer>] [QCA_BLUETOOTH_DIR=<QcaBluetooth>] \
 #     NO_COLOR=1 bash scripts/build/package27.sh
 #
-# Output: ../UniXNU/out/wuji/ipados-27.0.1-24A446/wuji_ipados27/boot/boot.img, copied to $WUJI_BOOTS_DIR/<worktree>.img and, with
+# Output: ../UniXNU/out/wuji/$WUJI_PROFILE/wuji_ipados27/boot/boot.img, copied to $WUJI_BOOTS_DIR/<worktree>.img and, with
 # WUJI_BOOT_OUT, to that path (use images/<label>/boot.img). Paths and defaults: scripts/build/env.sh. docs/HANDOFF.md section 3.
 # The worktree must sit next to UniXNU/ and uefi-wuji/ (board.toml [package] unixnu = "../UniXNU").
 set -euo pipefail
@@ -55,14 +55,14 @@ else
   echo "seed: example"
 fi
 cd "${DEVICE_DIR:-$WUJI_REPO}"
-PROFILE=ipados-27.0.1-24A446
-TC_STATIC="../UniXNU/out/ipsw/24A446/043-68950-668.dmg.aea.trustcache"
-TC_SYS="../UniXNU/out/ipsw/24A446/043-69086-713.dmg.aea.trustcache"
+PROFILE=$WUJI_PROFILE
+TC_STATIC=$WUJI_TC_STATIC
+TC_SYS=$WUJI_TC_SYSTEM
 if [ ! -f "$TC_STATIC" ] || [ ! -f "$TC_SYS" ]; then
   echo "== fetch IPSW trust caches"
   python3 ../UniXNU/unixnu fetch -D . --os "$PROFILE"
 fi
-BUNDLE="$WUJI_STATE_DIR/wuji-24A446-trustcache.bundle"
+BUNDLE="$WUJI_STATE_DIR/wuji-$WUJI_OS_BUILD-trustcache.bundle"
 python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$BUNDLE" "$TC_STATIC" "$TC_SYS"
 # GPU addon (make-gpu-addon.py) with its owner trust bundle (IPSW caches + the plugin's CDHashes), as build-boot-runtime.py pairs them.
 TRUST=(--trust-cache "$BUNDLE")
@@ -82,7 +82,7 @@ if [ -n "${WUJI_GPU_ADDON:-}" ]; then
   TRUST=(--owner-trust-cache "$WUJI_GPU_ADDON/owner-trust.bundle" --gpu-addon "$WUJI_GPU_ADDON/gpuaddon.bin")
 fi
 echo "== package.sh"
-SEED=${WUJI_DATA_SEED:-$WUJI_HOME/seed/wuji-data-24A446.dbr}
+SEED=${WUJI_DATA_SEED:-$WUJI_HOME/seed/wuji-data-$WUJI_OS_BUILD.dbr}
 scripts/package.sh --os 27 --uefi ../uefi-wuji "${TRUST[@]}" "${LOCAL[@]}" --data-ramdisk "$SEED" --skip-setup
 OUT_DIR="../UniXNU/out/wuji/$PROFILE/wuji_ipados27"
 echo "== fix-wuji-prelink"

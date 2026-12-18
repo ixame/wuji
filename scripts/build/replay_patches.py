@@ -10,7 +10,7 @@ from pathlib import Path
 import tomllib
 
 device, unixnu, soc, xnu = (Path(a).resolve() for a in sys.argv[1:5])
-os_profile = sys.argv[5] if len(sys.argv) > 5 else 'ipados-27.0.1-24A446'
+os_profile = sys.argv[5] if len(sys.argv) > 5 else tomllib.loads((device / 'board.toml').read_text())['board']['os_profile']
 arch = sys.argv[6] if len(sys.argv) > 6 else 'arm64e'
 roots = {
     'arch': unixnu / 'profiles/arch' / arch,

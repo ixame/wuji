@@ -7,7 +7,8 @@
 #   WUJI_BOOTS_DIR   where package27.sh copies boots/<worktree>.img (default $WUJI_STATE_DIR/boots)
 #   WUJI_BUILD_LOCK  the one build lock (every build writes ../UniXNU/out/wuji; default $WUJI_STATE_DIR/wuji-build.lock)
 #   WUJI_PYTHON      the python3 the UniXNU tools run with (needs >= 3.11 for tomllib; default /opt/homebrew/bin/python3.12)
-#   UNIXNU_IPSW      local 24A446 IPSW (scripts/unixnu/ipsw.py --ipsw); default ~/Downloads/<the iPad17,x 27.0.1 IPSW> if present
+#   UNIXNU_IPSW      local IPSW of the selected OS profile (scripts/unixnu/ipsw.py --ipsw); default: found under ~/Downloads
+#   WUJI_PROFILE, WUJI_OS_BUILD, WUJI_OS_VERSION, WUJI_TC_STATIC, WUJI_TC_SYSTEM: from board.toml os_profile (scripts/build/os_env.py)
 _wuji_env_dir=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)
 export WUJI_REPO=${WUJI_REPO:-$(cd "$_wuji_env_dir/../.." && pwd)}
 export WUJI_HOME=${WUJI_HOME:-$HOME/code/unixnu}
@@ -31,10 +32,7 @@ export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer
 export JOBS=${JOBS:-$(sysctl -n hw.ncpu)}
 # build-wuji-fileset-ref.py: reuse the cached RELEASE fileset reference.
 export WUJI_FAST_REF=${WUJI_FAST_REF:-1}
-# Local IPSW instead of HTTP range reads of the CDN URL in board.toml (scripts/unixnu/ipsw.py: --ipsw or UNIXNU_IPSW).
-if [ -z "${UNIXNU_IPSW:-}" ]; then
-  _wuji_ipsw="$HOME/Downloads/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0.1_24A446_Restore.ipsw"
-  [ -f "$_wuji_ipsw" ] && export UNIXNU_IPSW="$_wuji_ipsw"
-  unset _wuji_ipsw
-fi
+# The OS profile board.toml selects, its local IPSW (instead of HTTP range reads of the CDN URL) and trust cache names:
+# no script below names an iOS build itself.
+eval "$(python3 "$_wuji_env_dir/os_env.py")"
 unset _wuji_env_dir

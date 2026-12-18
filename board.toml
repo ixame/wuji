@@ -4,7 +4,7 @@ schema_version = 2
 name = "wuji"
 soc = "SM8850"
 soc_source = "sm8850"
-os_profile = "ipados-27.0.1-24A446"
+os_profile = "ipados-27.3-24C69"
 description = "Lenovo Legion Y700 AI Infinite 5G (TB324ZC, wuji, qcom,canoe, SM8850-AC)"
 kit = "wuji"
 
@@ -23,7 +23,7 @@ archives = [
   "build-wuji-armcpu.py",
   "build-libpthread-kernel.py",
   "component:VirtioMmioBlock",
-  "build-wuji-source-storage.py --policy-dir scripts/policies/ipados-27.0.1-24A446",
+  "build-wuji-source-storage.py --policy-dir scripts/policies/ipados-27.3-24C69",
   "component:RamBlock",
   "component:AppleKeyStoreState",
   "component:SoftwareAES",
@@ -96,7 +96,7 @@ panic_screen = false
 # button input yet, so --no-auto-dim as the guide says for such boards: SpringBoard otherwise turns the display off and sleeps
 # about 30 s after it starts (the request_power_change powerstate 0 of apfs-15). The seed boots 24A446, not the tool's default.
 skip_setup_tool = "scripts/seed-data-skip-setup.py"
-skip_setup_args = ["--no-auto-dim", "--build=24A446"]
+skip_setup_args = ["--no-auto-dim", "--build=24C69"]
 # wuji-f 0x52200af (b10, served sound through the speakers) = the 0x2600af set (USB console 0x1, Wi-Fi 0x2 + 0x20000, 120 Hz 0x8 +
 # 0x200000, standby 0x20, Bluetooth 0x80, audio 0x4) with the audio look mode 0x40000 off, 32-bit I2S slots 0x4000000 (the board's
 # 48 kHz 2 x 32-bit MI2S) and WUJI_F_AUDIO_SPEAKERS 0x1000000: the ShengAudio service for iOS's plug-in with the amplifiers (scripts
@@ -155,6 +155,7 @@ unixnu = "../UniXNU"
 
 [package.defconfig]
 "ipados-27.0.1-24A446" = "wuji_ipados27_defconfig"
+"ipados-27.3-24C69" = "wuji_ipados27_defconfig"
 "ipados-17.7.11-21H461" = "wuji_ipados17_defconfig"
 
 [payload.adt]
@@ -249,6 +250,74 @@ WUJI_RAM16 = "1"
 # The profile's policy is the sheng baseline. wuji's own baseline adds the references it does not
 # resolve yet (the prelinked tmpfs descriptors and two kernel calls) so new gaps still fail the build.
 regression_policy = "scripts/policies/ipados-27.0.1-24A446/wuji-prelink-regression.json"
+# No com.apple.filesystems.tmpfs (as UniXNU-sheng's 24A446 roots): only the legacy rd=wujiufs0 root loads it (0009, gated by
+# 0036-wuji-official-storage), and its code was the last retained kext text below the native __TEXT_EXEC, which Ath12kWifi needs
+# (+192 KiB of room).
+# Built-in read-only BSD APFS VFS (0007-wuji-bsd-apfs.patch) mounts /dev/wujiufs0 and
+# /dev/wujiufs1 directly; omitting prelinked com.apple.filesystems.apfs prevents both
+# VFS name collision ("apfs") and XnuPrelink vnop_*_desc rebinding mismatch in vfs_fsadd.
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.iokit.IOUSBDeviceFamily",
+  "com.apple.driver.AppleUSBXDCI",
+  "com.apple.driver.AppleUSBDeviceMux",
+  "com.apple.driver.AppleARMPlatform",
+  "com.apple.filesystems.apfs",
+  "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs",
+  "com.apple.driver.AppleEffaceableStorage",
+  # F1 Apple ID research: the original 24A446 FairPlayIOKit kext, so adid and
+  # fairplayd.A2 can reach the official SoftwareAES 0x899 path after F2/F3.
+  # This does not decrypt App Store code and is not the default daemon policy.
+  "com.apple.driver.FairPlayIOKit",
+  "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily",
+  "com.apple.iokit.CoreAnalyticsFamily",
+  "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family",
+  "com.apple.iokit.IOCECFamily",
+  "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOGPUFamily",
+  "com.apple.iokit.IOHDCPFamily",
+  "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOReportFamily",
+  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+  "com.apple.iokit.IOStorageFamily",
+  "com.apple.iokit.IOSurface",
+  "com.apple.kec.Libm",
+  "com.apple.kec.corecrypto",
+  "com.apple.kext.AppleMatch",
+  "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4",
+  "com.apple.security.sandbox",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOHIDEventDriver",
+]
+
+# iPadOS 27.3 (24C69): the same overrides as ipados-27.0.1-24A446, cloned section for section.
+[os_overrides."ipados-27.3-24C69".adt.product.bytes]
+product-id = "d973ac72c319475a1b4d61c8ba836b40ec64f06f"
+
+# Secondary fallback profile: iPadOS 17.7.11 (arm64, no PAC required)
+[os_overrides."ipados-27.3-24C69".device_tree]
+source = "device:dts/wuji16.dts"
+
+[os_overrides."ipados-27.3-24C69".payload.adt]
+owned_memory_size = "0x300000000"
+
+[os_overrides."ipados-27.3-24C69".firmware]
+preflight = ["scripts/wuji-firmware-check.py"]
+
+[os_overrides."ipados-27.3-24C69".firmware.defines]
+WUJI_RAM16 = "1"
+
+[os_overrides."ipados-27.3-24C69".kernel.prelink]
+# The profile's policy is the sheng baseline. wuji's own baseline adds the references it does not
+# resolve yet (the prelinked tmpfs descriptors and two kernel calls) so new gaps still fail the build.
+# regression_policy: written from the first 24C69 prelink report (scripts/policies/ipados-27.3-24C69/wuji-prelink-regression.json)
 # No com.apple.filesystems.tmpfs (as UniXNU-sheng's 24A446 roots): only the legacy rd=wujiufs0 root loads it (0009, gated by
 # 0036-wuji-official-storage), and its code was the last retained kext text below the native __TEXT_EXEC, which Ath12kWifi needs
 # (+192 KiB of room).
