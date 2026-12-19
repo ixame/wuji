@@ -21,6 +21,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 shasum -a 256 "$IMG" | tee "$OUT/image.sha256" >/dev/null
 log "image $IMG"
 serial=$(adb_serial)
+[ -n "$serial" ] && store_su "$serial"
 python3 "$HERE/wuji-memory-check.py" --boot --serial "$serial" "$IMG" || exit 7
 if [ -n "$serial" ]; then
   log "log regions: $(store_mode)"

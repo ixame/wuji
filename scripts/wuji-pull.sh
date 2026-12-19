@@ -23,6 +23,7 @@ adb -s "$serial" wait-for-device
 for _ in $(seq 1 120); do
   [ "$(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break; sleep 2
 done
+store_su "$serial"
 store_read "$serial" con > "$OUT/con.bin"
 store_read "$serial" log > "$OUT/log.bin"
 python3 "$HERE/wuji-log-read.py" "$OUT/con.bin" "$OUT/console-wuji.txt" > "$OUT/con-header.json" 2>/dev/null || true

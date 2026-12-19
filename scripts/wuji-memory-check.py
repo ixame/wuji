@@ -4,6 +4,7 @@ Only a necessary condition. Does not infer a SKU, validate UEFI ownership,
 enable a new profile or authorize using an image on a different device.
 """
 import argparse
+import os
 import hashlib
 import mmap
 import subprocess
@@ -83,7 +84,7 @@ def check_boot(image, serial):
 
     def read(path):
         return subprocess.check_output(['adb', '-s', serial, 'exec-out',
-                                        "su -c 'cat " + path + "'"], timeout=12)
+                                        os.environ.get('WUJI_SU', 'su') + " -c 'cat " + path + "'"], timeout=12)
 
     reg = read('/proc/device-tree/memory/reg')
     # Exact 16 GB DT layout used in the 24A446 trials. Recheck movable reservations below.
