@@ -3,7 +3,7 @@ schema_version = 1
 [device]
 name = "wuji"
 soc = "SM8850"
-os_profile = "ipados-27.0.1-24A446"
+os_profile = "ipados-27.3-24C69"
 summary = "Lenovo Legion Y700 AI Infinite 5G (TB324ZC, SM8850-AC). RAM-booted on the device: Mu-Silicium UEFI and DarwinBoot, 8-core SMP, 4.58 GiB managed memory, zero-wipe UFS root with APFS and Cryptex, GOP display and /sbin/launchd. The cb97792 build (libignition skip, CPU frequency) has been booted and awaits its screen result."
 
 [[area]]
@@ -18,7 +18,7 @@ inputs = [
   "Reference repositories: UniXNU-sheng for iPadOS 27; UniXNU-pudding and data-a-live for SM8850 (Canoe).",
 ]
 configuration = [
-  "board.toml [board]: name = wuji, soc = SM8850, soc_source = sm8850, os_profile = ipados-27.0.1-24A446, kit = wuji.",
+  "board.toml [board]: name = wuji, soc = SM8850, soc_source = sm8850, os_profile = ipados-27.3-24C69, kit = wuji.",
   "board.toml [components].include = ArmDTPlatform, ArmCpu, XnuPrelink, DarwinBoot, GopFramebuffer, AppleKeyStoreState.",
   "Default kernel: defconfig wuji_ipados27_defconfig with arch common.config, soc sm8850.config and os ipados.config fragments.",
   "Patch order: arch:patches/xnu/series, device:patches/xnu-12377/pre-os-series, os:patches/xnu/series, device:patches/xnu-12377/series (99 patches on xnu-12377.121.6; the device series ends with 0018).",
@@ -69,7 +69,7 @@ evidence = [
 id = "firmware"
 status = "implemented"
 components = ["DarwinBoot"]
-paths = ["scripts/wuji-firmware-check.py", "proprietary-files.txt"]
+paths = ["scripts/wuji-firmware-check.py", "proprietary-files.txt", "tools/boot-menu/build.py", "tools/boot-menu/menu.c", "tools/boot-menu/slot.inc", "tools/boot-menu/host.c", "tools/boot-menu/keys.c", "tools/boot-menu/keys_host.c", "tools/boot-menu/android-return.sh", "tools/boot-menu/android-service.sh", "tools/boot-menu/test_android_return.py", "tools/boot-menu/kernel_menu.py", "tools/boot-menu/pack_menu.py", "tools/boot-menu/slot_kernel_host.c", "tools/boot-menu/test_kernel_menu.py", "tools/boot-menu/test_kernel_slot.py"]
 inputs = [
   "Unlocked bootloader; images are tested RAM-only with fastboot boot. Boot, userdata and other persistent partitions are never flashed.",
   "uefi-wuji (Mu-Silicium) acca9386f8ca6a9c3e485483a154439b5398ba30, platform Platforms/Lenovo/wujiPkg/wuji.dsc producing SILICIUM_UEFI.fd.",
@@ -85,6 +85,15 @@ procedure = [
   "adb reboot bootloader, then fastboot boot boot.img over the bottom USB-C port.",
 ]
 findings = [
+  "TB324ZC 16 GB, 27.3 24C69. Temporary 192 MiB payload with UniXNU menu booted to iPadOS from B. Menu appeared but hardware keys did not respond. Both GPT copies match. B is confirmed, A is unconfirmed and firmware differs. Do not infer installed boot support from RAM boot.",
+  "Second RAM test on 24C69 with direct ConIn and a 10 s four-entry menu. User confirmed navigation and selection. Android boot_completed=1 on B after choosing Android. Original boot_a hash and GPT slot flags unchanged. Installed A-to-B switching and Android-to-A reentry remain untested.",
+  "Before alignment on TB324ZC, A used ZUXOS 2.0.10.223, B used 2.5.10.068. 23 of 24 core pairs differed in the ios-hyper 2f6edc0 preflight. Android B HAL getters passed and android-return.sh --check stopped at xbl. No service installed or slot writes.",
+  "0092 adds an alternate menu using the existing XNU UFS driver before APFS mounts. The checkpoint-2 read-only RAM probe did not return over USB in 210 seconds. Moved the operation to bsd_init after the normal log startup. Never deploy the installed image as a RAM test.",
+  "2026-12-20 updated probe and RAM menu both read LUN 4 dual GPTs and returned to B (action 1 result 0, slot bytes 3a/4f). Boot IDs 746098662 and 940783299. Both installed A trials fell back to B without a new console boot ID, including a developer-signed AVB image. No action 2 or 3 observed on hardware. Restored aligned Android boot_a. A remains marked unbootable, B confirmed, no return service installed.",
+  "2026-12-20 TB324ZC. Backed up 51 A partitions. Mirrored 45 differing physical pairs B to A including Android boot and the existing Magisk init_boot. Direct SHA-256 reread matched all 51 pairs. Primary and backup GPTs agree on LUNs 0,1,2,4. B remains current, active and successful. Shared super, userdata, GPT and slot metadata were not written. A had not yet been booted at alignment time.",
+  "android-return.sh --check now passes firmware comparison and refuses activation without the approved installed menu digest. No Android service or permanent iPadOS menu has been installed. RAM launcher preflight passed after alignment.",
+  "menu2-slot-a-test.img (SHA256 02da21f6a1d546a08ae2b2c582a1272d94ae0bf3f2f9740c627617b65539aa89) contains UniXNURamDiskDxe but no Wuji UFSDxe in its embedded DXE firmware volume. Require read-only proof of raw boot GPT access before considering installed switching.",
+  "27.3 offline checks passed for 192 MiB payloads. RAM mode skips slot updates. --installed-slot a targets boot_a and requires confirmed boot_b and matching GPT tables. Android reactivation of A and on-device fallback remain unverified.",
   "WujiMenu.efi uses read-only GPIO 101 and requests a cold reset on Volume Up press and release during a temporary RAM boot. Host tests and FAT readback passed. Device input and restart are unverified. No permanent boot entry or Data resizing.",
   "uefi-wuji 3975a26 uses a one-second BDS timeout and a 12.25 GiB high bank when WUJI_RAM16=1. Reject an older firmware tree before assembly.",
   "The TB324ZC ABL drops the ramdisk of a boot_img v4 header, so the board uses header_version 0.",
@@ -224,7 +233,7 @@ evidence = [
 id = "storage"
 status = "implemented"
 components = ["AppleKeyStoreState", "RamBlock", "VerifiedRoot", "VirtioMmioBlock"]
-paths = ["patches/xnu-12377/0006-*", "patches/xnu-12377/0007-*", "patches/xnu-12377/0008-*", "patches/xnu-12377/0009-*", "patches/xnu-12377/0012-*", "patches/xnu-12377/0022-*", "patches/xnu-12377/0023-*", "patches/xnu-12377/0025-*", "patches/xnu-12377/0027-*", "patches/xnu-12377/0031-*", "patches/xnu-12377/0033-*", "patches/xnu-12377/0034-*", "patches/xnu-12377/0036-*", "patches/ShengUfs/*", "package/Source*.cpp", "package/Boot*", "package/Wifi*", "package/Bluetooth*", "package/CpuFreqSnapshot.h", "package/FairPlayDiagExport.h", "package/ShengAudioAbi.h", "package/TouchTrace.h", "package/Wn8030.h", "package/WujiSourceDefaults.c", "scripts/build-wuji-source-storage.py", "scripts/wuji-vud.py", "scripts/wuji-vroot-table.py", "scripts/read-sheng-log.py", "scripts/policies/ipados-27.0.1-24A446/OS/*", "scripts/policies/ipados-27.0.1-24A446/SystemOS/*", "configs/wuji_ipados27_defconfig", "package/KeyStoreProbe.cpp"]
+paths = ["patches/xnu-12377/0092-*", "patches/xnu-12377/0006-*", "patches/xnu-12377/0007-*", "patches/xnu-12377/0008-*", "patches/xnu-12377/0009-*", "patches/xnu-12377/0012-*", "patches/xnu-12377/0022-*", "patches/xnu-12377/0023-*", "patches/xnu-12377/0025-*", "patches/xnu-12377/0027-*", "patches/xnu-12377/0031-*", "patches/xnu-12377/0033-*", "patches/xnu-12377/0034-*", "patches/xnu-12377/0036-*", "patches/ShengUfs/*", "package/Source*.cpp", "package/Boot*", "package/Wifi*", "package/Bluetooth*", "package/CpuFreqSnapshot.h", "package/FairPlayDiagExport.h", "package/ShengAudioAbi.h", "package/TouchTrace.h", "package/Wn8030.h", "package/WujiSourceDefaults.c", "scripts/build-wuji-source-storage.py", "scripts/wuji-vud.py", "scripts/wuji-vroot-table.py", "scripts/read-sheng-log.py", "scripts/policies/ipados-27.0.1-24A446/OS/*", "scripts/policies/ipados-27.0.1-24A446/SystemOS/*", "configs/wuji_ipados27_defconfig", "package/KeyStoreProbe.cpp"]
 inputs = [
   "ufshc@1d84000, ufsphy@1d80000, SMMU stream 0x60.",
   "GPT LUN0 userdata: LBA 5661992-123871226, 4096-byte LBAs (/dev/block/sda14).",
@@ -242,6 +251,7 @@ procedure = [
   "Boot with rd=wujiufs0 and confirm the root mount, the Cryptex mount and the launchd start on the console.",
 ]
 findings = [
+  "Android GPT inspection on TB324ZC identified LUN 4 with 1048576 4096-byte sectors. boot_a starts at 119078 and boot_b at 489006, both 24576 blocks. The separate kernel menu path checks both GPT copies, device geometry, menu marker and successful B before writing the A entry. Hardware read-only probe succeeded. Installed switching remains unverified.",
   "The earlier Wi-Fi worker retains the wait for firmware on Data. WifiNet.cpp completes cached scans asynchronously without changing UFS or the persistent Data layout.",
   "Persistent Data as UniXNU-sheng runs it (data-persist=2; data-reset=1 for a fresh install): RamBlock serves a Data disk above 2 GiB only through the persistent store, and make-data-seed.py makes at least 3 GiB, so RAM-only Data refused every write (containermanagerd: SQLITE_IOERR_FSYNC, usermanagerd: no persona manifest). The store is the pinned file /data/unixnu/wuji-data.img (8200 MiB) mapped just below the 1 GiB reserve of the virtual userdata disk (scripts/wuji-vud.py DATA.json, 284 segments), writable like the log. With it /private/var holds the system containers and SpringBoard, Dock folders and Control Center extensions run (smp=0 boot, 10 minutes). package/BootReset.c no longer probes the SM8550 SPMI arbiter unless reset-probe=1; wuji returns through PSCI and the Gunyah watchdog.",
   "Observed on the device (docs/HANDOFF.md): wujiufs0 (9168 MiB SHNGROOT) mounts Rave24A446.J817J818J820J821OS with 223,361 files and no errors.",

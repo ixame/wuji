@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Boot menu for TB324ZC: iPadOS or Android, before UniXNU loads the kernel.
 // v2: a boot control block (BCB) in a pinned file of userdata keeps the default OS, the timeout and a one-shot choice that
-// Android (tools/boot-menu/wuji-next.sh) or iPadOS sets before restarting. An image installed on boot_b
-// (build.py --installed) switches to Android through boot_b's GPT slot flags (slot.inc, from ios-hyper, APSL-2.0); a RAM
+// Android or iPadOS sets before restarting. An installed image switches through its own
+// boot slot flags (slot.inc, from ios-hyper, APSL-2.0); a RAM
 // boot (fastboot boot) only restarts, and the bootloader starts the active Android slot.
 #include <Uefi.h>
 #include <Protocol/GraphicsOutput.h>
@@ -13,7 +13,7 @@
 #include "slot.inc"
 
 // Set by build.py in the built application (found by its magic): the BCB's userdata-relative 4 KiB block (0: none),
-// whether this image is installed on boot_b, and whether this application draws its own two-choice screen (own_ui) or
+// target (0 = RAM, 1 = boot_b, 2 = boot_a), and whether this application draws its own two-choice screen (own_ui) or
 // UniXNU's menu is used (its "Android" entry starts this application with the load option "android"). The magic is unique
 // in the file.
 static volatile struct { char magic[16]; UINT64 bcb_block; UINT32 installed; UINT32 own_ui; } menu_cfg = {
@@ -147,11 +147,16 @@ static void say(const char *s) {
     text(height/2-10*scale,s,scale,white);
 }
 
-// Android: an installed image makes boot_b unbootable (the bootloader then starts slot a; Android's boot control makes b
-// active again, tools/boot-menu/wuji-android-service.sh); a RAM boot just restarts. If the flags cannot be written, iPadOS
-// boots instead of a restart that would come back here.
+static int change_slot(EFI_BOOT_SERVICES *bs, UINT64 set, UINT64 clear) {
+    UINT32 target = menu_cfg.installed;
+    if (target == 0) return 1;
+    if (target != 1 && target != 2) return 0;
+    return slot_flags(bs, target == 2 ? "boot_a" : "boot_b", set, clear);
+}
+
+// Only the installed iPadOS slot is retired. RAM tests never edit slot flags.
 static BOOLEAN to_android(EFI_SYSTEM_TABLE *st) {
-    if (menu_cfg.installed && !slot_flags(st->BootServices, "boot_b", SLOT_UNBOOTABLE, SLOT_ACTIVE | SLOT_SUCCESSFUL)) {
+    if (!change_slot(st->BootServices, SLOT_UNBOOTABLE, SLOT_ACTIVE | SLOT_SUCCESSFUL)) {
         say("Slot switch failed: starting iPadOS");
         st->BootServices->Stall(2000000);
         return FALSE;
@@ -196,7 +201,7 @@ EFI_STATUS EFIAPI MenuMain(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
     if (!menu_cfg.own_ui) {
         // UniXNU's menu follows; only a one-shot Android choice is acted on here.
         if (next == OS_ANDROID) { find_screen(st); to_android(st); }
-        if (menu_cfg.installed) slot_flags(st->BootServices, "boot_b", SLOT_SUCCESSFUL, 0);
+        change_slot(st->BootServices, SLOT_SUCCESSFUL, 0);
         return EFI_SUCCESS;
     }
     if (!next && find_screen(st) && menu_ticks) {
@@ -217,6 +222,6 @@ EFI_STATUS EFIAPI MenuMain(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
     }
     if (!next) next = default_os;
     if (next == OS_ANDROID && to_android(st)) return EFI_SUCCESS;
-    if (menu_cfg.installed) slot_flags(st->BootServices, "boot_b", SLOT_SUCCESSFUL, 0);
+    change_slot(st->BootServices, SLOT_SUCCESSFUL, 0);
     return EFI_SUCCESS;
 }

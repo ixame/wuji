@@ -1,0 +1,213 @@
+From: wuji
+Subject: [PATCH] wuji: early boot menu LUN 4 slot handling
+
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -3297,6 +3297,186 @@
+ 	return wuji_ufs.ready && wuji_userdata_first_valid && wuji_ufs_device_blocks_valid;
+ }
+ 
++/* TB324ZC only. Use the normal UFS command lock before APFS mounts.
++ * LUN 4 is separate from the normal virtual storage path on LUN 0. */
++#define AB_LAST 1048575u
++#define AB_BLOCK 4096u
++#define AB_TABLE 16384u
++struct ab_gpt {
++    uint8_t head[AB_BLOCK], entries[AB_TABLE];
++};
++static struct ab_gpt ab_pair[2];
++
++static uint32_t
++ab_word(const uint8_t *p)
++{
++    uint32_t n;
++    memcpy(&n, p, sizeof(n));
++    return n;
++}
++
++static uint64_t
++ab_long(const uint8_t *p)
++{
++    uint64_t n;
++    memcpy(&n, p, sizeof(n));
++    return n;
++}
++
++static uint32_t
++ab_crc(const uint8_t *p, unsigned n)
++{
++    uint32_t v = ~0u;
++    while (n--) {
++        v ^= *p++;
++        for (unsigned j = 0; j < 8; ++j) {
++            v = (v >> 1) ^ (0xedb88320u & (0u - (v & 1)));
++        }
++    }
++    return ~v;
++}
++
++static int
++ab_header(struct ab_gpt *g, int alt)
++{
++    uint8_t *h = g->head;
++    if (memcmp(h, "EFI PART", 8) || ab_word(h+8) != 0x10000 || ab_word(h+12) != 92 ||
++        ab_long(h+24) != (alt ? AB_LAST : 1) || ab_long(h+32) != (alt ? 1 : AB_LAST) ||
++        ab_long(h+40) != 6 || ab_long(h+48) != AB_LAST-5 ||
++        ab_long(h+72) != (alt ? AB_LAST-4 : 2) || ab_word(h+80) != 128 || ab_word(h+84) != 128) {
++        return 0;
++    }
++    uint32_t crc = ab_word(h+16);
++    memset(h+16, 0, 4);
++    int good = ab_crc(h, 92) == crc;
++    memcpy(h+16, &crc, 4);
++    return good && ab_crc(g->entries, AB_TABLE) == ab_word(h+88);
++}
++
++static int
++ab_index(const uint8_t *t, char suffix, uint64_t start)
++{
++    int found = -1;
++    const uint8_t name[14] = {'b',0,'o',0,'o',0,'t',0,'_',0,(uint8_t)suffix,0,0,0};
++    for (int i = 0; i < 128; ++i) {
++        const uint8_t *e = t+i*128;
++        if (memcmp(e+56, name, sizeof(name))) continue;
++        if (found >= 0 || ab_long(e+32) != start || ab_long(e+40) != start+24575 ||
++            !(ab_long(e) | ab_long(e+8)) || !(ab_long(e+16) | ab_long(e+24))) return -1;
++        found = i;
++    }
++    return found;
++}
++
++static int
++ab_read(uint32_t block, uint8_t *dst)
++{
++    if (block > AB_LAST) return EIO;
++    uint8_t cdb[10] = {0x28,0,(uint8_t)(block>>24),(uint8_t)(block>>16),
++        (uint8_t)(block>>8),(uint8_t)block,0,0,1,0};
++    uint32_t ocs = 0;
++    int err = ufs_command_unlocked(4, cdb, 10, AB_BLOCK, FALSE, &ocs);
++    if (!err) memcpy(dst, wuji_ufs.data, AB_BLOCK);
++    return err;
++}
++
++static int
++ab_load(void)
++{
++    for (int i = 0; i < 2; ++i) {
++        struct ab_gpt *g = &ab_pair[i];
++        if (ab_read(i ? AB_LAST : 1, g->head)) return 11;
++        for (unsigned j = 0; j < 4; ++j) {
++            if (ab_read((i ? AB_LAST-4 : 2)+j, g->entries+j*AB_BLOCK)) return 12;
++        }
++        if (!ab_header(g, i)) return 13+i;
++    }
++    if (memcmp(ab_pair[0].head+56, ab_pair[1].head+56, 16) ||
++        memcmp(ab_pair[0].entries, ab_pair[1].entries, AB_TABLE)) return 15;
++    return 0;
++}
++
++/* Only the 4 KiB table block holding boot_a and its GPT header may change.
++ * Refuse any other LBA, even if a damaged table claims a different location. */
++static uint8_t ab_verify[AB_BLOCK];
++static int
++ab_store(unsigned alt, unsigned index, int header, uint8_t *src)
++{
++    if (alt > 1 || index >= 128) return EIO;
++    uint32_t block = header ? (alt ? AB_LAST : 1) : ((alt ? AB_LAST-4 : 2) + index/32);
++    uint8_t cdb[10] = {0x2a,8,(uint8_t)(block>>24),(uint8_t)(block>>16),
++        (uint8_t)(block>>8),(uint8_t)block,0,0,1,0};
++    uint32_t ocs = 0;
++    memcpy(wuji_ufs.data, src, AB_BLOCK);
++    int err = ufs_command_unlocked(4, cdb, 10, AB_BLOCK, TRUE, &ocs);
++    if (err || ab_read(block, ab_verify) || memcmp(src, ab_verify, AB_BLOCK)) return EIO;
++    return 0;
++}
++
++static int
++ab_commit(unsigned index, uint8_t flags)
++{
++    for (int i = 1; i >= 0; --i) {
++        struct ab_gpt *g = &ab_pair[i];
++        uint8_t *page = g->entries + (index/32)*AB_BLOCK;
++        if (ab_read(i ? AB_LAST : 1, ab_verify) || memcmp(ab_verify, g->head, AB_BLOCK) ||
++            ab_read((i ? AB_LAST-4 : 2)+index/32, ab_verify) ||
++            memcmp(ab_verify, page, AB_BLOCK)) return 21;
++        g->entries[index*128+54] = flags;
++        uint32_t crc = ab_crc(g->entries, AB_TABLE);
++        memcpy(g->head+88, &crc, 4);
++        memset(g->head+16, 0, 4);
++        crc = ab_crc(g->head, 92);
++        memcpy(g->head+16, &crc, 4);
++        if (!ab_header(g, i) || ab_store(i, index, 0, page) || ab_store(i, index, 1, g->head)) return 22+i;
++    }
++    if (ab_load() || ab_pair[0].entries[index*128+54] != flags) return 24;
++    printf("wuji-ab: commit boot_a=%02x verified\n", flags);
++    return 0;
++}
++
++static int
++ab_action(uint32_t action)
++{
++    uint8_t tur[6] = {0}, cap[10] = {0x25};
++    uint32_t ocs = 0;
++    int err = EIO;
++    for (unsigned i = 0; i < 3 && err == EIO; ++i)
++        err = ufs_command_unlocked(4, tur, sizeof(tur), 0, FALSE, &ocs);
++    if (err) return 8;
++    if (ufs_command_unlocked(4, cap, sizeof(cap), 8, FALSE, &ocs)) return 9;
++    const uint8_t expected[8] = {0,15,255,255,0,0,16,0};
++    if (memcmp(wuji_ufs.data, expected, 8)) return 10;
++    err = ab_load();
++    if (err) return err;
++    uint8_t *t = ab_pair[0].entries;
++    int a = ab_index(t, 'a', 119078), b = ab_index(t, 'b', 489006);
++    if (a < 0 || b < 0) return 16;
++    printf("wuji-ab: LUN4 GPT OK boot_a=%02x boot_b=%02x\n", t[a*128+54], t[b*128+54]);
++    if (action == 1) return 0;
++    if (action != 2 && action != 3) return 17;
++    uint8_t current = t[a*128+54], peer = t[b*128+54];
++    /* Only an active A with a successful, bootable Android B may opt in. */
++    if ((current & 0x84) != 4 || (peer & 0xc4) != 0x40) return 18;
++    if (ab_read(119078, ab_verify) || memcmp(ab_verify, "ANDROID!", 8) ||
++        ab_word(ab_verify+40) != 0 || memcmp(ab_verify+48, "WujiMenuA-v1", 13)) return 19;
++    if (ab_read(489006, ab_verify) || memcmp(ab_verify, "ANDROID!", 8) ||
++        ab_word(ab_verify+40) != 4) return 20;
++    uint8_t next = action == 2 ? ((current & ~0x44u) | 0x80u) : (current | 0x40u);
++    return current == next ? 0 : ab_commit((unsigned)a, next);
++}
++
++int wuji_boot_slot(uint32_t action);
++int
++wuji_boot_slot(uint32_t action)
++{
++    if (!wuji_ufs_vready() || !wuji_map_arg || wuji_map_status != 0) return 7;
++    wuji_cmd_lock();
++    int err = ab_action(action);
++    wuji_cmd_unlock();
++    return err;
++}
++
+ int wuji_ufs_vgeometry(uint64_t *first, uint64_t *blocks);
+ int
+ wuji_ufs_vgeometry(uint64_t *first, uint64_t *blocks)
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -727,6 +727,18 @@
+ {
+ 	extern void wuji_log_start(void);
+ 	wuji_log_start();
++    /* At bsd_init the normal Wuji UFS probe has completed and no APFS
++     * volume has been mounted. Probe and Android choices return immediately. */
++    uint32_t action = 0;
++    if (PE_parse_boot_argn("wuji-ab", &action, sizeof(action)) && action) {
++        extern int wuji_boot_slot(uint32_t);
++        printf("wuji-ab: enter action=%u\n", action);
++        int result = wuji_boot_slot(action);
++        printf("wuji-ab: action=%u result=%d\n", action, result);
++        if (action != 3) {
++            wuji_autoreset_now(result ? "slot request refused" : "slot request complete");
++        }
++    }
+ 	(void)PE_parse_boot_argn("wuji-autoreset", &wuji_autoreset_secs, sizeof(wuji_autoreset_secs));
+ 	{
+ 		/* A hang or a panic stops every thread, the reset below included: the Gunyah watchdog (UniXNU-sheng's BootReset.c, 30 s,

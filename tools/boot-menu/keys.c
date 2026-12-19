@@ -42,7 +42,7 @@ typedef struct {
     BOOLEAN volume_up;          // GPIO 101 is a GPIO input
     unsigned fails;
     UINT32 stable, candidate;   // debounce: a level counts once two samples agree
-    unsigned seen;
+    unsigned seen, up_ticks;
     BOOLEAN armed;              // set once no key is down
     UINT16 queue[KEY_QUEUE];
     unsigned head, tail;
@@ -78,16 +78,26 @@ static UINT32 keys_read(Keys *k) {
     return mask;
 }
 
-// One sample: a key goes to the queue when it is newly down (debounced), and only after every key was once up.
+// Delay volume-up until release so a long press confirms without moving selection.
+static void enqueue(Keys *k, UINT16 scan) {
+    if (k->tail - k->head < KEY_QUEUE) k->queue[k->tail++ % KEY_QUEUE] = scan;
+}
+
 static void keys_sample(Keys *k, UINT32 now) {
     if (now != k->candidate) { k->candidate = now; k->seen = 1; return; }
-    if (++k->seen != 2) return;
+    if (k->seen < 2) ++k->seen;
     UINT32 down = now & ~k->stable;
     k->stable = now;
     if (!k->armed) { k->armed = !now; return; }
-    static const UINT16 codes[3] = {SCAN_UP, SCAN_DOWN, SCAN_SUSPEND};
-    for (unsigned b = 0; b < 3; ++b)
-        if ((down & (1u << b)) && k->tail - k->head < KEY_QUEUE) k->queue[k->tail++ % KEY_QUEUE] = codes[b];
+    if (now == KEY_UP) {
+        if (k->up_ticks < 1000 / KEY_POLL_MS) ++k->up_ticks;
+    } else {
+        if (!now && k->up_ticks)
+            enqueue(k, k->up_ticks >= 1000 / KEY_POLL_MS ? SCAN_SUSPEND : SCAN_UP);
+        k->up_ticks = 0;
+    }
+    if (down & KEY_DOWN) enqueue(k, SCAN_DOWN);
+    if (down & KEY_POWER) enqueue(k, SCAN_SUSPEND);
 }
 
 static EFI_BOOT_SERVICES *bs;
@@ -99,6 +109,8 @@ static EFI_STATUS EFIAPI keys_reset(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *p, BOOLEAN e
     (void)p; (void)ext;
     EFI_TPL old = bs->RaiseTPL(TPL_NOTIFY);
     keys.head = keys.tail;
+    keys.up_ticks = 0;
+    keys.armed = FALSE;
     bs->RestoreTPL(old);
     return EFI_SUCCESS;
 }
@@ -158,7 +170,6 @@ static BOOLEAN map_spmi(EFI_SYSTEM_TABLE *st) {
 EFI_STATUS EFIAPI KeysMain(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
     (void)image;
     static EFI_GUID path_guid = EFI_DEVICE_PATH_PROTOCOL_GUID, text_guid = EFI_SIMPLE_TEXT_INPUT_PROTOCOL_GUID;
-    static EFI_GUID conin_guid = {0xd3b36f2b, 0xd551, 0x11d4, {0x9a, 0x46, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}};
     bs = st->BootServices;
     UINT32 ctl = hw_gpio[0];
     keys.volume_up = !(ctl & 0x3cu) && !(ctl & 0x200u);
@@ -174,14 +185,30 @@ EFI_STATUS EFIAPI KeysMain(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
     if (EFI_ERROR(bs->CreateEvent(EVT_NOTIFY_WAIT, TPL_NOTIFY, keys_wait, NULL, &text_in.WaitForKey)) ||
         EFI_ERROR(bs->CreateEvent(EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_NOTIFY, keys_poll, NULL, &poll_timer)) ||
         EFI_ERROR(bs->CreateEvent(EVT_SIGNAL_EXIT_BOOT_SERVICES, TPL_NOTIFY, keys_exit, NULL, &exit_event)) ||
+        EFI_ERROR(bs->SetTimer(poll_timer, TimerPeriodic, KEY_POLL_MS * 10000)) ||
         EFI_ERROR(bs->InstallMultipleProtocolInterfaces(&handle, &path_guid, &keys_path, &text_guid, &text_in,
-                                                        &conin_guid, NULL, NULL))) {
+                                                        NULL))) {
         // The driver is unloaded on an error: no event of it may stay behind.
         EFI_EVENT events[3] = {text_in.WaitForKey, poll_timer, exit_event};
         for (unsigned i = 0; i < 3; ++i) if (events[i]) bs->CloseEvent(events[i]);
         return EFI_OUT_OF_RESOURCES;
     }
-    bs->SetTimer(poll_timer, TimerPeriodic, KEY_POLL_MS * 10000);
-    bs->ConnectController(handle, NULL, NULL, TRUE);
+    // UniXNU waits on the current system table. A newly installed protocol
+    // is not necessarily picked up by ConSplitter after BDS has finished.
+    EFI_HANDLE old_handle = st->ConsoleInHandle;
+    EFI_SIMPLE_TEXT_INPUT_PROTOCOL *old_input = st->ConIn;
+    UINT32 old_crc = st->Hdr.CRC32;
+    st->ConsoleInHandle = handle;
+    st->ConIn = &text_in;
+    st->Hdr.CRC32 = 0;
+    UINT32 crc;
+    if (EFI_ERROR(bs->CalculateCrc32(st, st->Hdr.HeaderSize, &crc))) {
+        st->ConsoleInHandle = old_handle;
+        st->ConIn = old_input;
+        st->Hdr.CRC32 = old_crc;
+        // Stay resident while the protocol and events reference this image.
+    } else {
+        st->Hdr.CRC32 = crc;
+    }
     return EFI_SUCCESS;
 }

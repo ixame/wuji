@@ -44,7 +44,8 @@ static EFI_BLOCK_IO_MEDIA media = {.MediaId=7,.BlockSize=4096,.LastBlock=15,.Log
 static EFI_STATUS EFIAPI dread(EFI_BLOCK_IO_PROTOCOL *b, UINT32 id, EFI_LBA lba, UINTN n, VOID *buf) {
     assert(id==7 && n==4096 && lba<16); memcpy(buf,disk[lba],n); return EFI_SUCCESS; }
 static EFI_STATUS EFIAPI dwrite(EFI_BLOCK_IO_PROTOCOL *b, UINT32 id, EFI_LBA lba, UINTN n, VOID *buf) {
-    assert(id==7 && n==4096 && lba==3); memcpy(disk[lba],buf,n); ++writes; return EFI_SUCCESS; }
+    assert(id==7 && n==4096 && (media.LogicalPartition ? lba==3 : (lba==1 || lba==2 || lba==14 || lba==15)));
+    memcpy(disk[lba],buf,n); ++writes; return EFI_SUCCESS; }
 static EFI_BLOCK_IO_PROTOCOL bio = {.Media=&media,.ReadBlocks=dread,.WriteBlocks=dwrite};
 static EFI_PARTITION_INFO_PROTOCOL pinfo = {.Type=PARTITION_TYPE_GPT};
 static EFI_HANDLE handle = (EFI_HANDLE)1;
@@ -61,6 +62,48 @@ static void put_bcb(UINT32 def, UINT32 secs, UINT32 once) {
     Bcb b = {.version=1,.default_os=def,.timeout_s=secs,.oneshot=once,.seq=5};
     memcpy(b.magic,"WUJIBCB1",8); b.crc=slot_crc32((UINT8 *)&b,60);
     memset(disk[3],0xa5,4096); memcpy(disk[3],&b,64); }
+static void put64(UINT8 *p, UINT64 v) {memcpy(p,&v,8);}
+static void gpt(UINT64 a, UINT64 b) {
+    memset(disk,0,sizeof disk); writes=0;
+    for (int h=1;h<=15;h+=14) {
+        UINT8 *header=disk[h], *e=disk[h==1?2:14];
+        memcpy(header,"EFI PART",8); wr32(header+12,92);
+        put64(header+24,h); put64(header+32,16-h);
+        put64(header+40,3); put64(header+48,13); put64(header+72,h==1?2:14);
+        wr32(header+80,2); wr32(header+84,128);
+        memcpy(e+56,u"boot_a",14); memcpy(e+128+56,u"boot_b",14);
+        put64(e+48,a); put64(e+128+48,b);
+        wr32(header+88,slot_crc32(e,256)); wr32(header+16,slot_crc32(header,92));
+    }
+}
+
+static void slots(void) {
+    EFI_BOOT_SERVICES bs={.LocateHandleBuffer=lhb,.HandleProtocol=hp,.FreePool=fp};
+    media.LogicalPartition=FALSE; media.MediaPresent=TRUE;
+    UINT64 clear=SLOT_ACTIVE|SLOT_SUCCESSFUL;
+    gpt(SLOT_ACTIVE,SLOT_SUCCESSFUL);
+    menu_cfg.installed=0;
+    assert(change_slot(&bs,SLOT_UNBOOTABLE,clear) && !writes);
+    menu_cfg.installed=1;
+    assert(!change_slot(&bs,SLOT_UNBOOTABLE,clear) && !writes);
+    menu_cfg.installed=2;
+    disk[14][40]^=1;
+    assert(!change_slot(&bs,SLOT_UNBOOTABLE,clear) && !writes);
+    gpt(SLOT_ACTIVE,0);
+    assert(!change_slot(&bs,SLOT_UNBOOTABLE,clear) && !writes);
+    gpt(SLOT_ACTIVE,SLOT_SUCCESSFUL);
+    UINT8 peer[128]; memcpy(peer,disk[2]+128,128);
+    assert(change_slot(&bs,SLOT_SUCCESSFUL,0) && writes==4);
+    assert(change_slot(&bs,SLOT_SUCCESSFUL,0) && writes==4);
+    assert(change_slot(&bs,SLOT_UNBOOTABLE,clear) && writes==8);
+    assert(rd64(disk[2]+48)==SLOT_UNBOOTABLE && !memcmp(disk[2],disk[14],4096));
+    assert(!memcmp(peer,disk[2]+128,128));
+    gpt(SLOT_SUCCESSFUL,SLOT_ACTIVE);
+    menu_cfg.installed=1;
+    assert(change_slot(&bs,SLOT_UNBOOTABLE,clear) && writes==4);
+    assert(rd64(disk[2]+48)==SLOT_SUCCESSFUL && rd64(disk[2]+176)==SLOT_UNBOOTABLE);
+    puts("PASS: A/B selection, RAM boot, fallback validity, GPT integrity and peer preservation");
+}
 int main(void) {
     menu_cfg.own_ui = 1;
     EFI_GRAPHICS_OUTPUT_PROTOCOL mock = {.Blt=fill};
@@ -131,6 +174,7 @@ int main(void) {
     li.LoadOptions=opt; li.LoadOptionsSize=4;
     assert(MenuMain(handle,&st)==EFI_SUCCESS && resets==5);
     puts("PASS: UniXNU-menu mode, Android entry");
+    slots();
     puts("PASS: menu timeout, held key, debounce, pin mode and press/release; BCB one-shot, default, timeout, damaged block, block size");
     return 0;
 }

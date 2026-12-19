@@ -71,7 +71,8 @@ MENU_MAGIC = b'WUJIMENUCFG-v2\0\0'
 
 
 def set_menu_config(efi, bcb_block, installed, own_ui):
-    """menu.c menu_cfg: the BCB's userdata-relative block, whether the image is installed on boot_b, own screen or UniXNU's."""
+    """Slot encoding in menu_cfg: RAM=0, legacy B=1, A=2."""
+    require(installed in (0, 1, 2), 'unknown boot target')
     pe = bytearray(efi.read_bytes())
     at = pe.find(MENU_MAGIC)
     require(at >= 0 and pe.find(MENU_MAGIC, at + 1) < 0, 'menu configuration not found once')
@@ -121,7 +122,7 @@ def package(src, dst, tmp, efi, keys, own_ui, timeout):
     require(magic==b'ANDROID!' and page==4096 and not second and not version,
             'expected Android v0 boot image')
     base = page + ((kernel+page-1)//page)*page
-    require(size in (144<<20,176<<20) and base+size==src.stat().st_size,'unexpected layout')
+    require(size in (144<<20,176<<20,192<<20) and base+size==src.stat().st_size,'unexpected layout')
     out = tmp/'boot.img'
     shutil.copyfile(src,out)
     out.chmod(0o600)
@@ -168,8 +169,9 @@ if __name__=='__main__':
     parser.add_argument('destination',type=Path)
     parser.add_argument('--bcb-block',type=int,default=0,
                         help='userdata-relative 4 KiB block of the boot control block (the last block of wuji-map.img)')
-    parser.add_argument('--installed',action='store_true',
-                        help='the image goes to boot_b: choosing Android switches slots (GPT flags) instead of only restarting')
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument('--installed',action='store_true',help='legacy boot_b target')
+    target.add_argument('--installed-slot',choices=('a','b'),help='explicit iPadOS slot; omit for RAM tests')
     parser.add_argument('--own-ui',action='store_true',help="menu.c's own two-choice screen instead of UniXNU's menu")
     parser.add_argument('--timeout',type=int,default=5,help="UniXNU menu countdown in seconds (the first key stops it)")
     args = parser.parse_args()
@@ -179,6 +181,7 @@ if __name__=='__main__':
     with tempfile.TemporaryDirectory(dir=args.destination.parent) as work:
         tmp = Path(work)
         efi = compile_app(tmp)
-        set_menu_config(efi, args.bcb_block, args.installed, args.own_ui)
+        slot = {'a':2,'b':1,None:int(args.installed)}[args.installed_slot]
+        set_menu_config(efi, args.bcb_block, slot, args.own_ui)
         keys = None if args.own_ui else compile_keys(tmp)
         package(args.source,args.destination,tmp,efi,keys,args.own_ui,args.timeout)
