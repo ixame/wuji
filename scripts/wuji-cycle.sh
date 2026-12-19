@@ -3,7 +3,7 @@
 #   scripts/wuji-cycle.sh BOOT_IMG [LIMIT_SECONDS] [OUT_DIR]
 # Android -> bootloader -> fastboot boot BOOT_IMG (RAM only, nothing is flashed) -> the image resets itself
 # (wuji-autoreset, patch 0035) -> Android boots -> this boot's console is read raw from the pinned log file
-# /data/unixnu/wuji-log.img (pinfile rawread, below the encryption layer) and decoded by scripts/wuji-log-read.py.
+# region (wuji-store.sh: the unixnu partition, or the pinned file /data/unixnu/wuji-log.img) and decoded by scripts/wuji-log-read.py.
 # LIMIT_SECONDS is how long to wait for Android to come back (default 600). Needs adb root (su) on Android.
 set -uo pipefail
 IMG=${1:?boot image}
@@ -17,24 +17,23 @@ adb_serial() { adb devices | awk 'NR>1 && $2=="device" {print $1; exit}'; }
 fb_serial() { fastboot devices | awk '{print $1; exit}'; }
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-READ="su -c '/data/local/tmp/pinfile rawread /data/unixnu/wuji-log.img /dev/block/by-name/userdata 4096 2>/dev/null'"
+. "$HERE/wuji-store.sh"
 shasum -a 256 "$IMG" | tee "$OUT/image.sha256" >/dev/null
 log "image $IMG"
 serial=$(adb_serial)
 python3 "$HERE/wuji-memory-check.py" --boot --serial "$serial" "$IMG" || exit 7
 if [ -n "$serial" ]; then
-  adb -s "$serial" exec-out "$READ" > "$OUT/before.bin" 2>/dev/null
+  log "log regions: $(store_mode)"
+  store_read_at "$serial" log 0 4096 > "$OUT/before.bin" 2>/dev/null
   before=$(python3 "$HERE/wuji-log-read.py" "$OUT/before.bin" /dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("boot_id",0))')
   # Clear block 0 of both log files (BootLog's window and the kernel's console mirror), raw and only if it still holds what was
   # read: a run that stops before its first write then shows no log, not the previous run's (as apfs-13-ipifix-1 did). Each
   # previous log was already pulled by the cycle that ran it.
   head -c 4096 /dev/zero > "$OUT/zero4k"
   adb -s "$serial" push "$OUT/zero4k" /data/local/tmp/zero4k >/dev/null 2>&1
-  for f in wuji-log wuji-con; do
-    OLDSUM=$(adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawreadat /data/unixnu/$f.img /dev/block/by-name/userdata 0 4096 2>/dev/null'" | shasum -a 256 | cut -c1-64)
-    adb -s "$serial" shell "su -c '/data/local/tmp/pinfile rawwriteat /data/unixnu/$f.img /dev/block/by-name/userdata 0 $OLDSUM --yes < /data/local/tmp/zero4k'" >> "$OUT/cycle.log" 2>&1
-    NOW=$(adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawreadat /data/unixnu/$f.img /dev/block/by-name/userdata 0 4096 2>/dev/null'" | shasum -a 256 | cut -c1-64)
-    if [ "$NOW" != "$(shasum -a 256 < "$OUT/zero4k" | cut -c1-64)" ]; then log "$f.img: header not cleared"; exit 6; fi
+  for f in log con; do
+    NOW=$(store_clear0 "$serial" $f /data/local/tmp/zero4k 2>>"$OUT/cycle.log" | tail -1)
+    if [ "$NOW" != "$(shasum -a 256 < "$OUT/zero4k" | cut -c1-64)" ]; then log "$f region: header not cleared"; exit 6; fi
   done
   log "android $serial: log headers cleared; reboot bootloader"
   adb -s "$serial" reboot bootloader
@@ -72,13 +71,13 @@ adb -s "$serial" wait-for-device
 for _ in $(seq 1 120); do
   [ "$(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break; sleep 2
 done
-adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawread /data/unixnu/wuji-log.img /dev/block/by-name/userdata 2>/dev/null'" > "$OUT/log.bin" 2>/dev/null
+store_read "$serial" log > "$OUT/log.bin" 2>/dev/null
 adb -s "$serial" shell 'getprop ro.boot.bootreason; getprop sys.boot.reason' > "$OUT/bootreason.txt" 2>&1
 # Android's own early logs (the touch HAL prints its setup once, right after boot; logcat rotates within minutes).
 adb -s "$serial" shell 'logcat -d -b all' > "$OUT/android-logcat.txt" 2>/dev/null
 adb -s "$serial" shell 'dmesg' > "$OUT/android-dmesg.txt" 2>/dev/null
 # The kernel's own console mirror (patch 0037), written directly through the UFS transport: present even when BootLog stalls.
-adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawread /data/unixnu/wuji-con.img /dev/block/by-name/userdata 2>/dev/null'" > "$OUT/con.bin" 2>/dev/null
+store_read "$serial" con > "$OUT/con.bin" 2>/dev/null
 python3 "$HERE/wuji-log-read.py" "$OUT/con.bin" "$OUT/console-wuji.txt" > "$OUT/con-header.json" 2>/dev/null
 log "console mirror $(cat "$OUT/con-header.json" 2>/dev/null)"
 magic=$(head -c 8 "$OUT/log.bin" 2>/dev/null)
@@ -96,7 +95,7 @@ if [ "$magic" = "SHLOG001" ]; then
   range=$(python3 "$HERE/wuji-diag-read.py" range "$OUT/log.bin" 2>>"$OUT/cycle.log")
   if [ "$fresh" = true ] && [ -n "$range" ]; then
     set -- $range
-    adb -s "$serial" exec-out "su -c '/data/local/tmp/pinfile rawreadat /data/unixnu/wuji-export.img /dev/block/by-name/userdata $1 $2 2>/dev/null'" > "$OUT/diag.bin" 2>/dev/null
+    store_read_at "$serial" export $1 $2 > "$OUT/diag.bin" 2>/dev/null
     python3 "$HERE/wuji-diag-read.py" unpack "$OUT/diag.bin" "$OUT/log.bin" "$OUT/export" >> "$OUT/cycle.log" 2>&1
     log "diag export: $2 bytes at $1 -> $OUT/export/diag ($(ls "$OUT"/export/diag/files 2>/dev/null | wc -l | tr -d ' ') top-level entries)"
   else
