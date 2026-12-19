@@ -12,7 +12,7 @@ This is UniXNU scripts/build-boot-runtime.py's payload.runtime Bluetooth path (l
 scripts/stage-wifi-runtime.py because wuji builds its GPU addon and owner trust outside payload.runtime. os_mount and addon_hashes
 are imported unchanged, and the official addon-add-dir.py and trust-append-module.py do the writing:
   1. build-bluetooth-userspace.py WORK/bluetooth ios27 --os-root <mounted OS> (sheng's, verbatim: QcaBluetooth
-     tools/build-userland.py patches the OS's /usr/sbin/bluetoothd, locked to SHA-256 cfd94854..., keeps its identifier and
+     tools/build-userland.py patches the OS's /usr/sbin/bluetoothd, locked to SHA-256 cfd94854... (24A446) or 8b20ab44... (24C69, QcaBluetooth feat/ios27.3-24C69), keeps its identifier and
      entitlements, builds BlueTool and QcaBTType0.dylib; stage-bluetooth-firmware.py lays out the Peach firmware)
   2. addon-add-dir.py: every directory of the report (bluetooth-bin, bluetooth-lib, firmware/qca), each checked as the official
      builder checks it (relative, no ..)
@@ -32,7 +32,8 @@ from pathlib import Path
 import shutil
 import sys
 
-LOCK = 'cfd94854d0a2efd3ca4a2de6e55349f43fd0d274a4b8bfa9937f29d9f7208cb1'   # QcaBluetooth native-ios27.md, 24A446 bluetoothd
+LOCKS = {'cfd94854d0a2efd3ca4a2de6e55349f43fd0d274a4b8bfa9937f29d9f7208cb1': '24A446',   # QcaBluetooth native-ios27.md
+         '8b20ab44a337fe5565509cee6704beaf98e0231aed6fd7597386a372dc3cb33b': '24C69'}    # native_ios273.py
 EXECUTABLES = ('bin/BlueTool', 'bin/bluetoothd', 'lib/QcaBTType0.dylib')
 
 root = Path(__file__).resolve().parents[1]
@@ -49,6 +50,10 @@ def load(name, path):
 runtime = load('build_boot_runtime', unixnu / 'scripts/build-boot-runtime.py')
 writer = load('addon_add_dir', unixnu / 'scripts/addon-add-dir.py')
 audio = load('stage_audio_runtime', root / 'scripts/stage-audio-runtime.py')
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import appsync_executables  # noqa: E402
 
 
 def main():
@@ -86,8 +91,8 @@ def main():
                     '--component', Path(component).resolve(), '--firmware-source', args.firmware_source.resolve(),
                     env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
     report = json.loads((bluetooth / 'report.json').read_text())
-    if report.get('native_input_sha256') != LOCK or not report.get('built'):
-        raise SystemExit('bluetoothd is not the locked 24A446 input: ' + str(report.get('native_input_sha256')))
+    if report.get('native_input_sha256') not in LOCKS or not report.get('built'):
+        raise SystemExit('bluetoothd is not a locked input (24A446 or 24C69): ' + str(report.get('native_input_sha256')))
     overrides = report.get('launchd_job_overrides') or {}
     if set(overrides) != {'com.apple.BlueTool'}:
         raise SystemExit('expected the BlueTool launchd override only: ' + ', '.join(overrides))
@@ -122,7 +127,7 @@ def main():
         raise SystemExit('private Wi-Fi inputs in the addon: ' + ', '.join(leaked))
 
     # As build-boot-runtime.py: keep every original module, append only absent hashes.
-    hashes = runtime.addon_hashes(addon, work / 'signed-addon', audio.AUDIO_SYSTEM_PLUGINS)
+    hashes = runtime.addon_hashes(addon, work / 'signed-addon', audio.AUDIO_SYSTEM_PLUGINS, appsync_executables.find(addon, work))
     names = {'bin/BlueTool': 'bluetooth-bin/BlueTool', 'bin/bluetoothd': 'bluetooth-bin/bluetoothd',
              'lib/QcaBTType0.dylib': 'bluetooth-lib/QcaBTType0.dylib'}
     for relative in EXECUTABLES:

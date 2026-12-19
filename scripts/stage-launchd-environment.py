@@ -30,6 +30,7 @@ import json
 from pathlib import Path
 import plistlib
 import shutil
+import sys
 try:
     import tomllib
 except ModuleNotFoundError:   # Python < 3.11 (the system python3 is 3.9)
@@ -38,6 +39,9 @@ except ModuleNotFoundError:   # Python < 3.11 (the system python3 is 3.9)
 root = Path(__file__).resolve().parents[1]
 unixnu = root.parent / 'UniXNU'
 
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import appsync_executables  # noqa: E402
 
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -150,7 +154,7 @@ def main():
         raise SystemExit('addon entries other than the launchd cache changed: ' + ', '.join(changed[:8]))
 
     # As build-boot-runtime.py: keep every original module, append only absent hashes.
-    hashes = runtime.addon_hashes(addon, work / 'signed-addon', audio.AUDIO_SYSTEM_PLUGINS)
+    hashes = runtime.addon_hashes(addon, work / 'signed-addon', audio.AUDIO_SYSTEM_PLUGINS, appsync_executables.find(addon, work))
     if report['cdhash'] not in hashes:
         raise SystemExit('the launchd cache CDHash is not in the addon hashes: ' + report['cdhash'])
     missing = sorted(set(hashes) - known)

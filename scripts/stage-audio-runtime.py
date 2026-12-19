@@ -49,6 +49,9 @@ runtime = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import appsync_executables  # noqa: E402
+
 def addon_names(path):
     data = path.read_bytes()
     if data[:8] != b'NGPUADD2' or len(data) < 24 or struct.unpack_from('<Q', data, 16)[0] != len(data):
@@ -146,7 +149,7 @@ def main():
 
     # As build-boot-runtime.py: keep every original module, append only absent hashes.
     signed = work / 'signed-addon'
-    hashes = runtime.addon_hashes(addon, signed, AUDIO_SYSTEM_PLUGINS)
+    hashes = runtime.addon_hashes(addon, signed, AUDIO_SYSTEM_PLUGINS, appsync_executables.find(addon, signed.parent))
     runtime.run('codesign', '--verify', '--strict', signed / 'audio/ShengAudio.driver')
     if runtime.bundle_cdhash(signed / 'audio/ShengAudio.driver') != hal:
         raise SystemExit('ShengAudio.driver changed on its way through the addon')
