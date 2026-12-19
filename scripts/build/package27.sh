@@ -55,6 +55,31 @@ else
   echo "seed: example"
 fi
 cd "${DEVICE_DIR:-$WUJI_REPO}"
+# Test images only: WUJI_DROP_ARGS="name1 name2" leaves those board.toml kernel_args out of this one build (the command line is
+# at its 1000-byte limit, so a test argument such as wuji-touch-swipe needs room). board.toml is edited under the build lock and
+# restored byte for byte on exit, as wuji-seed.sh --reset does.
+if [ -n "${WUJI_DROP_ARGS:-}" ]; then
+  DROP_BACKUP=$(git rev-parse --path-format=absolute --git-path wuji-drop-board.toml)
+  [ ! -e "$DROP_BACKUP" ] || { echo "== an earlier WUJI_DROP_ARGS build did not restore board.toml: cp '$DROP_BACKUP' board.toml" >&2; exit 1; }
+  cp -p board.toml "$DROP_BACKUP"
+  trap 'cp -p "$DROP_BACKUP" board.toml && rm -f "$DROP_BACKUP" && echo "== board.toml restored"; [ -z "${WUJI_BUILD_LOCK_HELD:-}" ] && rm -rf "$LOCK"' EXIT
+  python3 -I - board.toml $WUJI_DROP_ARGS <<'PY'
+import json, sys
+path, drop = sys.argv[1], set(sys.argv[2:])
+lines = open(path).read().split('\n')
+at = [i for i, l in enumerate(lines) if l.startswith('kernel_args = [')]
+if len(at) != 1:
+    sys.exit('board.toml: expected one kernel_args line')
+args = json.loads(lines[at[0]].split('=', 1)[1])
+kept = [a for a in args if a.split('=', 1)[0] not in drop]
+missing = drop - {a.split('=', 1)[0] for a in args}
+if missing:
+    sys.exit('WUJI_DROP_ARGS not in board.toml kernel_args: ' + ' '.join(sorted(missing)))
+lines[at[0]] = 'kernel_args = ' + json.dumps(kept)
+open(path, 'w').write('\n'.join(lines))
+print('== dropped for this build: ' + ' '.join(a for a in args if a not in kept))
+PY
+fi
 PROFILE=$WUJI_PROFILE
 TC_STATIC=$WUJI_TC_STATIC
 TC_SYS=$WUJI_TC_SYSTEM
