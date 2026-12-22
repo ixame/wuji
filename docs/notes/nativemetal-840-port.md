@@ -122,3 +122,97 @@ supported-chip check and A840v2 backend constants.
   then rewritten **equal length** to AppSync (`wuji-f=0x5aa01fe` ->
   `0x25aa01fe`) and `wuji-autoreset=900` -> 0 (one space pad). Boot order:
   control first to verify the kernel, then NativeMetal.
+
+## 2026-12-22 evening: first A840v2 bring-up (device created, fences hang)
+
+### Working boot vehicle
+
+- A full rebuild from Wuji `6993be5` + current shared UniXNU produced kernel
+  `eb65847b…`; it reached SpringBoard but XDCI never received a host IRQ
+  (USB not enumerated). A 0996 rebuild and a `WUJI_GOP_DIR` rebuild also did
+  not reproduce the earlier working kernel. The working kernel extracted
+  from the IR3/daily images is
+  `f59326aec20c91a0d2263a18e538b73a30d493b12f4a3f7ae2289f74820550a2`
+  (old Data seed UUID `AA0D636D-…`). New builds used a different Data seed
+  UUID `C8529906-…`; the old kernel with the new payload panicked in
+  `offline scratch Data mount failed`.
+- The usable bring-up base is therefore the old IR3 payload (old `f593`
+  kernel + old Data seed), with only the GPU addon/trust and
+  `unixnu.toml` args replaced. This is a test vehicle, not the final
+  reproducible full build.
+- Timeout reset was verified repeatedly: `wuji-autoreset=900` images return
+  to Android after 937 s, and test images with 300 s return after ~337 s.
+  Do not use the old `autoreset=0` or `autoreset-clean` shortcuts.
+
+### Images and results
+
+| image | sha256 | changes / args | result |
+| --- | --- | --- | --- |
+| `images/appsync-273-nativemetal-oldbase/boot.img` | `9e52d3c9…` | old base + NativeMetal 7b8620c (A740-only), `wuji-autoreset=900` | USB works. `SBRendererService` crashes at ~2 min (`NUDevice.GPU` → `_NUAssertFailHandler`); no method 11 call: the chip gate rejected `0x44050a01`. |
+| `images/appsync-273-nativemetal-840-v1/boot.img` | `05c1e6ba…` | v1: accept A840, canonical 0x44050a31, AIR gen8, GMEM 16 MiB | Passes chip gate: AGX method 11 (CREATE_QUEUE) is called and returns `0xe00002c7`. Survived to the 900 s auto-reset in this boot. |
+| `images/appsync-273-nativemetal-840-v2/boot.img` | `5c8f6b54…` | v2: CREATE_QUEUE unsupported → implicit queue 0 | BO_MAP (method 3) fails repeatedly with `0xe00002c7`; backboardd critical crash, reboot at 73 s. |
+| `images/appsync-273-nativemetal-840-v2-c0/boot.img` | `011588b1…` | v2 + boot arg `wuji-gpu-coherent=0`, `wuji-autoreset=300` | BO_MAP passes. Scoped submit (3872 B) returns `0xe00002c2`, legacy fallback is expected. Fence 4/5 time out at 60 s; no panic; auto-reset after 337 s. |
+| `images/appsync-273-nativemetal-840-v3/boot.img` | `3dee5ea4…` | v3: A840 forces linear texture/scanout layout via existing env switches | Same fence 4/5 timeouts (~107 s); auto-reset after 338 s. UBWC4 is not the only blocker. |
+
+Full BootLogs:
+`captures/appsync-273-nativemetal-oldbase-3/`,
+`captures/appsync-273-nativemetal-840-v1-1/`,
+`captures/appsync-273-nativemetal-840-v2-1/`,
+`captures/appsync-273-nativemetal-840-v2-c0-1/`,
+`captures/appsync-273-nativemetal-840-v3-1/`.
+Filtered PUGPU lines are in
+`nm-build/evidence/nativemetal-840-pugpu-lines.txt`; the
+`SBRendererService` crash is
+`nm-build/evidence/SBRendererService-2026-12-22-054345.ips`
+(05:43:45 -0800 = 21:43:45 SGT).
+
+### A840v2 code changes (NativeMetal branch `feat/wuji-840v2`)
+
+- `schema/{include,rust}`: add `ADRENO840_CHIP_ID=0x44050a31`,
+  ABI alias `ADRENO840V2_ABI_CHIP_ID=0x44050a01`, accept both, and add
+  A840 GMEM/UBWC metadata (18 MiB at 64 MiB, UBWC 6.0, HBB 16, swizzle 6,
+  macrotile 1). `canonical_adreno_chip_id()` maps the Wuji ABI id to Mesa's
+  Adreno 840 id.
+- `README`: still says 740/750; A8xx PM4 is not ported.
+- `rust/backend-xnu-adreno`: canonicalise `dev_info.chip_id` before the gate;
+  CREATE_QUEUE/CREATE_QUEUE-unsupported falls back to Wuji's implicit queue 0.
+- `cpp/air-to-nir`: accept A840 and Mesa `fd_dev_gen == 8`; canonicalise id
+  before `fd_dev_info_raw`. Mesa 85fda3b has `GPUId(0xffff44050A31)`
+  "Adreno (TM) 840", `CHIP.A8XX`, gen2 props, 6 CCU / 3 slices.
+- `rust/metal-plan`: A840 GMEM usable set conservatively to 16 MiB until
+  CCU/VPC reserve is calibrated (A740 paths are still used for layout math).
+- `objc/NativeAdrenoMetalV2`: in `NMV2BackendBox -initWithAcceleratorPort:`,
+  for A840 set `NM_DISABLE_UBWC_SCANOUT`, `NATIVE_METAL_DISABLE_HEAP_UBWC`,
+  `NATIVE_METAL_DISABLE_HEAP_DEPTH_UBWC`, `NATIVE_METAL_DISABLE_HEAP_TILED`
+  and make the depth helper honour the tiled-disable env. This is a
+  bring-up-only linear fallback; UBWC 6.0 is not implemented yet.
+- `metal-plan` still uses A740 UBWC4/TILED_6_3 constants and A750-specific
+  branches; A840 is not a complete profile.
+
+### Current blocker and next work
+
+- The A840 device is now created, BO_ALLOC/BO_MAP succeed with
+  `wuji-gpu-coherent=0`, and the first legacy submit puts 341 words on the
+  Wuji ring (`WPTR 341 written (fence status 00000000)`). The CP never
+  advances fringe; client fences time out after 60 s, without a CP fault or
+  panic line. This is the first GPU command-stream issue, not (only) UBWC.
+- Next: port the A8xx PM4/register emission. `cpp/pm4-a740` is still A740;
+  compare against Mesa `fd6`/`a8xx` and Wuji's A840 AdrenoMetal/Turnip
+  register tables. Check the CP state (RPTR, SQE/CP fault registers) in
+  WujiGpu before/after a minimal single-IB submission.
+- Proper UBWC 6.0 layout is still required: the Wuji GetDeviceInfo reports
+  `ubwc_version=6`, while NativeMetal only implements UBWC 4.0
+  (`nm_a740_compute_ubwc4_layout`, `NM_LAYOUT_UBWC_4`). The v3 linear mode
+  is a diagnostic fallback, not a final profile.
+- Coherence: Wuji's `gpu_coherent` defaults to 1, so Query advertises
+  `OwnedCoherent`; NativeMetal then asks for `writeback=1, shareability=3`
+  but Wuji's BO_MAP accepts only `writeback=0, share=2`. The `v2-c0` boot
+  arg is a workaround. Fix one side properly: make Wuji BO_MAP honour
+  coherent maps, or make NativeMetal clear/ignore `OWNED_COHERENT` when the
+  KMD rejects it (rather than disabling coherence globally).
+- Full-image reproducibility: solve the kernel/USB mismatch (old f593
+  kernel works; 6993/0996 rebuilds don't enumerate iOS USB). Until then the
+  NativeMetal test images use the old IR3 payload base, with the original
+  `images/ir3-fix-1222` retained for rollback.
+- The third-party-app 4:3/Full Screen Apps issue is independent and has no
+  new result in this phase.
