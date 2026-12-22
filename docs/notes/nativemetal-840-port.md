@@ -155,7 +155,7 @@ supported-chip check and A840v2 backend constants.
 | `images/appsync-273-nativemetal-840-v3/boot.img` | `3dee5ea4…` | v3: A840 forces linear texture/scanout layout via existing env switches | Same fence 4/5 timeouts (~107 s); auto-reset after 338 s. UBWC4 is not the only blocker. |
 | `images/appsync-273-nativemetal-840-v4/boot.img` | `330765b6…` | v4: prepend `CP_THREAD_CONTROL(BOTH)` in the first IB1 preamble (A840 env) | Same fence 4 timeout; auto-reset after 337 s. |
 | `images/appsync-273-nativemetal-840-v5/boot.img` | `0b4532d7…` | v5: FFI inserts a standalone `[0x70970001, 3]` first IB on every A840 submit | Same fence 4 timeout (~98 s); SpringBoard 30/backboardd 63 alive. Thread-mode hypothesis ruled out. |
-| `images/appsync-273-nativemetal-840-v6-debug/boot.img` | `899f6cdf…` | v5 + `pandora_gpu_metal=1`; **args actually 1031 B** | No iOS USB/ADB at 22:48–22:56. Likely boot-args truncation (>1024) lost `wuji-f` (XDCI). Not a valid GPU test. |
+| `images/appsync-273-nativemetal-840-v6-debug/boot.img` | `899f6cdf…` | v5 + `pandora_gpu_metal=1`; **args actually 1031 B** | No iOS USB/ADB from 22:48 to 23:13; the 1500 s cycle timeout expired without Android. Likely boot-args truncation (>1024) lost `wuji-f` (XDCI). Not a valid GPU test; host USB then stayed absent until physical recovery. |
 | `images/appsync-273-nativemetal-840-v6b-debug/boot.img` | `5ca39012…` | v6 with offline-hid args removed; **actual args 966 B**, watchdog on, `wuji-f`/autoreset=300/coherence=0 preserved | Prepared but not yet booted: host lost all USB visibility after v6 and needs physical replug/power-cycle. |
 
 Full BootLogs:
