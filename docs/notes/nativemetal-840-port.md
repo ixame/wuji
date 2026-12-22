@@ -71,3 +71,26 @@ in `libvulkan_freedreno` -> `NativeAdrenoMetal` (for example
   6993be5), with `nm-build/UniXNU` -> the isolated merge clone.
 - Do not reuse the shared `UniXNU` or main Wuji worktree for experimental
   edits. Keep old `images/appsync-273-daily-as` as the rollback image.
+
+## 2026-12-22 baseline milestone
+
+- Checked out NativeMetal `7b8620c` (latest main at the time) in the
+  isolated UniXNU clone, copied the shared Mesa compiler source/build caches
+  into the clone, and passed
+  `build-native-metal-plugin.py --target ios27 --check-env`.
+- Built `/Users/huhu/code/unixnu/nm-build/nm-plugin27` from that source:
+  604 PAC trampolines, 0 Turnip/Vulkan dependencies, CDHash
+  `ffd362ae3087be4bba1cd081b7627574d6c48b36`. This is an Adreno740
+  baseline plugin, not an 840 port.
+- Prepared `/Users/huhu/code/unixnu/nm-build/nm-addon-1222`: a copy of
+  `addons/ir3-fix-1222` with the `addons/NativeAdrenoMetal.bundle` files
+  replaced by the NativeMetal build and the new plugin CDHash appended to
+  `owner-trust.bundle` (13 -> 14 modules). Other addon layers (AppSync,
+  audio, Bluetooth, Wi-Fi) are unchanged. Older
+  `libvulkan_freedreno.dylib` remains in the bundle but is no longer used by
+  the NativeMetal plugin.
+- Next: build a test boot image with this addon and collect the first boot
+  log. Known probable blockers: `NMV2BackendBox initWithAcceleratorPort:`
+  rejects a zero port whereas the old AdrenoMetal plugin falls back to
+  `IOServiceGetMatchingService("AGXAccelerator")`; A740 chip/PM4/IR3 code
+  cannot be expected to drive A840v2.
