@@ -90,7 +90,35 @@ in `libvulkan_freedreno` -> `NativeAdrenoMetal` (for example
   `libvulkan_freedreno.dylib` remains in the bundle but is no longer used by
   the NativeMetal plugin.
 - Next: build a test boot image with this addon and collect the first boot
-  log. Known probable blockers: `NMV2BackendBox initWithAcceleratorPort:`
-  rejects a zero port whereas the old AdrenoMetal plugin falls back to
-  `IOServiceGetMatchingService("AGXAccelerator")`; A740 chip/PM4/IR3 code
-  cannot be expected to drive A840v2.
+  log.
+
+Correction after reading the actual init paths: on iOS both the old
+AdrenoMetal plugin and NativeMetal return nil when the Metal framework passes
+port 0; Metal is expected to provide the non-zero port. The old plugin's
+`IOServiceGetMatchingService("IOAcceleratorES")` is only for its separate
+user-client test thread, not the normal device-create fallback. Do not add a
+port=0 lookup without evidence; the likely first gates are NativeMetal's
+supported-chip check and A840v2 backend constants.
+
+## 2026-12-22 16:00 full rebuild test images
+
+- The first attempt used `fast-payload.sh` with the old `UniXNU/out` kernel
+  (06:07) and the NativeMetal addon; the device never enumerated USB after
+  fastboot (no Android/ADB/iOS for >4 min). That kernel was not a known-good
+  kernel, so this is not evidence about NativeMetal. The image
+  `images/appsync-273-native-metal-baseline/boot.img` (sha256
+  `3a68333f…`) should be ignored as a test vehicle.
+- Rebuilt the full image from the same source combination that produced the
+  IR3 image: Wuji main 6993be5 + shared UniXNU `feat/ipados-27.3-24C69`
+  `68af6af`, with the IR3 addon for the control and the NativeMetal addon
+  for the experiment. Both have identical kernel.macho
+  sha256 `eb65847bf3a50571d5ffac9f1efe77050dd2b2ab9ef785b05cdc90f6edcb01f0`
+  and only differ in the GPU addon.
+- Control image: `images/appsync-273-standard-rebuild/boot.img` sha256
+  `5c6f8aa33c5775ebe87c4ec71f256302ac6e221bf7e4d96e1698767a9f05f448`.
+- NativeMetal image: `images/appsync-273-native-metal-baseline-2/boot.img`
+  sha256 `47ab76f0bac773ed33b59512d7b2367d8202cf91af48b7481119eba8350b3dc0`.
+- Both were built with `WUJI_KERNEL_ARGS='wuji-map=67903739'`; args were
+  then rewritten **equal length** to AppSync (`wuji-f=0x5aa01fe` ->
+  `0x25aa01fe`) and `wuji-autoreset=900` -> 0 (one space pad). Boot order:
+  control first to verify the kernel, then NativeMetal.
