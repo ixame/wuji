@@ -718,3 +718,24 @@ Additional experiments/observations:
   `76d884eab31111c98d22a70c52c7b57d3d36b6cb7cb0f7287d647022220ee243`,
   CDHash `fc0ab3cf375c7cb1426b6e7daf348d4c4785f8d8`.
 - Evidence: `v50-1-console-wuji.txt`, `build-native-metal-840-v50.log`.
+
+## Round 32: v51 UBO diagnostic
+
+- Added `NM-A8XX-UBO` logging inside `nm_a740_pack_ubo_descriptor` (first
+  128 calls/process): gpu_va, size, vec4 count, descriptor dwords.
+- Boot v51 and captured syslog: **zero `NM-A8XX-UBO` lines** from
+  backboardd; only one texture and three samplers were packed.  The
+  `constlen=4` FS from v48 uses inline/shader constants, not a UBO
+  descriptor through this packer.  UBO base/descriptor is therefore not
+  the faulting read.
+- v51 image sha256
+  `b9c6d73e7e19ef07b7466c1042bf5c5858db347a05d811add23946130852d7ab`
+  (CDHash `36d899ae8e5c55300829184c8244230e815bfdec`); console still
+  `SMMU fault far 0x10402a3c4b963`, HANG `rbbm 00ec1205 rptr 272
+  wptr 299`, fence 4 timeout.  v50's SYSMEM override changed the ring
+  shape (rptr 272 vs 268 / rbbm 1205 vs 1605) but not the fault.
+- With texture/sampler/VFD/UBO/FS-VA/bindless-update/GMEM/SYSMEM all ruled
+  out at the state level, the remaining unresolved work is the actual
+  SMMU fetch source (VPC/FS input state or an A8xx field semantic not
+  captured by Mesa's descriptor builder), and the whole UI bring-up +
+  third-party App/4:3 work is still open.
