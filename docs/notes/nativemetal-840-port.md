@@ -622,3 +622,80 @@ operation:
   A8xx UBWC6 layout if imports still use UBWC6.  Evidence:
   `v40-flushall-1-console-wuji.txt`, `v41-1-console-wuji.txt`,
   `v42-1-console-wuji.txt` under `nm-build/evidence/nativemetal-840-metalrender/`.
+
+## Round 30/31: v43–v49 diagnostics (syslog texture/sampler/FS state)
+
+`idevicesyslog -u <udid>` works on Wuji, and AFC exposes the media root
+(`/DCIM`, `/PublicStaging`, ...).  NativeMetal's A840 texture packer now
+emits bounded diagnostics to syslog and
+`/private/var/mobile/Media/DCIM/nm-a8tex.log`.  The first backboardd
+texture before the CP HANG is:
+
+```
+NM-A8XX-TEX n=0 gpu=0x1ffdb0000 fmt=80 hwfmt=48 w=600 h=600
+  ttype=1 hwtype=1 depth=1 mips=1 samples=0 stride=2560
+  arr=1536000 arrparam=0 pa_rel=0 layout=0 ubwc=0 tiled63=0
+  explicit=0 ycbcr=0 tile=0 swap=1 srgb=0
+```
+
+So it is a simple **600x600 BGRA8 linear 2D texture**, one layer/mip,
+stride 2560.  v42's global UBWC disable therefore really makes the
+observed UI textures linear; UBWC6 is not required for this first draw.
+Sampler diagnostics for backboardd show four sane samplers, e.g.:
+
+```
+NM-A8XX-SAMP n=1 minf=0 magf=0 mipf=0 mip_linear=0 mip_none=1
+  aniso=0 addr=0/0/0 compare=0/7 unnorm=0 border=0 chroma=0
+  minlod=0 maxlod=0 bias=0 fastbc=0
+```
+
+and n=2 (min/mag linear), n=3 (compare function 0), both mip_none=1,
+min/max LOD 0.  All A8xx sampler fields under our control look correct
+for these values.  The default UBO packer matches Mesa's A6XX_UBO_0/1
+layout (A8xx UBO is unchanged), and `__SP_GFX_BINDLESS_BASE_DESCRIPTOR`
+uses the `CHIP >= A7XX` branch for A8xx (same base registers).
+
+Additional experiments/observations:
+
+- **v47** set the two remaining Mesa A8xx settings:
+  `GRAS_VRS_CONFIG(combiner_clamp_mode=FSR_COMBINER_CLAMP_16_SAMP)` and
+  `RB_DEPTH_CNTL.o_depth_01_clamp_en=true` for A840.  No change: far
+  `0x10602a3c5b962`, same HANG at ring timestamp 3 / issued 4 /
+  rptr 268 / wptr 299, same fence 4 timeout.
+- **v48 FS diagnostics** (from syslog, backboardd):
+  `NM-A840-FS fs_va=0x1fff80100 fs_instrlen=1 vs_va=0x1fff80000
+  vs_instrlen=1 fs_flags=0x6 fs_full_regs=1 link=1 link_flags=0x401
+  pixlod=0 fullquad=0 vary=1 fs_ts=1 constlen=0`, and the next FS:
+  `fs_va=0x1fff80300 vs_va=0x1fff80200 fs_instrlen=1 vs_instrlen=2
+  fs_full_regs=2 link_flags=0x411 pixlod=1 fullquad=0 vary=1 fs_ts=1
+  constlen=4`.  Shader VAs are valid GPU VAs (0x1fff8xxxx), FS
+  instruction length/threadsize/varying flags are non-zero; the first
+  texture-sampling FS has pixel-LOD enabled and 4 vec4 constants.  FS
+  instruction fetch is therefore not the faulting access.
+- **v49** set `NATIVE_METAL_BINDLESS_UPD_ALL=1` for A840 (force
+  `SP_UPDATE_CNTL.gfx_bindless=0xFF` on every graphics bindless update).
+  No change: far `0x10402a3c4b962`, same HANG.  Dirty-mask omissions are
+  not the cause.
+- VFD state from the HANG IB2 is sane (vertex buffer base 0x1ffea0300,
+  size 0x3fd00, stride 0x30, attrs float4/float2/half4 at 0/16/32,
+  U16 index at 0x1ffea03c0, count 6).
+- The failing address is not aligned like any of the logged texture,
+  sampler, vertex/index or shader VAs; it varies slightly per build
+  (`0x10402a3c4b962`, `0x10602a3c5b962`, ...), which suggests a
+  malformed field/fetch not covered by the above checks.  Remaining
+  suspects are VPC varying/output state for real FS inputs, GMEM-path
+  CP ordering (A8xx `CP_SET_MARKER.USES_GMEM`, indirect waits), or a
+  subtle A8xx texture/constant field semantics not visible in Mesa's
+  builder (the descriptors/values themselves match).
+- Images: v47 sha256
+  `199035b0a7fa6ffe4046235fac19a2fcf7736610d486c2f98e113cb8774b4659`
+  (CDHash `865a2b02...`); v48 sha256
+  `048856e447b71f5519019a8f6a6e6d786a6ddcedbca086ae4b3861812832c4ac`
+  (CDHash `d10339cc...`); v49 sha256
+  `b68fbc9ead06abb3fd234262afcdab95d1c55ba47ba5b170de427fbb91e1d9e9`
+  (CDHash `d61e954b...`).
+- Evidence: `v47-1-console-wuji.txt`, `v48-1-console-wuji.txt`,
+  `v49-1-console-wuji.txt`, `/tmp/nm-v45-syslog.txt` →
+  `nm-build/evidence/nativemetal-840-metalrender/` and the associated
+  v47/v48/v49 build logs.  The diagnostic code is WIP and should be
+  guarded/removed once the bring-up is done.
