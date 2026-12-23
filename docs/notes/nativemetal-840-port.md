@@ -558,3 +558,29 @@ for every future MetalRenderTest run.
   real UI shaders.  A minimal no-texture/no-varying MetalRenderTest still
   cannot be launched because SpringBoard/backboardd hangs first.
 - Evidence: `nm-build/evidence/nativemetal-840-metalrender/v39-1-console-wuji.txt`.
+
+### v39 CP HANG packet decode (round 28 follow-up)
+
+Decoding the Wuji HANG dump with NativeMetal's `pm4_pkt7_hdr` (opcode bits
+16..22, count bits 0..14, parity at bit 15) identifies the actual blocked
+operation:
+
+- IB1 tail: `70970001` = `CP_THREAD_CONTROL` (payload 1), `70dc800a` =
+  `CP_CONTEXT_REG_BUNCH` (10 register pairs), `70380007` =
+  `CP_DRAW_INDX_OFFSET` (7 words).
+- **IB2 `0x101201200` ends with `70380007` = CP_DRAW_INDX_OFFSET** at IB2
+  offset +202; payload: word0 `0x00000404`, instance_count=1,
+  index_count=6, first_idx=0, index_va=0x1ffea03c0 (hi=1),
+  max_indices=6.  So the CP stops on a real **indexed draw** (6 indices,
+  1 instance), not on a malformed IB or state marker.
+- The immediately preceding words are state loads (`CP_LOAD_STATE6_GEOM`
+  opcode 50 count 5; PKT4 writes to registers including 0xab0a/0xab0c/0xa0d0/
+  0xa010, and `SP_UPDATE_CNTL` 0xab1f = 0) plus a `CP_DRAW_INDX_OFFSET`.
+- This means our minimal non-indexed/no-varyings test did not exercise the
+  failing path.  Next diagnostics should focus on **indexed draw / VFD
+  vertex+index fetch**, real UI **varying (VPC)**, and **UBWC6 texture**
+  descriptors (the A840 path still uses the A740 UBWC4 validator/layout;
+  ObjC only disables heap UBWC/tiled/scanout, imported IOSurfaces can
+  still be UBWC).  The separate SMMU fault `far 0x10402a3c4b963` likely
+  comes from a malformed vertex/texture fetch address; correlate it with
+  the same draw before changing more shader-control bits.
