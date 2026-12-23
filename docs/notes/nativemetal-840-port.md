@@ -412,3 +412,112 @@ Evidence: `nm-build/evidence/nativemetal-840-v{16,17}-watch-hang.txt`.
   for the A840 port; A740/A750 compatibility still needs conditionalization.
 
 Evidence: `nm-build/evidence/nativemetal-840-v20-watch-smmu.txt`.
+
+## 2026-12-23 evening, fifth pass: v21–v38 (shaders + compute write; UI hangs)
+
+### Test-report freshness bug
+
+Earlier reports were read without proving a new launch wrote them.  MetalRenderTest
+now writes a random `token`, pid, `systemUptime`, and we poll until the token
+changes.  v21/v22 results were therefore re-tested carefully.  This is essential
+for every future MetalRenderTest run.
+
+### A8xx state fixes and the compute breakthrough
+
+- **v23**: A8xx **viewport** layout is different from A7XX:
+  `GRAS_CL_VIEWPORT` 0x82d0, `GRAS_SC_VIEWPORT_SCISSOR` 0x8270,
+  `GRAS_CL_VIEWPORT_ZCLAMP` 0x80c0, and per-viewport
+  `RB_VIEWPORT_ZCLAMP_MIN/MAX_REG` at 0x88b0/0x88c0.  Those array-derived
+  field macros were missed by the v17 register-name scan.  Added A8XX macros
+  and per-viewport RB clamps; `bunch` capacity 164→256.  Triangle still red.
+- **v24**: added A8xx `PC_VS_INPUT_CNTL` (0x9b0c) sideband.  v30 added it to
+  the binning pipeline and set sideband_cnt=3; v32 rewrote it after
+  SP_UPDATE_CNTL/VS state (Mesa emits it from tu6_emit_vfd_dest as per-draw VS
+  state).  Still red.
+- **v25**: boot args `pandora_gpu_flushall=1 wuji-gpu-flush-dirty=0` (args 1012 B)
+  did not change shader behavior; CPU cache coherence is not the issue.
+- **v26/v27**: A8xx compute `SP_CS_CNTL_0/WGE/WIE` must use **THREAD128**
+  (`supports_double_threadsize=false`), while `SP_PS_WAVE_CNTL` threadsize is
+  ignored by the A8xx pack.  This did not fix compute by itself but is kept.
+- **v28**: AIR compiler definitely targets **A840**: `AIR-REQ chip=0x44050a31`,
+  `AIR-DISASM reflChip=0x44050a31`; `kmain` is valid A8xx IR3 (128 B, instrlen=1)
+  and contains `stib.b.untyped.1d.u32.1.imm.base0` + immediate 0x12345678.
+  This proves the compute failure was **not** compiler target or empty code.
+  (The debug capture flags/logs are still in the tree for now.)
+- **v29 — first compute success**: A8xx **buffer descriptor layout** differs
+  from A7XX.  Mesa `tu_descriptor_set.h` moves buffer addresses to
+  `A8XX_TEX_MEMOBJ_0/1.INSTANCE_DESC_BASE_LO/HI`, and the other fields move
+  (type/struct_size in d1, width/height in d2, fmt/swap/swizzle in d3, tile in
+  d4).  NativeMetal's `nm_a740_pack_buffer_descriptor` was still writing the
+  A6xx/A7xx layout.  Added `nm_a740_descriptors_set_chip_id()` (called from
+  ObjC after `nm_v2_device_get_info`) and A8xx branches in
+  `nm_a740_pack_buffer_descriptor` / `_u8` using a local A8xx field helper set.
+  MetalRenderTest then reported **compute value=0x12345678** (prefill
+  0xaaaaaaaa was overwritten), with a fresh token and `vsdbg/fsdbg` debug
+  later added.  UBO descriptors (`A6XX_UBO_0/1`) are unchanged on A8xx.
+- **v30–v36**: additional A8xx state, none of which fixed the render test:
+  - v31 `GRAS_RAST_CNTL(poly_mode)`, `GRAS_SU_STEREO_CNTL`, `RB_PS_CNTL`;
+  - v33 direct/indexed/indirect draw `VIS_CULL=IGNORE_VISIBILITY` for A840;
+  - v34 `RB_LB_PARAM_LIMIT(primallocthreshold=7)` (Mesa A8xx adds it next to
+    SP_LB_PARAM_LIMIT);
+  - v35 A840 FS `threadsize` follows the shader's DOUBLE_THREADSIZE flag only
+    (no legacy `full_regs<=12 → THREAD128` fallback);
+  - v36 force `disable_fs=false` on A840 (Fast-Z FS-disable path).
+  Vertex-shader debug stores proved **VS executes** (`vsdbg=0x11111111`); a
+  center point shader and attribute-based VS both left `fsdbg=0` and the
+  center pixel at clear red, so before v37 the rasterizer produced no
+  fragments.
+
+### v37 — screen scissor A8XX offset (the render/FS enabler)
+
+- Another missed **array-derived** macro: NativeMetal emitted
+  `GRAS_SC_SCREEN_SCISSOR_TL/BR(A7XX, idx, ...)`; A8xx moved this array from
+  **0x80b0 to 0x8240**.  v37 switches those calls to A8XX (including the
+  contiguous `sc0` anchor).  This is what finally lets the fragment shader
+  stage run.
+- v38 also fixes the last remaining missed array macro
+  `VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(A7XX → A8XX)`; verified no other
+  A7XX/A6XX package-macro with an A8XX counterpart remains outside the
+  intentionally A740-only static block (TPL1 bicubic weights there).
+- **After v37/v38 System UI actually starts rendering**: Wuji console capture
+  `captures/appsync-273-nativemetal-840-v38-4/console-wuji.txt` shows
+  `[PUGPU-UC] client 0 fence 4/5 timeout 60000 ms (backboardd)` and
+  `client 2 fence 6 timeout` (iconservicesagent); SpringBoard waits on
+  backboardd.  No SMMU fault was logged in this run.  DVT `proclist` works,
+  but `dvt launch`/`screenshot` hang because SpringBoard cannot activate apps.
+  This is a new stage (previous builds were all black / shaders no-op), not
+  a regression to the old state.
+- A fresh boot of v38 with an early-run MetalRenderTest (runs Metal before
+  `UIApplicationMain`) can still not be launched after SpringBoard hangs;
+  the v38-4 DVT launch at ~+5 s did create a process pid, but it was the old
+  view-controller-run app and wrote no report.  Next attempt: keep early-run
+  app installed and launch at the ~+5 s window before backboardd hangs (v38-6
+  job was started for this).
+
+### Current state / next steps
+
+- Latest image: `images/appsync-273-nativemetal-840-v38/boot.img`, sha256
+  `8b581fcff665430cca7decd7cc6163af081dbca568caff19304c3caba4036da6`
+  (args 966 B, auto reset=300, watchdog retained; plugin CDHash
+  `6f50650b445f9cfff2108170284ddeeffc648f9e`).
+- NativeMetal commits: `9864c2d` (WIP descriptor/state/AIR diagnostics),
+  `8f9eb10` (A8xx screen scissor/VPC/raster state; v37–v38).
+- MetalRenderTest facts (fresh tokens): compute writes 0x12345678; VS debug
+  store works; FS debug store was 0 in all tests up to v36; after v37/v38
+  the system UI reaches FS and then hangs backboardd's fences, so the
+  previously unpoked part of the stack is the **real-UI state** (textures /
+  samplers / varyings / vertex-buffer descriptors), not the simple FS.
+- Priority next fixes: port **A8xx texture/sampler descriptor layout**
+  (A8XX_TEX_MEMOBJ fields; NativeMetal's `nm_a740_pack_texture_descriptor_ex`
+  and sampler packer are still A7xx), then examine A8xx varying/VFD state and
+  the backboardd fence timeout.  The texture pending render target is likely
+  chosen from system IOSurfaces; UBWC6 handling remains disabled as before.
+- Evidence: `nm-build/evidence/nativemetal-840-metalrender/` has v29–v36
+  reports, v28 diag, MetalRenderTest sources and build logs;
+  `/tmp/nm-metal-report-v37*.txt` were stale (**do not use**) because DVT
+  launch failed; v38 fresh reports are also blocked by SpringBoard.
+- Test-app notes: `build-state/metalrender-test/main.swift` now has the
+  early-run main path, explicit viewport/scissor/writeMask/cull, debug VS
+  buffer write (`vsdbg`), FS buffer write (`fsdbg`) and point test.  The
+  current test app IPAs are archived under
+  `nm-build/evidence/nativemetal-840-metalrender/`.
