@@ -250,6 +250,48 @@ Filtered PUGPU lines are in
 - Evidence for v6b and v7:
   `nm-build/evidence/nativemetal-840-v6b-hang.txt` and
   `nm-build/evidence/nativemetal-840-v7-hang.txt`.
+
+## 2026-12-23 afternoon: A8XX register variants in static_ctx
+
+Goal of this pass: keep CP protection/illegal-instruction errors away while
+restoring the per-context state a real draw needs. All test images use the
+v6b args (966 B, `pandora_gpu_metal=1`, `wuji-autoreset=300`,
+`wuji-gpu-coherent=0`, `wuji-f=0x25aa01fe`).
+
+| image | sha256 prefix | change | result |
+| --- | --- | --- | --- |
+| `images/appsync-273-nativemetal-840-v8/boot.img` | `2a8f9210…` | restore full static_ctx (A7XX variants), keep static_pkt4 skipped | CP error returns at fence 4: `cp int 0x30000`. |
+| `images/appsync-273-nativemetal-840-v9/boot.img` | `8399b7f4…` | remove A7XX-only `SP_UNKNOWN_AB22/B310`, add A8xx `SP_UNKNOWN_AB23` | still `cp int 0x30000`. |
+| `images/appsync-273-nativemetal-840-v10/boot.img` | `d2c74cde…` | further remove A7XX-only `VPC_RAST_STREAM_CNTL_V2` | still `cp int 0x30000`. |
+| `images/appsync-273-nativemetal-840-v11/boot.img` | `dc6a72fb…` | use A8XX variants/offsets for 31 static_ctx registers and `__GRAS_QUALITY_BUFFER_BASE<A8XX>` | **CP error gone** (`cp int 0`); client0 fences 4–7 complete; client1/iconservicesagent fence 8 still pending. |
+
+Why the variants matter: Mesa's register XML gives different offsets for the
+same register name on A7XX vs A8XX. Examples: `SP_GFX_USIZE` 0xab20→0xab09,
+`GRAS_CL_VS_CLIP_CULL_DISTANCE` 0x8001→0x8201, `VPC_PC_CNTL` 0x9109→0x930f,
+`PC_CNTL` 0x9b00→0x9b01, `GRAS_QUALITY_BUFFER_INFO` 0x80f5→0x808e. NativeMetal
+was writing the A7XX offsets on A8xx; using A8XX variants removed the BV CP
+register-protection/illegal-instruction errors.
+
+v11 HANG: `ring timestamp 7, issued 11, cp int 0, hw fault 0`, both BR/BV IB1
+`rem=0`; client1's 1250-dword IB has 4 draw-state groups and no nested IBs.
+So the remaining issue is a GPU draw/state stall with no CP exception, not
+the earlier static_ctx protection fault.
+
+TODO / compatibility note:
+
+- In this experimental branch the regular `static_ctx` array now uses A8XX
+  variants globally; A740/A750 builds need a separate A7XX array or a runtime
+  branch before this can be merged upstream. The goal of these images is
+  Wuji 840v2 only.
+- Next: add the missing A8xx `raw_magic_regs` from Mesa
+  (`a8xx_base_raw_magic_regs`: A8XX_PC_UNKNOWN_980B=0x00800280,
+  A8XX_PC_MODE_CNTL=0x00003f00, A8XX_RB_RESOLVE_CNTL_5=1, the
+  GRAS_BIN_FOVEAT_XY_FDM_OFFSET block, RB_UNKNOWN_8819..881E, plus A8xx-new
+  SP_ALPHA_TEST_CNTL / SP_PERFCTR_SHADER_MASK / RB_A2D_DEST_BUFFER_ARRAY_PITCH)
+  and then port the remaining A7XX draw-state register variants.
+- Evidence:
+  `nm-build/evidence/nativemetal-840-v11-watch-hang.txt`; full BootLogs in
+  `captures/appsync-273-nativemetal-840-v8-1/` … `-v11-1/`.
 - Next: port the A8xx PM4/register emission. `cpp/pm4-a740` is still A740;
   compare against Mesa `fd6`/`a8xx` and Wuji's A840 AdrenoMetal/Turnip
   register tables. Check the CP state (RPTR, SQE/CP fault registers) in
