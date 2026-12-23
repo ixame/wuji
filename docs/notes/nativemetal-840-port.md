@@ -312,3 +312,103 @@ TODO / compatibility note:
   `images/ir3-fix-1222` retained for rollback.
 - The third-party-app 4:3/Full Screen Apps issue is independent and has no
   new result in this phase.
+
+## 2026-12-23 afternoon, second pass: v12–v15
+
+All images carry the same v6b 966-byte args (watchdog, autoreset=300,
+coherence=0); only gpuaddon/plugin changes.
+
+- **v12** (`images/appsync-273-nativemetal-840-v12/boot.img`, sha
+  `fd8e3f86…`): v11 + A8xx raw magic registers
+  (`GRAS_BIN_FOVEAT_XY_FDM[0..5]=0`, `RB_UNKNOWN_8819..881E=0`,
+  `RB_RESOLVE_CNTL_5=1`, `PC_UNKNOWN_980B=0x00800280`,
+  `PC_MODE_CNTL=0x00003f00`, `SP_PERFCTR_SHADER_MASK=0x3f`,
+  `SP_REG_PROG_ID_3=0xfc`, `A8XX_SP_ALPHA_TEST_CNTL=0`,
+  `RB_A2D_DEST_BUFFER_ARRAY_PITCH(A8XX)=0`). CP errors remain absent, but
+  client1/iconservicesagent fence 8 still stalls with `cp int 0`, BR/BV IB1
+  `rem=0`, 1278 words, 4 draw-state groups. So missing raw magic is not the
+  remaining cause.
+- **v13** (`…v13/boot.img`, sha `fca51ccf…`): v12 with
+  `NM_A840_FIRST_IB_BOTH=0` (no BOTH preamble at all). **Fence 4 hangs
+  immediately** (ring timestamp 3/issued 4, cp int 0, BR IB1 1084 words).
+  Confirms Wuji's note: A840 needs the first real job on BOTH.
+- **v14** (`…v14/boot.img`, sha `d9d92316…`): v12 with FFI every-submit BOTH
+  removed, leaving only ib_writer's per-process one-shot BOTH first IB.
+  Fence 4 completes, **fence 5 (next job, outer BR) hangs** (ring timestamp
+  4/issued 5, cp int 0). With NativeMetal's IB1 still internally switching
+  to BOTH during static init, per-process-one-shot scheduling is not enough;
+  v12's every-submit BOTH remains the furthest-progressing mode.
+- **v15** (`…v15/boot.img`, sha `23412e8d…`):
+  v12 + `NATIVE_METAL_SKIP_SHADERS=1` + `NATIVE_METAL_SKIP_COMPUTE=1`.
+  **The ring ran free**: at 40 s ring timestamp 30 == issued 30 (client1
+  iconservicesagent 23 submits/fence 30); at 45 s **ring timestamp 817 ==
+  issued 817**, rptr==wptr, cp int 0, client1 723 submits/fence 808. So the
+  remaining stall is **shader/compute execution**, not VPC attr buffer, CCU,
+  or draw-state initialization.
+- Next: v16 skips compute only (shaders enabled) to separate compute vs
+  shader. If it stalls again the culprit is shaders (AIR/IR3 for A840); if it
+  runs free the culprit is compute pipeline state/execution.
+
+Evidence files: `nm-build/evidence/nativemetal-840-v{12,14,15}-watch-hang.txt`.
+
+## 2026-12-23 afternoon, third pass: v16–v18 (shader is the remaining stall)
+
+- **v16** (`…v16/boot.img`, sha `608e6ca4…`): v12 + `NATIVE_METAL_SKIP_COMPUTE=1`
+  only (shaders enabled). Still stalls at client1/iconservicesagent fence 8
+  (40 s: ring timestamp 7, issued 8, submit 1, cp int 0). Combined with v15
+  (skip both ⇒ ring free) this proves **render shader execution** is the
+  remaining stall, not compute and not VPC/CCU/draw-state init.
+- **v17** (`…v17/boot.img`): converted **351 `(A7XX)` pack calls in runtime
+  sources/tests to `(A8XX)`** wherever Mesa has an A8XX variant (284 in
+  runtime: sysmem_3d 133, emitter 83, gmem_a740 46, ib_writer 22; plus 67 in
+  tests). Includes PC_CNTL 0x9b00→0x9b01, PC_VS_CNTL 0x9b01→0x9b02,
+  PC_PS_CNTL 0x9806→0x9b06, SP_WINDOW_OFFSET 0xab21→0xab07, etc. Compiles;
+  still stalls at client1 **fence 9** (ring timestamp 8/issued 12, cp int 0,
+  BR IB1 init 0x4fe=1278 words, no CP errors). So runtime variant offsets are
+  not the complete shader fault.
+- **v18** (`…v18/boot.img`): Air C ABI now overrides A840
+  `has_early_preamble` (Mesa A840 inherited `has_early_preamble=true` from
+  `a7xx_gen3`, but NativeMetal's A8xx early-preamble state is not ported);
+  `NM_AIR_DISABLE_EARLY_PREAMBLE=1` is set for the diagnostic. Result pending.
+- Remaining suspects if v18 still stalls: early-preamble IR3/state vs other
+  Mesa A840 properties (e.g. load_shader_consts_via_preamble is still false),
+  AIR → NIR lowering assumptions, or A8xx-specific shader constraints.
+
+Evidence: `nm-build/evidence/nativemetal-840-v{16,17}-watch-hang.txt`.
+
+## 2026-12-23 afternoon, fourth pass: v19–v20 (A840 VPC attr + GMEM layout)
+
+- **v19**: v18 + allow `emit_a750_vpc_attr_buf` on A840, but still using
+  A750's VPC attr offsets/sizes (GMEM 0x2B8000, SYSMEM 0x1E0000) and only
+  the 3 core VPC/PC attr regs. Still stalls at client1 fence 8 (IB 1300
+  words), cp int 0. So A750 offsets are wrong for A840.
+- **v20**: A840 uses its real 18 MiB GMEM layout (Mesa
+  `fd6_gmem_cache.h fd6_calc_gmem_cache_offsets`, A840 num_ccu=6,
+  gmemsize=0x1200000):
+  - gmem: VPC attr 0x1188000 / pos 0x1164000 / BV pos 0x11D0000;
+    color CCU 0x114C000, depth CCU 0xFCC000.
+  - sysmem: VPC attr 0x1110000 / pos 0x10B0000 / BV pos 0x11D0000;
+    color CCU 0xFF0000, depth CCU 0xED0000.
+  - `emit_a750_vpc_attr_buf` now writes all 9 A8xx registers
+    (VPC/PC_ATTR + VPC/PC_POS + VPC/PC_BV_POS) for A840.
+  - Three `RB_CCU_CACHE_CNTL` sites (gmem preamble, gmem epilogue sysmem,
+    sysmem pass) use A8xx fields and these offsets/fractions.
+- **v20 result: the ring runs free with shaders enabled.** 10 s: ring 6==6;
+  40 s: ring 95==95 (client0 5 submits/fence94, client1 74 submits/fence82);
+  45 s: ring 866==866; 50 s: ring 1536==1536; 85 s: **ring 2228==2228**,
+  rptr==wptr, cp int 0, client1 1397 submits. **0 HANG, 0 fence timeout**.
+  This is the first time NativeMetal A840 executes real shader/draw work
+  through hundreds of submissions.
+- New issue: 3 early SMMU faults (45–55 s), far `0x0000030818806880`
+  (fsr 0x80000402, then 0x00000400) and `0x000100a4188068c0`
+  (fsr 0x80000402); no more after 55 s. Ring/fences still complete; likely
+  an A8xx VA/UBWC/layout issue to chase next. UI screenshot unavailable
+  (`idevicescreenshot`: screenshotr service invalid / DeveloperDiskImage
+  not mounted).
+- This image also has A840 early preamble disabled
+  (`NM_AIR_DISABLE_EARLY_PREAMBLE=1`), which v18 alone did not fix but is
+  retained while the A8xx preamble state is not ported. Runtime/adreno
+  register variants (351 calls) were switched from A7XX to A8XX globally
+  for the A840 port; A740/A750 compatibility still needs conditionalization.
+
+Evidence: `nm-build/evidence/nativemetal-840-v20-watch-smmu.txt`.
