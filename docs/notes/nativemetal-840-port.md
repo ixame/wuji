@@ -156,7 +156,8 @@ supported-chip check and A840v2 backend constants.
 | `images/appsync-273-nativemetal-840-v4/boot.img` | `330765b6…` | v4: prepend `CP_THREAD_CONTROL(BOTH)` in the first IB1 preamble (A840 env) | Same fence 4 timeout; auto-reset after 337 s. |
 | `images/appsync-273-nativemetal-840-v5/boot.img` | `0b4532d7…` | v5: FFI inserts a standalone `[0x70970001, 3]` first IB on every A840 submit | Same fence 4 timeout (~98 s); SpringBoard 30/backboardd 63 alive. Thread-mode hypothesis ruled out. |
 | `images/appsync-273-nativemetal-840-v6-debug/boot.img` | `899f6cdf…` | v5 + `pandora_gpu_metal=1`; **args actually 1031 B** | No iOS USB/ADB from 22:48 to 23:13; the 1500 s cycle timeout expired without Android. Likely boot-args truncation (>1024) lost `wuji-f` (XDCI). Not a valid GPU test; host USB then stayed absent until physical recovery. |
-| `images/appsync-273-nativemetal-840-v6b-debug/boot.img` | `5ca39012…` | v6 with offline-hid args removed; **actual args 966 B**, watchdog on, `wuji-f`/autoreset=300/coherence=0 preserved | Prepared but not yet booted: host lost all USB visibility after v6 and needs physical replug/power-cycle. |
+| `images/appsync-273-nativemetal-840-v6b-debug/boot.img` | `5ca39012…` | v6 with offline-hid args removed; **actual args 966 B**, watchdog on, `wuji-f`/autoreset=300/coherence=0 preserved | Booted 12:37:26, iOS USB online. `[PUGPU] HANG`: `cp int 0x30000` = BV CP_REGISTER_PROTECTION_ERROR (0x10000) + CP_ILLEGAL_INSTR_ERROR (0x20000). fence 4 stalled at IB1 word 528/1147. |
+| `images/appsync-273-nativemetal-840-v7/boot.img` | `faeae507…` | v7: A840 `NM_A840_SKIP_A740_STATIC_INIT=1` skips A740 static_pkt4/static_ctx (still emits cache invalidation, SP_UPDATE, WFI, draw-state clear, BR switch) | **CP errors gone** (`cp int 0`, `hw fault 0`); client 0 fence 3–8 completed (10 s: ring timestamp 7 == issued 7, rptr==wptr==449); subsequent client 1 (iconservicesagent) fence 9 stalls: ring timestamp 8, issued 12, BR/BV IB1 rem=0, 4 draw-state groups, no CP int. Needs next-step analysis. |
 
 Full BootLogs:
 `captures/appsync-273-nativemetal-oldbase-3/`,
@@ -166,7 +167,9 @@ Full BootLogs:
 `captures/appsync-273-nativemetal-840-v3-1/`,
 `captures/appsync-273-nativemetal-840-v4-1/`,
 `captures/appsync-273-nativemetal-840-v5-1/`,
-`captures/appsync-273-nativemetal-840-v6-debug-1/`.
+`captures/appsync-273-nativemetal-840-v6-debug-1/`,
+`captures/appsync-273-nativemetal-840-v6b-debug-1/`,
+`captures/appsync-273-nativemetal-840-v7-1/`.
 Filtered PUGPU lines are in
 `nm-build/evidence/nativemetal-840-pugpu-lines.txt`; the
 `SBRendererService` crash is
@@ -226,6 +229,27 @@ Filtered PUGPU lines are in
   Do not validate args by `re.search` over FAT32 image bytes: mcopy may
   leave the previous file contents in free clusters, so that reads a stale
   copy. Extract `::/EFI/UniXNU/unixnu.toml` with mcopy and read that file.
+- **v6b → v7 result (2026-12-23 12:37–12:48):** with the watchdog active,
+  client 0 (backboardd) returned `cp int 0x30000` at fence 4, IB1
+  word 528/1147. The bits are BV register protection + illegal instruction,
+  pointing at NativeMetal's A740 `static_pkt4/static_ctx` writes (SP
+  chicken bits, SP_DBG_ECO_CNTL, PC_MODE_CNTL, VFD/GRAS quality regs, etc.)
+  being invalid/protected on A8xx. Skipping that static-register block on
+  A840 (v7) removed the CP error and let backboardd's fences 3–8 complete
+  and retire (`ring timestamp 7 == issued 7`, `rptr == wptr == 449`).
+- v7's remaining hang is different: client 1 (`iconservicesagent`) fence 9
+  is pending while ring timestamp is 8 (issued 12), both pipes' IB1 have
+  `rem=0` (fully fetched), `cp int 0`, `hw fault 0`; its 1063-dword IB has
+  4 draw-state groups and no nested IBs. So the next issue is not a CP
+  exception: it is an A8xx draw/state or BV/BR synchronization stall.
+  Candidate mechanisms to test next: missing required A8xx static/context
+  registers (restore only the A8xx-safe subset from Mesa
+  `a8xx_base_raw_magic_regs`), or client 1 running on a `CP_THREAD_BOTH`
+  continuation job (Wuji's A840 comment says continuation jobs on BOTH
+  hang; v5/v7 prepend `CP_THREAD_CONTROL(BOTH)` to every submission).
+- Evidence for v6b and v7:
+  `nm-build/evidence/nativemetal-840-v6b-hang.txt` and
+  `nm-build/evidence/nativemetal-840-v7-hang.txt`.
 - Next: port the A8xx PM4/register emission. `cpp/pm4-a740` is still A740;
   compare against Mesa `fd6`/`a8xx` and Wuji's A840 AdrenoMetal/Turnip
   register tables. Check the CP state (RPTR, SQE/CP fault registers) in
