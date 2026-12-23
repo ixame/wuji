@@ -699,3 +699,22 @@ Additional experiments/observations:
   `nm-build/evidence/nativemetal-840-metalrender/` and the associated
   v47/v48/v49 build logs.  The diagnostic code is WIP and should be
   guarded/removed once the bring-up is done.
+
+## Round 31: v50 force SYSMEM for A840 backboardd
+
+- v50 sets `NATIVE_METAL_FORCE_SYSMEM=1` and
+  `NATIVE_METAL_PREFER_SYSMEM_1X=1` in the A840 device init
+  (overwrite=0).  The previous MetalRenderTest already forced SYSMEM,
+  while backboardd by default used GMEM; this tested whether a GMEM-only
+  CP/binning issue was blocking SpringBoard.
+- DVT screenshot/launch still hang.  v50-1 console:
+  `SMMU fault far 0x10402a3c4b962` (unchanged), and HANG
+  `ring timestamp 3, issued 4, rbbm 00ec1205 int0 0 cp int 0
+  rptr 272 rptr bv 272 wptr 299`, fence 4 timeout.  Compared with v49
+  (`rbbm 00ec1605, rptr 268`), forcing SYSMEM changes the draw/ring
+  packet shape slightly, but the same fault and missing completion remain.
+  So GMEM is not the sole cause.
+- Image: v50 sha256
+  `76d884eab31111c98d22a70c52c7b57d3d36b6cb7cb0f7287d647022220ee243`,
+  CDHash `fc0ab3cf375c7cb1426b6e7daf348d4c4785f8d8`.
+- Evidence: `v50-1-console-wuji.txt`, `build-native-metal-840-v50.log`.
