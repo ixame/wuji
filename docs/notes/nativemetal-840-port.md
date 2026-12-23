@@ -521,3 +521,40 @@ for every future MetalRenderTest run.
   buffer write (`vsdbg`), FS buffer write (`fsdbg`) and point test.  The
   current test app IPAs are archived under
   `nm-build/evidence/nativemetal-840-metalrender/`.
+
+## v39: A8xx texture + sampler descriptor packers (still backboardd CP hang)
+
+- Copied Mesa's generated `a8xx_enums.xml.h` and `a8xx_descriptors.xml.h`
+  into `cpp/pm4-a740/third_party/mesa-registers/generated/` and included
+  them in `descriptors_a740.cpp`.
+- `nm_a740_pack_texture_descriptor_ex` now has an A840 branch for ordinary
+  2D/array/cube textures: BASE_LO, BASE_HI/TYPE/DEPTH, WIDTH/HEIGHT/SAMPLES,
+  FMT/SWAP/SWIZZLE (mapped A6xx→A8xx swizzle), TILE_MODE/TILE_ALL/SRGB,
+  TEX_LINE_OFFSET/MIN_LINE_OFFSET/MIPLVLS, ARRAY_SLICE_OFFSET, MIN_LOD_CLAMP,
+  and A8xx UBWC FLAG/FLAG_BUFFER fields.  Legacy A7xx layout still handles
+  YCbCr 2-plane and typed texture-buffer paths (both unported for A8xx).
+- `nm_a740_pack_sampler_descriptor` has an A840 branch using
+  A8XX_TEX_SAMP_0/1/2: XY_MAG/MIN, WRAP_S/T/R, LOD_BIAS, ANISO,
+  MIPFILTER_LINEAR_NEAR / MIPMAPING_DIS, MIN/MAX_LOD, COMPARE_FUNC,
+  UNNORM_COORDS, CHROMA_LINEAR (moved to d1), FASTBORDERCOLOR/EN.
+  Commit `0e386bb`.
+- Result v39 (`images/appsync-273-nativemetal-840-v39/boot.img`, sha256
+  `f78b2c58b1e0d851a58cce3cf1ab4fe3fe1869a75aeafc2aa09367a8de9c0575`,
+  plugin CDHash `ca0a035d9ad7121e6cc611fdf20e7cfe17f822d5`): **not fixed**.
+  DVT screenshot/launch still hang.  Capture v39-1 has:
+  - `[44.062] [PUGPU] WATCH: SMMU fault fsr 00000400 far 00010402a3c4b963
+    fsynr0 0000003c`
+  - `[54.063] [PUGPU] HANG: ring timestamp 3, issued 4, rbbm 00ec1605
+    int0 0 cp int 0 rptr 268 wptr 299`
+  - `HANG ... BR IB1 base 0x101200040 ... init 0x46c`,
+    `BR IB2 base 0x101201200 ... init 0xd2`, walk `1132 dwords read,
+    6 IB calls, 0 draw state groups, 0 in no buffer` (six calls at IB1
+    +574,+664,+754,+844,+934,+1024 all to IB2 101201200+210).
+  - v38 had the same pattern with far `0x10602a3c5b963`; this is a real
+    backboardd CP/SMMU failure, not just a fence timeout.
+- Next: inspect why backboardd's IB1/IB2 (0x101201200) faults/hangs; check
+  A8xx UBWC6 versus the still-A740 UBWC4 layout, typed texture-buffer and
+  YCbCr branches, sampler/edge formats, and VPC varying + VFD state for
+  real UI shaders.  A minimal no-texture/no-varying MetalRenderTest still
+  cannot be launched because SpringBoard/backboardd hangs first.
+- Evidence: `nm-build/evidence/nativemetal-840-metalrender/v39-1-console-wuji.txt`.
