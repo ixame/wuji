@@ -584,3 +584,41 @@ operation:
   still be UBWC).  The separate SMMU fault `far 0x10402a3c4b963` likely
   comes from a malformed vertex/texture fetch address; correlate it with
   the same draw before changing more shader-control bits.
+
+## Round 29: v40–v42 (coherence / vis-cull / UBWC-disable ruled out)
+
+- **v40** = v39 + boot args `pandora_gpu_flushall=1
+  wuji-gpu-flush-dirty=0` (args 1012 B).  Same SMMU fault
+  `far 0x10402a3c4b963`, same CP HANG at ring timestamp 3 / issued 4 /
+  rptr 268 / wptr 299, fence 4 timeout.  CPU→GPU cache visibility is not
+  the cause (full flush did not change anything).
+- **v41** = v39 + A840 `VIS_CULL=USE_VISIBILITY` (reverted the v33
+  IGNORE_VISIBILITY override at 4 draw sites).  Same far/HANG.  So the
+  visibility-cull override is not the cause and Mesa's default
+  USE_VISIBILITY is restored for A840.
+- **v42** = v41 + A840 init sets `NATIVE_METAL_DISABLE_UBWC=1`,
+  `NATIVE_METAL_DISABLE_SHARED_RT_UBWC=1`, `NATIVE_METAL_DISABLE_3D_UBWC=1`,
+  `NATIVE_METAL_DISABLE_D32FS8_UBWC=1`, `NATIVE_METAL_DISABLE_DEPTH_ARRAY_UBWC=1`
+  (overwrite=0).  Identical far/HANG.  So heap/owned layout switches do
+  not reach the failing textures; imported UBWC6 (or another texture/
+  sampler/VPC field) remains.
+- IB2 raw-word decode also gave concrete VFD state:
+  `VFD_VERTEX_BUFFER(0)` base `0x1ffea0300`, size `0x3fd00`, stride `0x30`;
+  three fetch instructions: float4 @0, float2 @16, half4 @32, all
+  `_float=1`, `unk30=1`, swap 0; index size U16, index_va
+  `0x1ffea03c0`, index_count 6.  `tu6_format_vtx` has no A8xx branch
+  and `tu6_emit_vertex_input` uses the same A6XX VFD fetch fields, so the
+  basic VFD layout looks correct.  The fault is more likely in the
+  texture/UBWC/sampler or VPC/varying state touched by the same draw.
+- Images: v40-flushall sha256
+  `698040a83ff81e241b23dd2fafb5c5ddb70a2ddc0d8578fa6f9071cb55136751`;
+  v41 sha256 `4b92eb0642b5ca95ebc54933c09d711268d7d81770b6a0c7bf4dec0e1ebfcc03`
+  (CDHash `fc6966cfbb056b1782ea67c513132facaa12207d`); v42 sha256
+  `b10cfb4146db65e80f37ca356e097926314ce4734b91a0664c6626c562e1a0c2`
+  (CDHash `3ee4fad7b65f705e53f416cd26d0be283bc8761d`).
+- Next: verify A8xx texture fields against Mesa (especially
+  ARRAY_SLICE_OFFSET/units, pitchalign, UBWC6 vs UBWC4), instrument the
+  descriptor path for backboardd's failing draw, and implement a real
+  A8xx UBWC6 layout if imports still use UBWC6.  Evidence:
+  `v40-flushall-1-console-wuji.txt`, `v41-1-console-wuji.txt`,
+  `v42-1-console-wuji.txt` under `nm-build/evidence/nativemetal-840-metalrender/`.
