@@ -844,3 +844,20 @@ Additional experiments/observations:
   `v72-screen.png`, `v72-metal-report.txt`,
   `v73-1-console-wuji.txt`, `v73-2-console-wuji.txt` and the v73 build
   log under `nm-build/evidence/nativemetal-840-metalrender/`.
+
+### v74 main-line verification
+
+- Merged NativeMetal `main` (origin/main `b41ac01` + the A840 v73 feature
+  merge, final `2ea0ae4`), XnuPrelink `main` (`1829eb1`, keeping both the
+  24C69 and V57AP fixtures), and UniXNU `main` (`71e41da`) with no
+  unresolved conflicts.
+- Built v74 from NativeMetal `2ea0ae4` (CDHash
+  `8e3e4d55c826af2a9e285ba9b78c7726c82d7d88`) and booted
+  `images/appsync-273-nativemetal-840-v74/boot.img` (sha256
+  `be52025125eca0d5158adea42e3ffe5da94074e786b8850943023416d232a073`).
+- DVT screenshot succeeds. `MetalRenderTest` token
+  `076DB83A-055D-4615-8535-4B8443FBA8F6`: `render status=4`,
+  `vsdbg=0x11111111`, `fsdbg=0x22222222`, center `ff 00 00 ff`,
+  corner `04 00 00 ff`, pointfsdbg `0x22222222`, compute `0x12345678`.
+- Evidence: `v74-screen.png`, `v74-metal-report.txt`,
+  `build-native-metal-840-v74.log`.
