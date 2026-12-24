@@ -739,3 +739,108 @@ Additional experiments/observations:
   SMMU fetch source (VPC/FS input state or an A8xx field semantic not
   captured by Mesa's descriptor builder), and the whole UI bring-up +
   third-party App/4:3 work is still open.
+
+## Round 33–46: v52–v73 — A8xx VPC, PSO SDS and full UI
+
+### Correct the SMMU attribution
+
+- The `43.9 s` SMMU fault (`far 0x10402a3c4b963` / `0x10602…`) occurs
+  **before any PUGPU client opens**: backboardd opens client 0 at
+  `45.1 s`. It is a boot/kernel-time fault, not backboardd's texture
+  fetch, and is not the cause of the backboardd `fence 4` HANG.
+- Backboardd's HANG is a pure CP/GPU draw hang with **no backboardd SMMU
+  fault** and `cp int 0`. Later, once the UI runs, iconservicesagent gets
+  a separate UCHE page fault (`far 0`) at ~74 s; that is a residual issue
+  described below, not the old boot fault.
+
+### v52–v64: A8xx state fixes found while chasing the FS draw
+
+- **VPC varying registers moved on A8xx**: `VPC_VARYING_INTERP_MODE` is
+  `0x9240..0x9247` and `VPC_VARYING_REPLACE_MODE` is `0x9248..0x924f`
+  (A6/A7 were `0x9200`/`0x9208`), and
+  `VPC_VARYING_LM_TRANSFER_CNTL_DISABLE` moved to `0x9252`. NativeMetal
+  now uses the `A8XX` pack helpers for all three.
+- **A7-only VPC `_V2` registers collide with A8xx registers**:
+  `VPC_RAST_STREAM_CNTL_V2` (`0x9317`) overwrote A8xx
+  `VPC_POS_BUF_GMEM_BASE`; `VPC_VS_SIV_CNTL_V2` (`0x9314`) overlaps
+  A8xx `VPC_ATTR_BUF_GMEM_SIZE`. All three `_V2` emissions are skipped on
+  A840 (the A8xx non-`_V2` variants are already emitted).
+- **CP_SET_MARKER** on A8xx uses a 7-bit MODE and `USES_GMEM` bit `0x80`
+  (A6/A7: 4-bit MODE, `0x10`). `gmem_a740.cpp` now uses the A8XX fields
+  when `writer.is_a840()`.
+- **A8xx TPL1 raw magic**: `TPL1_PS_ROTATION_CNTL` must be `4`, not `0`
+  (Mesa `a8xx_base_raw_magic_regs`). Set only on A840 in
+  `ib_writer.cpp` static_ctx.
+- **A8xx GMEM/bin state**: added `TPL1_BIN_SIZE`, `TPL1_A2D_BIN_SIZE`,
+  `SP_BIN_SIZE`, `RB_MRT_GMEM_DIMENSION_REG[0..7]`,
+  `RB_DEPTH/STENCIL_GMEM_DIMENSION` at all four GRAS_SC_BIN_CNTL /
+  RB_CNTL sites (GMEM binning, GMEM tile, and both SYSMEM paths).
+- v63 briefly added four A740-only raw magic registers
+  (`RB_CCU_DBG_ECO_CNTL`, `RB_UNKNOWN_8E79`, `VPC_DBG_ECO_CNTL`,
+  `UCHE_UNKNOWN_0E12`); on A8xx these raised `cp int 0x30000`. They are
+  not part of `a8xx_base_raw_magic_regs` and were reverted in v64.
+- **FS state inspection**: forced AIR early preamble (v66) and forcing
+  all FS draws to the first trivial FS (v67) did not remove the hang.
+  The fixed backboardd shaders are `fixed_frag_lph_cph` (first FS:
+  `bary.f`, no texture) and the sampling variant; both compile for
+  `reflChip=0x44050a31`. Logged FS state agreed with Mesa:
+  `ij_regid = 252,252,252,252,0,252,252` (linear barycentric only),
+  `GRAS_CL_INTERP_CNTL=0x8`, `RB_INTERP_CNTL=0x408`, `sysval=2`,
+  `fs_half_regs=0`, `varmask=0xf`/`0x3`.
+
+### v65–v73: PSO SDS is the blocker; inline state fixes the port
+
+- With SDS enabled, backboardd's dynamic pipeline-state pass reached FS
+  state but never reached the VPC LM/INTERP/REPLACE tail (which is
+  emitted only on the immutable/inline path). The PSO SDS path was
+  therefore leaving VPC varying state out of the A8xx draw.
+- Setting `NM_DISABLE_SDS=1` in the A840 device init makes the emitter
+  fall back to the inline wrapper. v71 immediately produced:
+
+  `NM-A840-VPC vs=0xff080c ps=0xff01ff08 interp0=0x0 repl0=0x0 lm0=0xffffff0c nonpos=8 stride=12 posloc=8`
+
+  (and a second pipeline with `nonpos=4`, `stride=8`), and the DVT
+  screenshot succeeded. Removing the v67 FS shader substitution (v72)
+  then rendered the real wallpaper/UI; v73 repeated the clean result
+  after removing the diagnostic logs and the 10 s init delay.
+- Keep `NM_DISABLE_SDS=1` for A840 for now. This is a functional
+  bring-up fallback, not a performance-final configuration; the SDS
+  path still needs to be ported/validated for A8xx.
+
+### v73 clean verification
+
+- Image `images/appsync-273-nativemetal-840-v73/boot.img`, sha256
+  `618fefe58b16d51cba0028079601f62b39377030d5d8dd45e87176b33b386c7c`,
+  plugin CDHash `ec8e00ece90d543c50e06fdcf5585b55ac0331c3`.
+- No `PUGPU HANG` and no fence timeout in the v73 console.
+- DVT screenshot succeeds; the UI shows the real lock screen/wallpaper.
+  `MetalRenderTest` (token `72944CED-F7F5-4545-8D0E-BBB9FE5EA053`) reports
+  `render status=4`, `vsdbg=0x11111111`, `fsdbg=0x22222222`,
+  `center BGRA=ff 00 00 ff`, `corner BGRA=04 00 00 ff`,
+  `pointfsdbg=0x22222222`, and compute `0x12345678`.
+- Settings opens and renders as a system app. Chrome and UU Remote open
+  and render in 4:3 compatibility windows (1600×2120 content with
+  top/bottom black bars). WeChat 8.0.81 crashes in its own UI
+  initialization: `EXC_BAD_ACCESS at 0x0` in
+  `UIKitCore -[UINavigationController initWithRootViewController:]`;
+  the identical stack is present in the device's 2026-12-21 and
+  2026-12-22 WeChat crash reports, so this is a pre-existing WeChat/iOS
+  27.3 compatibility crash, not a NativeMetal GPU bug.
+
+### Known residual issues
+
+- `iconservicesagent` still gets a UCHE page fault (`fsr 80000402`,
+  `far 0`) at ~74 s and logs “Flattened representation is seemingly a
+  fully transparent image”; many third-party home-screen icons remain
+  `Waiting...`. No GPU HANG/fence timeout results. This is the next
+  iconservicesagent texture/descriptor investigation; it does not block
+  Settings/Chrome/UU/MetalRenderTest.
+- A840 currently runs with the existing **UBWC disabled** linear
+  fallback, **PSO SDS disabled**, and AIR early preamble disabled.
+  These are functional bring-up settings; A840 UBWC6/pso-SDS/perf
+  tuning are not complete.
+- Evidence: `v73-screen.png`, `v73-metal-report.txt`,
+  `v73-settings.png`, `v73-chrome.png`, `v73-uu.png`,
+  `v72-screen.png`, `v72-metal-report.txt`,
+  `v73-1-console-wuji.txt`, `v73-2-console-wuji.txt` and the v73 build
+  log under `nm-build/evidence/nativemetal-840-metalrender/`.
