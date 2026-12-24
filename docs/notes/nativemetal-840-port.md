@@ -860,4 +860,5 @@ Additional experiments/observations:
   `vsdbg=0x11111111`, `fsdbg=0x22222222`, center `ff 00 00 ff`,
   corner `04 00 00 ff`, pointfsdbg `0x22222222`, compute `0x12345678`.
 - Evidence: `v74-screen.png`, `v74-metal-report.txt`,
-  `build-native-metal-840-v74.log`.
+  `build-native-metal-840-v74.log`; `v74-1-console-wuji.txt` shows
+  no `PUGPU HANG` and no fence timeout.
